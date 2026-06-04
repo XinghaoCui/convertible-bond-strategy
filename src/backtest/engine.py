@@ -44,8 +44,13 @@ def run_backtest(
     start: str | None = None,
     end: str | None = None,
     eligible_wide: pd.DataFrame | None = None,
+    buffer_mult: float = 1.0,
 ) -> BacktestResult:
-    """跑一次回测。三张 wide 表均为 date(index) × bond_code(columns)。"""
+    """跑一次回测。三张 wide 表均为 date(index) × bond_code(columns)。
+
+    buffer_mult>1 启用降换手缓冲带：持仓只要仍在 top (buffer_mult×N) 内就保留，
+    跌出该更宽的带才换出，减少边际券来回换仓的成本。buffer_mult=1 即严格 top N。
+    """
     calendar = close_wide.index
     if start:
         calendar = calendar[calendar >= pd.Timestamp(start)]
@@ -89,6 +94,7 @@ def run_backtest(
             cash, shares, n_sel, turn = _rebalance(
                 d, sd, shares, cash, open_px, close_ff, raw_close,
                 score, last_valid, n_hold, cost_rate, eligible_wide, calendar, pos_to_day,
+                buffer_mult,
             )
             hold_counts[d] = n_sel
             turnovers[d] = turn
@@ -106,12 +112,14 @@ def run_backtest(
         turnover=pd.Series(turnovers).sort_index(),
         rebalances=rebs,
         params={"n_hold": n_hold, "freq": freq, "cost_bps": cost_bps,
+                "buffer_mult": buffer_mult,
                 "start": str(nav.index[0].date()), "end": str(nav.index[-1].date())},
     )
 
 
 def _rebalance(d, sd, shares, cash, open_px, close_ff, raw_close, score,
-               last_valid, n_hold, cost_rate, eligible_wide, calendar, pos_to_day):
+               last_valid, n_hold, cost_rate, eligible_wide, calendar, pos_to_day,
+               buffer_mult=1.0):
     """在执行日 d 的开盘，把组合调成等权 top N（信号取自 sd 收盘）。"""
     o = open_px.loc[d]
     sc = score.loc[sd]
@@ -134,7 +142,22 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, raw_close, score,
         if em is not None:
             ok = em.reindex(elig.index).fillna(False).astype(bool)
             elig = elig[ok]
-    target = list(elig.sort_values().head(n_hold).index)
+
+    ranked = list(elig.sort_values().index)        # 双低分升序，最好的在前
+    if buffer_mult <= 1.0:
+        target = ranked[:n_hold]
+    else:
+        # 降换手：先保留仍在更宽缓冲带内的现有持仓，再用最优新券补齐到 N
+        held_now = {b for b in shares[shares != 0].index if b in set(ranked)}
+        band = set(ranked[:int(round(buffer_mult * n_hold))])
+        retained = [b for b in ranked if b in held_now and b in band]
+        target = retained[:n_hold]
+        for b in ranked:
+            if len(target) >= n_hold:
+                break
+            if b not in target:
+                target.append(b)
+    target = list(map(str, target))
 
     # 开盘市值（含仍停牌的持仓，用最后价估）
     port_val = cash + float((shares * close_ff.loc[d]).sum(skipna=True))
