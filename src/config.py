@@ -17,6 +17,17 @@ REPORTS_DIR = REPO_ROOT / "reports"
 # 可转债全域快照存放处，按日期分目录
 CB_UNIVERSE_DIR = DATA_DIR / "cb_universe"
 
+# 日线历史存放处，转债与正股分开存，每个标的一个文件
+CB_DAILY_DIR = DATA_DIR / "daily" / "cb"
+STOCK_DAILY_DIR = DATA_DIR / "daily" / "stock"
+
+# 正股复权口径：默认不复权（""），用于历史转股溢价率重算（转股价值用当时真实股价）。
+# 算正股动量等因子时再单独取前复权序列。
+STOCK_ADJUST = ""
+
+# 日线采集相邻请求间隔（秒），礼貌限速，避免被源限流
+DAILY_SLEEP_SEC = 0.3
+
 # 数据源优先级：合并字段冲突时，靠前的源优先。
 # akshare(东财) 覆盖最广，作为基准；集思录补风控字段；新浪补实时行情与流动性。
 SOURCE_PRIORITY = ["akshare", "jisilu", "sina"]
@@ -44,5 +55,5 @@ REQUEST_SLEEP_SEC = 2.0
 
 def ensure_dirs() -> None:
     """确保本地数据与报告目录存在。"""
-    for d in (DATA_DIR, REPORTS_DIR, CB_UNIVERSE_DIR):
+    for d in (DATA_DIR, REPORTS_DIR, CB_UNIVERSE_DIR, CB_DAILY_DIR, STOCK_DAILY_DIR):
         d.mkdir(parents=True, exist_ok=True)
