@@ -1,0 +1,27 @@
+"""择时降仓叠加：用中证转债指数趋势决定整体曝险，砍回撤。
+
+机制：转债市场跌破均线时降低仓位（剩余放现金），削平系统性回撤，靠少亏 + 复利抬净值。
+无泄漏：第 t 日的曝险只用 ≤t-1 的基准信息（信号 shift 一日）。
+"""
+from __future__ import annotations
+
+import pandas as pd
+
+
+def exposure_from_trend(bench_close: pd.Series, calendar: pd.DatetimeIndex,
+                        ma_window: int = 100, low_exposure: float = 0.5) -> pd.Series:
+    """基准在其均线上方则满仓，下方则降到 low_exposure。信号滞后一日，避免未来函数。"""
+    b = bench_close.reindex(calendar).ffill()
+    ma = b.rolling(ma_window, min_periods=ma_window // 2).mean()
+    raw = (b >= ma).map({True: 1.0, False: low_exposure})
+    return raw.shift(1).reindex(calendar).fillna(1.0)
+
+
+def apply_overlay(nav: pd.Series, exposure: pd.Series) -> pd.Series:
+    """把曝险序列叠加到策略净值上（降仓部分按现金 0 收益处理）。"""
+    r = nav.pct_change().fillna(0.0)
+    exp = exposure.reindex(nav.index).fillna(1.0)
+    overlaid = exp * r
+    out = (1.0 + overlaid).cumprod()
+    out.iloc[0] = 1.0
+    return out

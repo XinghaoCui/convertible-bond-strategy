@@ -1,0 +1,84 @@
+"""信号增强：zscore 双低 + 小盘 tilt，产出复合打分（越低越优，喂给回测引擎）。
+
+- zscore 双低：价格与转股溢价率各自做截面标准化后相加，适应不同时期的中枢，
+  比裸加更稳。先 winsorize 掉极端困境券，避免离群值污染 z 值。
+- 小盘 tilt：向小发行规模倾斜。发行规模在发行时即确定（静态），用它做小盘代理无泄漏；
+  剩余规模更贴切但只有当前快照、有前视，故 v1 不用。
+- 组合方式：基础信号与规模各取当日截面百分位，凸组合，权重 w 控制 tilt 强度。
+"""
+from __future__ import annotations
+
+import pandas as pd
+
+from src.config import DATA_DIR
+from src.data.storage import load_latest_universe
+
+
+def _panel() -> pd.DataFrame:
+    path = DATA_DIR / "daily" / "double_low_panel.csv"
+    return pd.read_csv(path, dtype={"bond_code": str}, parse_dates=["date"])
+
+
+def _wide(panel, value, idx=None, cols=None):
+    w = panel.pivot_table(index="date", columns="bond_code", values=value)
+    if idx is not None:
+        w = w.reindex(index=idx, columns=cols)
+    return w
+
+
+def raw_double_low() -> pd.DataFrame:
+    """裸双低分 = 现价 + 转股溢价率（越低越优）。"""
+    return _wide(_panel(), "double_low")
+
+
+def zscore_double_low() -> pd.DataFrame:
+    """zscore 双低：价格 z + 溢价率 z（截面标准化，先 winsorize）。越低越优。"""
+    p = _panel()
+    price = _wide(p, "bond_price")
+    prem = _wide(p, "premium_em_pct")
+    # 对齐两张表
+    idx = price.index.union(prem.index)
+    cols = sorted(set(price.columns) & set(prem.columns))
+    price = price.reindex(index=idx, columns=cols)
+    prem = prem.reindex(index=idx, columns=cols)
+    return _zscore(price) + _zscore(prem)
+
+
+def _zscore(df: pd.DataFrame) -> pd.DataFrame:
+    """逐日截面 winsorize(1%/99%) 后标准化。"""
+    lo = df.quantile(0.01, axis=1)
+    hi = df.quantile(0.99, axis=1)
+    clipped = df.clip(lower=lo, upper=hi, axis=0)
+    mu = clipped.mean(axis=1)
+    sd = clipped.std(axis=1)
+    return clipped.sub(mu, axis=0).div(sd.replace(0, pd.NA), axis=0)
+
+
+def _issue_size_series(cols) -> pd.Series:
+    """发行规模（亿元），静态，按券。"""
+    uni = load_latest_universe()
+    s = pd.to_numeric(uni.set_index("bond_code").get("issue_size"), errors="coerce")
+    return s.reindex(cols)
+
+
+def apply_size_tilt(base_score: pd.DataFrame, weight: float) -> pd.DataFrame:
+    """在基础信号上叠加小盘 tilt。weight=0 返回原信号。越低越优。
+
+    复合分 = (1-w)·百分位(基础分) + w·百分位(发行规模)，两者都升序（小=优）。
+    """
+    if weight <= 0:
+        return base_score
+    base_rank = base_score.rank(axis=1, pct=True)            # 双低分越小排名越靠前
+    size = _issue_size_series(base_score.columns)
+    size_row = pd.DataFrame(
+        [size.values] * len(base_score), index=base_score.index, columns=base_score.columns
+    )
+    size_row = size_row.where(base_score.notna())            # 只在当日可选券里排名
+    size_rank = size_row.rank(axis=1, pct=True)              # 发行规模越小排名越靠前
+    return (1 - weight) * base_rank + weight * size_rank
+
+
+def make_score(kind: str = "raw", size_tilt: float = 0.0) -> pd.DataFrame:
+    """统一入口：kind ∈ {raw, zscore}，叠加可选小盘 tilt。"""
+    base = zscore_double_low() if kind == "zscore" else raw_double_low()
+    return apply_size_tilt(base, size_tilt)
