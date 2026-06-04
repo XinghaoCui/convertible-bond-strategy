@@ -14,6 +14,10 @@ reports/*
 !reports/.gitkeep
 notebooks/.ipynb_checkpoints/
 
+# IDE
+.idea/
+.vscode/
+
 # System files
 .DS_Store
 Thumbs.db
