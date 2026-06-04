@@ -21,6 +21,12 @@ CB_UNIVERSE_DIR = DATA_DIR / "cb_universe"
 CB_DAILY_DIR = DATA_DIR / "daily" / "cb"
 STOCK_DAILY_DIR = DATA_DIR / "daily" / "stock"
 
+# 转股价下修记录缓存目录（集思录），用于重建历史转股价
+ADJ_LOGS_DIR = DATA_DIR / "adj_logs"
+
+# 东财历史价值分析缓存目录（转股价值、转股溢价率、纯债价值/债底的官方历史序列）
+VALUE_ANALYSIS_DIR = DATA_DIR / "value_analysis"
+
 # 正股复权口径：默认不复权（""），用于历史转股溢价率重算（转股价值用当时真实股价）。
 # 算正股动量等因子时再单独取前复权序列。
 STOCK_ADJUST = ""
@@ -55,5 +61,6 @@ REQUEST_SLEEP_SEC = 2.0
 
 def ensure_dirs() -> None:
     """确保本地数据与报告目录存在。"""
-    for d in (DATA_DIR, REPORTS_DIR, CB_UNIVERSE_DIR, CB_DAILY_DIR, STOCK_DAILY_DIR):
+    for d in (DATA_DIR, REPORTS_DIR, CB_UNIVERSE_DIR, CB_DAILY_DIR, STOCK_DAILY_DIR,
+              ADJ_LOGS_DIR, VALUE_ANALYSIS_DIR):
         d.mkdir(parents=True, exist_ok=True)

@@ -78,22 +78,24 @@ notebooks/  临时研究 notebook
 运行：
 
 ```bash
-python -m src.data.fetch_cb_list    # 横截面快照 + 数据质量报告
-python -m src.data.fetch_daily      # 转债与正股日线（增量续传）
-python -m src.data.build_panel      # 拼收盘价面板 + 日线质量报告
+python -m src.data.fetch_cb_list      # 横截面快照 + 数据质量报告
+python -m src.data.fetch_daily        # 转债与正股日线（增量续传）
+python -m src.data.build_panel        # 收盘价面板 + 日线质量报告
+python -m src.data.build_double_low   # 历史双低面板（双口径互验）+ 报告
 ```
 
 数据源细节与字段字典见 `docs/data_sources.md`。
 
 ## 当前状态
 
-阶段 1 数据打通基本完成：
+阶段 1 数据打通已完成：
 
 ```text
 横截面：全市场 1016 只（含历史券），当前可交易 339 只，双低分可算 98.8%，主键无重复
 日线：转债 332 只 / 26.9 万行，正股 333 只 / 57.1 万行，覆盖 2018-09 至今 1875 个交易日
-两份质量报告：横截面（退市/违约券已标出）+ 日线（停牌缺口已检出）
+历史双低面板：266 万券-日规模的 26.6 万行 / 328 只，主口径溢价率/债底/双低分覆盖 100%
+  双口径互验（东财官方价值序列 vs 自建转股价重算），近年逐日精确吻合
 ```
 
-下一步：用历史正股价与转股价重算每日转股溢价率与双低分，再搭建无泄漏回测骨架。
+下一步：进入阶段 2，以历史双低面板为输入，搭建无泄漏回测骨架（t 日打分、t+1 成交）。
 
