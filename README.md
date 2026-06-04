@@ -85,6 +85,8 @@ python -m src.data.build_double_low   # 历史双低面板（双口径互验）+
 python -m src.backtest.run_backtest   # 基线回测 + 参数扫描 + 净值图
 python -m src.backtest.run_filters    # 风控过滤逐个评估 + 缓冲带对比
 python -m src.backtest.run_enhance    # 信号增强 + 择时，样本内外验证
+python -m src.backtest.run_downward   # 下修事件研究 + 预判策略
+python -m src.backtest.run_weighting  # 双低分配比（价格 vs 溢价率）扫描
 ```
 
 数据源细节见 `docs/data_sources.md`，回测方法见 `docs/backtest.md`，增强与样本外验证见 `docs/enhancements.md`。
@@ -119,8 +121,9 @@ python -m src.backtest.run_enhance    # 信号增强 + 择时，样本内外验�
 增强策略（严格样本内外验证，IS 2018-2022 / OOS 2023-2026）：
 
 ```text
-小盘 tilt、zscore 双低、择时降仓三类增强，没有一个在样本外稳健跑赢基线
-加重的小盘 tilt 与择时在样本内好看、样本外恶化，被 OOS 验证正确挡下（典型过拟合）
+小盘 tilt、zscore 双低、择时降仓、下修博弈、配比扫描，没有一个在样本外稳健跑赢基线
+下修事件 alpha 真实（公告前 30 日 +4.2%、胜率 84%）但简单预判篮子不能稳健兑现
+双低配比 score=价格+k×溢价率，k=1 等权在样本内外都接近峰值，重调配比无额外夏普
 结论：基线「双低 + 到期过滤」稳健、难被简单技巧超越，是当前推荐的可落地策略
   全样本 11.6% / 夏普 0.83 / 回撤 -21%，年化跑赢中证转债约 4%
 ```

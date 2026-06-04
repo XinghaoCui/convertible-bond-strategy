@@ -31,6 +31,21 @@ def raw_double_low() -> pd.DataFrame:
     return _wide(_panel(), "double_low")
 
 
+def weighted_double_low(k_premium: float = 1.0) -> pd.DataFrame:
+    """配比双低分 = 价格 + k×转股溢价率（越低越优）。
+
+    k=1 即标准双低（价格与溢价率等权）；k=0 纯低价；k 越大越偏纯低溢价。
+    调 k 就是调溢价率相对价格的权重。
+    """
+    p = _panel()
+    price = _wide(p, "bond_price")
+    prem = _wide(p, "premium_em_pct")
+    cols = sorted(set(price.columns) & set(prem.columns))
+    price = price.reindex(columns=cols)
+    prem = prem.reindex(columns=cols)
+    return price + k_premium * prem
+
+
 def zscore_double_low() -> pd.DataFrame:
     """zscore 双低：价格 z + 溢价率 z（截面标准化，先 winsorize）。越低越优。"""
     p = _panel()

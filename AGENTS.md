@@ -233,9 +233,20 @@ docs/data_sources.md：完整数据源说明与字段字典
 报告 reports/enhance_*.md，说明 docs/enhancements.md
 ```
 
+阶段 4B 下修博弈 + 配比扫描（2026-06-04）：
+
+```text
+下修事件研究（154 事件）：异常收益几乎全在公告前（生效日前 30 日 +4.2%、胜率 84%），
+  公告后无 drift。机制真实但只能预判。src/strategy/downward + run_downward
+下修预判篮子（低转股价值 + 债底健康）：样本内夏普 0.40、样本外 1.22，regime 依赖不稳健；
+  与双低等权混合全样本夏普 0.80 略低于基线 0.83。事件 alpha 真实但简单篮子难稳健兑现
+双低配比扫描 score=价格+k×溢价率（run_weighting）：k=1 标准等权在样本内外都接近峰值，
+  重新调配比榨不出额外夏普——标准公式本身已接近最优
+```
+
 阶段 4 完成。稳健可用的策略就是基线双低 + 到期过滤（全样本 11.6%/夏普 0.83/回撤 -21%，
-跑赢中证转债约 4%/年）。继续提收益没有免费午餐：要么有意识承担更多风险（N=10 约 14% 但回撤更大），
-要么拿更难的数据（逐时点剩余规模、下修事件 alpha）。
+跑赢中证转债约 4%/年）。多轮增强（小盘/zscore/择时/下修/配比）都未能在样本外稳健超越它。
+继续提夏普未测的方向：风险加权（反波动/风险平价）替代等权、信号平滑、正交 sleeve 分散。
 
 下一步——可选方向（与用户确认后再做）：
 
@@ -255,7 +266,9 @@ python -m src.data.build_double_low   # 历史双低面板（双口径互验）+
 python -m src.backtest.run_backtest   # 基线回测 + 参数扫描 + 净值图
 python -m src.backtest.run_filters    # 风控过滤逐个评估 + 缓冲带对比
 python -m src.backtest.run_enhance    # 信号增强 + 择时，样本内外验证
-产物：data/ 下各类面板，reports/ 下质量/回测/过滤/增强报告与净值图（均不进 Git）
+python -m src.backtest.run_downward   # 下修事件研究 + 预判策略
+python -m src.backtest.run_weighting  # 双低分配比(价格vs溢价率)扫描
+产物：data/ 下各类面板，reports/ 下各阶段报告与净值图（均不进 Git）
 ```
 
 ---
