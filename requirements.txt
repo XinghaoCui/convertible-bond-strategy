@@ -1,0 +1,7 @@
+# 可转债双低轮动策略 — 运行依赖
+# 已在 Python 3.14 上验证可跑通数据层
+akshare>=1.18
+pandas>=2.2
+numpy>=1.26
+matplotlib>=3.8
+pyarrow>=15.0   # parquet 存储；缺失时数据层会自动回退到仅 CSV
