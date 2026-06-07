@@ -90,9 +90,10 @@ python -m src.backtest.run_weighting  # 双低分配比（价格 vs 溢价率）
 python -m src.backtest.run_execution  # 成本/滑点压力测试 + 缓冲带落地性评估
 python -m src.backtest.run_optimizations # 多方向优化实验
 python -m src.backtest.run_priority_optimizations # 第二层重点优化实验
+python -m src.backtest.run_drawdown_optimizations # 第三层收益/回撤优化实验
 ```
 
-数据源细节见 `docs/data_sources.md`，回测方法见 `docs/backtest.md`，增强与样本外验证见 `docs/enhancements.md`，多方向优化实验见 `docs/optimizations.md`，第二层重点优化见 `docs/priority_optimizations.md`。
+数据源细节见 `docs/data_sources.md`，回测方法见 `docs/backtest.md`，增强与样本外验证见 `docs/enhancements.md`，多方向优化实验见 `docs/optimizations.md`，第二层重点优化见 `docs/priority_optimizations.md`，收益/回撤优化见 `docs/drawdown_optimizations.md`。
 
 ## 当前状态
 
@@ -161,4 +162,13 @@ python -m src.backtest.run_priority_optimizations # 第二层重点优化实验
 20日信号平滑只适合作为降换手备选，不是收益增强主线
 ```
 
-下一步：对「三层组合 + 层内缓冲」做稳健性检查，并与当前主策略并行进入模拟盘候选；不要立刻替换主策略。
+第三层收益/回撤优化：
+
+```text
+三层缓冲+市场温度MA60降至70%：20bp 全样本 11.50%/回撤-21.87%/夏普0.88，OOS 14.52%/回撤-14.80%/夏普1.05
+三层缓冲+波动目标14%：20bp 全样本 10.89%/回撤-18.44%/夏普0.90，回撤最低但50bp收益较弱
+防守层加权、价格软约束、回撤预算止损没有成为主线
+当前新增「回撤改良候选」：三层组合 + 层内缓冲 + 市场温度MA60降至70%
+```
+
+下一步：对 MA60 降仓版和波动目标版做参数稳健性与分年份归因；不要急着模拟盘或替换主策略。
