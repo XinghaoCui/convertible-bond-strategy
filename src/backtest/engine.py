@@ -47,6 +47,7 @@ def run_backtest(
     eligible_wide: pd.DataFrame | None = None,
     buffer_mult: float = 1.0,
     cost_bps_wide: pd.DataFrame | None = None,
+    target_weight_wide: pd.DataFrame | None = None,
 ) -> BacktestResult:
     """跑一次回测。三张 wide 表均为 date(index) × bond_code(columns)。
 
@@ -68,6 +69,9 @@ def run_backtest(
     cost_rate_wide = None
     if cost_bps_wide is not None:
         cost_rate_wide = cost_bps_wide.reindex(index=calendar, columns=close_wide.columns) / 1e4
+    target_weights = None
+    if target_weight_wide is not None:
+        target_weights = target_weight_wide.reindex(index=calendar, columns=close_wide.columns)
 
     # 每只券最后一个有真实收盘价的日期，用于退市判断
     last_valid = raw_close.apply(lambda c: c.last_valid_index())
@@ -99,7 +103,7 @@ def run_backtest(
             cash, shares, n_sel, turn, cost_pct = _rebalance(
                 d, sd, shares, cash, open_px, close_ff, raw_close,
                 score, last_valid, n_hold, cost_rate, eligible_wide, calendar, pos_to_day,
-                buffer_mult, cost_rate_wide,
+                buffer_mult, cost_rate_wide, target_weights,
             )
             hold_counts[d] = n_sel
             turnovers[d] = turn
@@ -121,13 +125,14 @@ def run_backtest(
         params={"n_hold": n_hold, "freq": freq, "cost_bps": cost_bps,
                 "buffer_mult": buffer_mult,
                 "dynamic_cost": cost_bps_wide is not None,
+                "custom_weights": target_weight_wide is not None,
                 "start": str(nav.index[0].date()), "end": str(nav.index[-1].date())},
     )
 
 
 def _rebalance(d, sd, shares, cash, open_px, close_ff, raw_close, score,
                last_valid, n_hold, cost_rate, eligible_wide, calendar, pos_to_day,
-               buffer_mult=1.0, cost_rate_wide=None):
+               buffer_mult=1.0, cost_rate_wide=None, target_weight_wide=None):
     """在执行日 d 的开盘，把组合调成等权 top N（信号取自 sd 收盘）。"""
     o = open_px.loc[d]
     sc = score.loc[sd]
@@ -151,8 +156,17 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, raw_close, score,
             ok = em.reindex(elig.index).fillna(False).astype(bool)
             elig = elig[ok]
 
+    target_weights = None
+    if target_weight_wide is not None and sd in target_weight_wide.index:
+        tw = target_weight_wide.loc[sd].reindex(elig.index).fillna(0.0)
+        tw = tw[tw > 0]
+        target = list(map(str, tw.sort_values(ascending=False).index))
+        if len(target):
+            target_weights = (tw / tw.sum()).to_dict()
     ranked = list(elig.sort_values().index)        # 双低分升序，最好的在前
-    if buffer_mult <= 1.0:
+    if target_weights is not None:
+        pass
+    elif buffer_mult <= 1.0:
         target = ranked[:n_hold]
     else:
         # 降换手：先保留仍在更宽缓冲带内的现有持仓，再用最优新券补齐到 N
@@ -171,7 +185,7 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, raw_close, score,
     port_val = cash + float((shares * close_ff.loc[d]).sum(skipna=True))
     # 已能在开盘交易的持仓，用开盘价重估
     tradable_set = set(tradable)
-    if target and port_val > 0:
+    if target and port_val > 0 and target_weights is None:
         tgt_each = port_val / len(target)
     else:
         tgt_each = 0.0
@@ -184,7 +198,10 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, raw_close, score,
         if op is None or not np.isfinite(op) or op <= 0:
             continue  # 停牌：无法成交，保持持有
         cur_val = shares[b] * op
-        tgt_val = tgt_each if b in set(map(str, target)) else 0.0
+        if target_weights is not None:
+            tgt_val = port_val * float(target_weights.get(str(b), 0.0))
+        else:
+            tgt_val = tgt_each if b in set(map(str, target)) else 0.0
         trade = tgt_val - cur_val
         traded_value += abs(trade)
         rate = cost_rate

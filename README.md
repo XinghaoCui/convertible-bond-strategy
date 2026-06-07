@@ -88,13 +88,14 @@ python -m src.backtest.run_enhance    # 信号增强 + 择时，样本内外验�
 python -m src.backtest.run_downward   # 下修事件研究 + 预判策略
 python -m src.backtest.run_weighting  # 双低分配比（价格 vs 溢价率）扫描
 python -m src.backtest.run_execution  # 成本/滑点压力测试 + 缓冲带落地性评估
+python -m src.backtest.run_optimizations # 多方向优化实验
 ```
 
-数据源细节见 `docs/data_sources.md`，回测方法见 `docs/backtest.md`，增强与样本外验证见 `docs/enhancements.md`。
+数据源细节见 `docs/data_sources.md`，回测方法见 `docs/backtest.md`，增强与样本外验证见 `docs/enhancements.md`，多方向优化实验见 `docs/optimizations.md`。
 
 ## 当前状态
 
-阶段 1 数据打通 + 阶段 2 基线回测 + 阶段 3 风控过滤 + 阶段 4 增强策略已完成。阶段 5 前置的成本/滑点压力测试已完成。
+阶段 1 数据打通 + 阶段 2 基线回测 + 阶段 3 风控过滤 + 阶段 4 增强策略已完成。阶段 5 前置的成本/滑点压力测试、多方向优化实验已完成。
 
 数据：
 
@@ -138,4 +139,15 @@ python -m src.backtest.run_execution  # 成本/滑点压力测试 + 缓冲带落
 结论：当前更适合模拟盘的版本是「双低 + 到期过滤 + 缓冲带x2」，不是纸面收益最高的高换手版本
 ```
 
-下一步：进入阶段 5 模拟盘准备，生成每日候选池、调仓建议和真实滑点日志。
+多方向优化实验：
+
+```text
+反波动加权降低回撤但收益、夏普和换手不理想，暂不采用
+信号平滑能降换手，但全样本收益和夏普弱于推荐基线
+三层组合全样本略好（11.88%/夏普0.82），但换手过高，需下一轮叠降换手机制
+强赎风险分层惩罚效果弱，强赎更适合做监控和执行规则
+双低70%+下修30% sleeve 的 OOS 夏普较高（0.93），但样本内弱，需更细下修概率模型
+流动性过滤降回撤但压收益，适合放到模拟盘执行层而非硬选券过滤
+```
+
+下一步：优先研究「分层组合 + 降换手机制」和「下修 sleeve 精细化」；同时推进阶段 5 模拟盘准备，生成每日候选池、调仓建议和真实滑点日志。
