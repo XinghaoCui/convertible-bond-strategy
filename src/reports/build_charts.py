@@ -1,0 +1,213 @@
+"""把核心回测结果转成可提交到 docs/assets 的图表。
+
+用法（仓库根）：
+    python -m src.reports.build_charts
+
+说明：
+    reports/ 默认不进 Git，所以给老板看的长期文档不能只引用 reports 里的图片。
+    本脚本读取已生成的 JSON 报告，把关键对比图写到 docs/assets/。
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+
+from src.config import DOCS_ASSETS_DIR, REPORTS_DIR, ensure_dirs  # noqa: E402
+
+
+def run() -> dict[str, Path]:
+    ensure_dirs()
+    today = dt.date.today().isoformat()
+    outputs: dict[str, Path] = {}
+
+    priority = _load_latest("priority_optimizations_*.json")
+    drawdown = _load_latest("drawdown_optimizations_*.json")
+    execution = _load_latest("execution_*.json")
+
+    if priority:
+        outputs["priority_scatter"] = _scatter(
+            priority["variants"],
+            cost_key="cost_20",
+            title="Priority Optimization: Return vs Drawdown (20bp)",
+            filename=f"priority_risk_return_{today}.png",
+            max_items=9,
+        )
+    if drawdown:
+        outputs["drawdown_scatter"] = _scatter(
+            _selected_drawdown(drawdown["variants"]),
+            cost_key="cost_20",
+            title="Drawdown Optimization: Return vs Drawdown (20bp)",
+            filename=f"drawdown_risk_return_{today}.png",
+            max_items=8,
+        )
+        outputs["drawdown_years"] = _year_bars(
+            _selected_drawdown(drawdown["variants"]),
+            filename=f"drawdown_year_returns_{today}.png",
+        )
+    if execution:
+        outputs["execution_cost"] = _execution_cost(execution, filename=f"execution_cost_impact_{today}.png")
+
+    _write_index(outputs, today)
+    for name, path in outputs.items():
+        print(f"[charts] {name}: {path}")
+    return outputs
+
+
+def _load_latest(pattern: str) -> dict | None:
+    paths = sorted(REPORTS_DIR.glob(pattern))
+    if not paths:
+        return None
+    return json.loads(paths[-1].read_text(encoding="utf-8"))
+
+
+def _label(i: int, text: str) -> str:
+    return f"S{i}"
+
+
+def _metric(v: dict, cost_key: str) -> dict:
+    return v[cost_key]["full"]
+
+
+def _scatter(variants: list[dict], cost_key: str, title: str, filename: str, max_items: int) -> Path:
+    variants = variants[:max_items]
+    fig, ax = plt.subplots(figsize=(8.5, 5.0))
+    xs, ys, colors = [], [], []
+    for v in variants:
+        m = _metric(v, cost_key)
+        xs.append(abs(float(m["max_drawdown_pct"])))
+        ys.append(float(m["cagr_pct"]))
+        colors.append(float(m["sharpe"]))
+
+    sc = ax.scatter(xs, ys, c=colors, cmap="viridis", s=95, edgecolor="black", linewidth=0.5)
+    for i, (x, y) in enumerate(zip(xs, ys, strict=True), 1):
+        ax.annotate(_label(i, variants[i - 1]["label"]), (x, y), xytext=(5, 4),
+                    textcoords="offset points", fontsize=9)
+    ax.set_title(title)
+    ax.set_xlabel("Max drawdown, abs % (lower is better)")
+    ax.set_ylabel("CAGR % (higher is better)")
+    ax.grid(alpha=0.25)
+    cbar = fig.colorbar(sc, ax=ax)
+    cbar.set_label("Sharpe")
+    fig.tight_layout()
+    path = DOCS_ASSETS_DIR / filename
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    return path
+
+
+def _selected_drawdown(variants: list[dict]) -> list[dict]:
+    keep = [
+        "主策略：双低+到期+缓冲x2",
+        "候选：三层组合+层内缓冲",
+        "三层缓冲+市场温度MA60降至70%",
+        "三层缓冲+市场温度MA60降至50%",
+        "三层缓冲+波动目标14%",
+        "三层缓冲+波动目标16%",
+        "三层缓冲+分散N约34",
+        "双策略组合：主50%+三层50%",
+    ]
+    by_label = {v["label"]: v for v in variants}
+    return [by_label[k] for k in keep if k in by_label]
+
+
+def _year_bars(variants: list[dict], filename: str) -> Path:
+    years = ["2021", "2022", "2023", "2024", "2025", "2026"]
+    fig, axes = plt.subplots(2, 1, figsize=(9.5, 6.2), sharex=True)
+    for ax, cost_key, title in (
+        (axes[0], "cost_20", "Year Returns: 20bp"),
+        (axes[1], "cost_50", "Year Returns: 50bp"),
+    ):
+        selected = variants[:5]
+        width = 0.15
+        x = list(range(len(years)))
+        for i, v in enumerate(selected):
+            by_year = _metric(v, cost_key).get("by_year_pct", {})
+            vals = [float(by_year.get(y, 0.0)) for y in years]
+            offset = (i - (len(selected) - 1) / 2) * width
+            ax.bar([n + offset for n in x], vals, width=width, label=f"S{i + 1}")
+        ax.axhline(0, color="black", lw=0.8)
+        ax.set_ylabel("Return %")
+        ax.set_title(title)
+        ax.grid(axis="y", alpha=0.25)
+    axes[1].set_xticks(range(len(years)), years)
+    axes[0].legend(ncol=5, fontsize=8)
+    fig.tight_layout()
+    path = DOCS_ASSETS_DIR / filename
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    return path
+
+
+def _execution_cost(execution: dict, filename: str) -> Path:
+    fixed = execution.get("fixed", [])
+    grouped: dict[str, list[tuple[float, float, float]]] = {}
+    for row in fixed:
+        case = str(row.get("strategy") or row.get("case") or "strategy")
+        cost = row.get("cost_bps")
+        if cost is None:
+            cost = _parse_cost_bps(str(row.get("cost_model", "")))
+        metrics = row.get("metrics") or row
+        grouped.setdefault(case, []).append(
+            (float(cost), float(metrics["cagr_pct"]), float(metrics["sharpe"]))
+        )
+    fig, ax1 = plt.subplots(figsize=(8.5, 4.8))
+    for i, (strategy, rows) in enumerate(grouped.items(), 1):
+        rows = sorted(rows)
+        x = [r[0] for r in rows]
+        y = [r[1] for r in rows]
+        ax1.plot(x, y, marker="o", lw=1.8, label=f"E{i}")
+    ax1.set_title("Execution Cost Impact")
+    ax1.set_xlabel("One-way cost bps")
+    ax1.set_ylabel("CAGR %")
+    ax1.grid(alpha=0.25)
+    ax1.legend(fontsize=8)
+    fig.tight_layout()
+    path = DOCS_ASSETS_DIR / filename
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    return path
+
+
+def _parse_cost_bps(text: str) -> float:
+    digits = "".join(ch for ch in text if ch.isdigit() or ch == ".")
+    return float(digits) if digits else 0.0
+
+
+def _write_index(outputs: dict[str, Path], today: str) -> None:
+    lines = ["# 图表索引\n"]
+    lines.append(f"生成日期：{today}\n")
+    lines.append("这些图片保存在 `docs/assets/`，会进入 Git，用于增强 README 和研究文档可读性。")
+    lines.append("图中的 S1/S2/... 对应各专题文档表格中的策略顺序。\n")
+    for name, path in outputs.items():
+        rel = path.relative_to(path.parent.parent).as_posix()
+        lines.append(f"- {name}: `{rel}`")
+    lines.append("\n## 第三层回撤优化图 S 编号")
+    for i, label in enumerate([
+        "主策略：双低+到期+缓冲x2",
+        "三层组合+层内缓冲",
+        "三层缓冲+市场温度MA60降至70%",
+        "三层缓冲+市场温度MA60降至50%",
+        "三层缓冲+波动目标14%",
+        "三层缓冲+波动目标16%",
+        "三层缓冲+分散N约34",
+        "双策略组合：主50%+三层50%",
+    ], 1):
+        lines.append(f"- S{i}: {label}")
+    lines.append("\n## 执行成本图 E 编号")
+    for i, label in enumerate([
+        "基线",
+        "到期过滤",
+        "到期过滤+缓冲带x2",
+    ], 1):
+        lines.append(f"- E{i}: {label}")
+    (DOCS_ASSETS_DIR.parent / "charts.md").write_text("\n".join(lines), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    run()

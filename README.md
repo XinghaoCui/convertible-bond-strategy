@@ -91,9 +91,12 @@ python -m src.backtest.run_execution  # 成本/滑点压力测试 + 缓冲带落
 python -m src.backtest.run_optimizations # 多方向优化实验
 python -m src.backtest.run_priority_optimizations # 第二层重点优化实验
 python -m src.backtest.run_drawdown_optimizations # 第三层收益/回撤优化实验
+python -m src.reports.build_charts # 把核心结果转成 docs/assets 可提交图表
+python -m src.paper_trading.generate_signals --strategy baseline_buffer # 模拟盘主策略信号
+python -m src.paper_trading.generate_signals --strategy layered_ma60 # 模拟盘回撤改良候选信号
 ```
 
-数据源细节见 `docs/data_sources.md`，回测方法见 `docs/backtest.md`，增强与样本外验证见 `docs/enhancements.md`，多方向优化实验见 `docs/optimizations.md`，第二层重点优化见 `docs/priority_optimizations.md`，收益/回撤优化见 `docs/drawdown_optimizations.md`。
+数据源细节见 `docs/data_sources.md`，回测方法见 `docs/backtest.md`，增强与样本外验证见 `docs/enhancements.md`，多方向优化实验见 `docs/optimizations.md`，第二层重点优化见 `docs/priority_optimizations.md`，收益/回撤优化见 `docs/drawdown_optimizations.md`，图表索引见 `docs/charts.md`，模拟盘环境见 `docs/paper_trading.md`。
 
 ## 当前状态
 
@@ -171,4 +174,19 @@ python -m src.backtest.run_drawdown_optimizations # 第三层收益/回撤优化
 当前新增「回撤改良候选」：三层组合 + 层内缓冲 + 市场温度MA60降至70%
 ```
 
-下一步：对 MA60 降仓版和波动目标版做参数稳健性与分年份归因；不要急着模拟盘或替换主策略。
+图表化展示：
+
+![第三层收益回撤散点](docs/assets/drawdown_risk_return_2026-06-07.png)
+
+![执行成本冲击](docs/assets/execution_cost_impact_2026-06-07.png)
+
+模拟盘环境：
+
+```text
+已新增 src/paper_trading/generate_signals.py
+已跑通 baseline_buffer 与 layered_ma60 两个纸面信号
+当前本地数据最新信号日：2026-06-03
+输出目录：data/paper/YYYY-MM-DD/<strategy>/
+```
+
+当前仍不直接替换主策略。下一步研究侧做 MA60 降仓版和波动目标版参数稳健性与分年份归因；落地侧用模拟盘记录真实滑点和执行问题。

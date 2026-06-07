@@ -13,6 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 # 本地数据与报告目录（默认不进 Git，见 .gitignore）
 DATA_DIR = REPO_ROOT / "data"
 REPORTS_DIR = REPO_ROOT / "reports"
+DOCS_ASSETS_DIR = REPO_ROOT / "docs" / "assets"
 
 # 可转债全域快照存放处，按日期分目录
 CB_UNIVERSE_DIR = DATA_DIR / "cb_universe"
@@ -62,5 +63,5 @@ REQUEST_SLEEP_SEC = 2.0
 def ensure_dirs() -> None:
     """确保本地数据与报告目录存在。"""
     for d in (DATA_DIR, REPORTS_DIR, CB_UNIVERSE_DIR, CB_DAILY_DIR, STOCK_DAILY_DIR,
-              ADJ_LOGS_DIR, VALUE_ANALYSIS_DIR):
+              ADJ_LOGS_DIR, VALUE_ANALYSIS_DIR, DOCS_ASSETS_DIR):
         d.mkdir(parents=True, exist_ok=True)

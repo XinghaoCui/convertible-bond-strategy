@@ -389,19 +389,53 @@ docs/data_sources.md：完整数据源说明与字段字典
   3. 分年份归因：看降仓到底在哪些年份降低回撤，是否依赖单一年份。
 ```
 
+图表化与模拟盘环境第一版已完成（2026-06-07）：
+
+```text
+新增：
+  - src/reports/build_charts.py
+  - src/paper_trading/generate_signals.py
+  - docs/charts.md
+  - docs/paper_trading.md
+  - docs/assets/priority_risk_return_2026-06-07.png
+  - docs/assets/drawdown_risk_return_2026-06-07.png
+  - docs/assets/drawdown_year_returns_2026-06-07.png
+  - docs/assets/execution_cost_impact_2026-06-07.png
+
+图表化：
+  - reports/ 默认不进 Git，所以新增 build_charts，把关键 JSON 报告转成 docs/assets 下的可提交图片。
+  - README、docs/drawdown_optimizations.md、docs/priority_optimizations.md 已嵌入图片。
+  - 图内使用 S1/S2/E1 这类英文编号，避免 matplotlib 中文字体缺失；映射写在 docs/charts.md。
+
+模拟盘：
+  - 当前只做纸面信号，不接券商，不真实下单。
+  - 已跑通 baseline_buffer：双低 + 到期过滤 + 缓冲带x2。
+  - 已跑通 layered_ma60：三层组合 + 层内缓冲 + 市场温度MA60降至70%。
+  - 当前本地数据最新信号日是 2026-06-03。
+  - 输出在 data/paper/2026-06-03/<strategy>/orders.csv、candidates.csv、summary.md。
+  - data/paper 不进 Git，避免提交每日流水、资金和持仓信息。
+
+当前模拟盘结果提示：
+  - baseline_buffer 在空仓状态下输出 20 条等权建仓建议。
+  - layered_ma60 当前市场温度触发 70% 仓位，留 30% 现金。
+```
+
 当前正在做什么：
 
 ```text
-已按用户要求回到策略优化做了一轮系统实验。当前主策略暂不替换。
-下一步可以二选一：
-  A. 继续优化：做 MA60 降仓版与波动目标版的参数稳健性和分年份归因；
-  B. 落地验证：做阶段 5 模拟盘候选池和真实滑点日志。
+已总结本轮优化，并开始阶段 5 模拟盘环境搭建。
+研究侧当前主策略暂不替换：
+  - 稳健主线：双低 + 到期过滤 + 缓冲带x2
+  - 收益候选：三层组合 + 层内缓冲
+  - 回撤改良候选：三层组合 + 层内缓冲 + 市场温度MA60降至70%
+
+落地侧已经能生成纸面候选池和调仓建议，但还没有自动更新持仓、记录成交回报、统计真实滑点。
 ```
 
 下一步——下一个 agent 开工先做：
 
 ```text
-优先选项 A（若用户还想优化）：MA60 降仓版与波动目标版稳健性检查。
+优先选项 A（研究侧）：MA60 降仓版与波动目标版稳健性检查。
    目标：确认第三层回撤改良是否稳健，而不是单一参数碰巧有效。
    做法：
      - MA40/60/80/100，降至60/70/80%
@@ -410,16 +444,15 @@ docs/data_sources.md：完整数据源说明与字段字典
      - 分年份收益归因，尤其看2021/2022/2024/2025
    对比：主策略、三层缓冲、三层缓冲+MA60降至70%、三层缓冲+波动目标14/16%。
 
-优先选项 B（若用户想落地）：新增每日候选池/调仓建议脚本（建议名：src/live/daily_signal.py 或 src/backtest/run_paper.py）
-   输入：现有 double_low_panel、日线 open/close、到期过滤、buffer_mult=2.0、上一期持仓（没有则空仓）。
-   输出：reports/paper_signal_<日期>.md/json，包含候选排名、保留/买入/卖出、目标权重、风控字段。
+优先选项 B（落地侧）：完善模拟盘复盘闭环。
+   已有：src/paper_trading/generate_signals.py 可生成候选池和调仓建议。
+   下一步：
+     - 新增 data/paper/positions.csv 自动更新或半自动更新流程。
+     - 新增 data/paper/trades.csv，记录计划成交价、实际成交价、成交额、滑点bp、是否放弃成交、原因。
+     - 新增模拟盘复盘脚本，按日汇总 orders/trades/positions，输出 reports/paper_daily_<日期>.md。
+     - 把 baseline_buffer 和 layered_ma60 并行跟踪 2~4 周，比较真实滑点、换手、未成交情况。
 
-然后新建模拟盘日志模板：
-   data/paper/positions.csv      当前纸面持仓
-   data/paper/trades.csv         计划成交价、实际成交价、成交额、滑点bp、是否放弃成交、原因
-   reports/paper_daily_<日期>.md 每日复盘
-
-把真实执行口径写清：
+真实执行口径必须写清：
    - 信号仍然 t 日收盘产生，t+1 执行；
    - 遇到停牌或成交额太低，不强行成交，日志中记录 skipped；
    - 每次模拟盘先按推荐版本跑 2~4 周，再决定是否谈实盘。
@@ -458,6 +491,9 @@ python -m src.backtest.run_execution  # 成本/滑点压力测试 + 缓冲带落
 python -m src.backtest.run_optimizations # 多方向优化实验
 python -m src.backtest.run_priority_optimizations # 第二层重点优化实验
 python -m src.backtest.run_drawdown_optimizations # 第三层收益/回撤优化实验
+python -m src.reports.build_charts # 生成 docs/assets 下的可提交图表
+python -m src.paper_trading.generate_signals --strategy baseline_buffer # 模拟盘主策略信号
+python -m src.paper_trading.generate_signals --strategy layered_ma60 # 模拟盘回撤改良候选信号
 产物：data/ 下各类面板，reports/ 下各阶段报告与净值图（均不进 Git）
 ```
 
