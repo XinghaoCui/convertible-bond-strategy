@@ -89,9 +89,10 @@ python -m src.backtest.run_downward   # 下修事件研究 + 预判策略
 python -m src.backtest.run_weighting  # 双低分配比（价格 vs 溢价率）扫描
 python -m src.backtest.run_execution  # 成本/滑点压力测试 + 缓冲带落地性评估
 python -m src.backtest.run_optimizations # 多方向优化实验
+python -m src.backtest.run_priority_optimizations # 第二层重点优化实验
 ```
 
-数据源细节见 `docs/data_sources.md`，回测方法见 `docs/backtest.md`，增强与样本外验证见 `docs/enhancements.md`，多方向优化实验见 `docs/optimizations.md`。
+数据源细节见 `docs/data_sources.md`，回测方法见 `docs/backtest.md`，增强与样本外验证见 `docs/enhancements.md`，多方向优化实验见 `docs/optimizations.md`，第二层重点优化见 `docs/priority_optimizations.md`。
 
 ## 当前状态
 
@@ -150,4 +151,14 @@ python -m src.backtest.run_optimizations # 多方向优化实验
 流动性过滤降回撤但压收益，适合放到模拟盘执行层而非硬选券过滤
 ```
 
-下一步：优先研究「分层组合 + 降换手机制」和「下修 sleeve 精细化」；同时推进阶段 5 模拟盘准备，生成每日候选池、调仓建议和真实滑点日志。
+第二层重点优化：
+
+```text
+三层组合+层内缓冲：20bp 全样本 12.19%/夏普0.84，OOS 17.34%/夏普1.11，换手 648.51%
+50bp 下仍有全样本 10.03%/夏普0.71，OOS 14.24%/夏普0.94
+月度三层组合与层内缓冲结果接近，说明三层组合更怕过度交易
+精细下修 sleeve 反而弱化，说明下修 alpha 不能靠简单静态过滤器堆出来
+20日信号平滑只适合作为降换手备选，不是收益增强主线
+```
+
+下一步：对「三层组合 + 层内缓冲」做稳健性检查，并与当前主策略并行进入模拟盘候选；不要立刻替换主策略。
