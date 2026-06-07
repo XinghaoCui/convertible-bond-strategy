@@ -30,6 +30,7 @@ class BacktestResult:
     nav: pd.Series                      # 每日净值（起点 1.0）
     holdings_count: pd.Series           # 每个调仓段的持仓只数
     turnover: pd.Series                 # 每个调仓日的单边换手率
+    cost: pd.Series                     # 每个调仓日的交易成本 / 调仓前组合净值
     rebalances: list = field(default_factory=list)
     params: dict = field(default_factory=dict)
 
@@ -45,6 +46,7 @@ def run_backtest(
     end: str | None = None,
     eligible_wide: pd.DataFrame | None = None,
     buffer_mult: float = 1.0,
+    cost_bps_wide: pd.DataFrame | None = None,
 ) -> BacktestResult:
     """跑一次回测。三张 wide 表均为 date(index) × bond_code(columns)。
 
@@ -63,6 +65,9 @@ def run_backtest(
     open_px = open_wide.reindex(calendar)
     score = score_wide.reindex(calendar)
     cost_rate = cost_bps / 1e4
+    cost_rate_wide = None
+    if cost_bps_wide is not None:
+        cost_rate_wide = cost_bps_wide.reindex(index=calendar, columns=close_wide.columns) / 1e4
 
     # 每只券最后一个有真实收盘价的日期，用于退市判断
     last_valid = raw_close.apply(lambda c: c.last_valid_index())
@@ -80,7 +85,7 @@ def run_backtest(
     cash = 1.0
 
     nav_idx, nav_val = [], []
-    hold_counts, turnovers, rebs = {}, {}, []
+    hold_counts, turnovers, costs, rebs = {}, {}, {}, []
 
     exec_set = set(exec_days)
     pos_to_day = {d: i for i, d in enumerate(calendar)}
@@ -91,13 +96,14 @@ def run_backtest(
     for d in calendar:
         if d in exec_set:
             sd = exec_map[d]
-            cash, shares, n_sel, turn = _rebalance(
+            cash, shares, n_sel, turn, cost_pct = _rebalance(
                 d, sd, shares, cash, open_px, close_ff, raw_close,
                 score, last_valid, n_hold, cost_rate, eligible_wide, calendar, pos_to_day,
-                buffer_mult,
+                buffer_mult, cost_rate_wide,
             )
             hold_counts[d] = n_sel
             turnovers[d] = turn
+            costs[d] = cost_pct
             rebs.append(d)
         # 当日收盘净值
         px = close_ff.loc[d]
@@ -110,16 +116,18 @@ def run_backtest(
         nav=nav,
         holdings_count=pd.Series(hold_counts).sort_index(),
         turnover=pd.Series(turnovers).sort_index(),
+        cost=pd.Series(costs).sort_index(),
         rebalances=rebs,
         params={"n_hold": n_hold, "freq": freq, "cost_bps": cost_bps,
                 "buffer_mult": buffer_mult,
+                "dynamic_cost": cost_bps_wide is not None,
                 "start": str(nav.index[0].date()), "end": str(nav.index[-1].date())},
     )
 
 
 def _rebalance(d, sd, shares, cash, open_px, close_ff, raw_close, score,
                last_valid, n_hold, cost_rate, eligible_wide, calendar, pos_to_day,
-               buffer_mult=1.0):
+               buffer_mult=1.0, cost_rate_wide=None):
     """在执行日 d 的开盘，把组合调成等权 top N（信号取自 sd 收盘）。"""
     o = open_px.loc[d]
     sc = score.loc[sd]
@@ -169,6 +177,7 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, raw_close, score,
         tgt_each = 0.0
 
     traded_value = 0.0
+    cost = 0.0
     union = set(map(str, target)) | {b for b in shares[shares != 0].index if b in tradable_set}
     for b in union:
         op = o.get(b)
@@ -178,10 +187,16 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, raw_close, score,
         tgt_val = tgt_each if b in set(map(str, target)) else 0.0
         trade = tgt_val - cur_val
         traded_value += abs(trade)
+        rate = cost_rate
+        if cost_rate_wide is not None:
+            dyn = cost_rate_wide.loc[d].get(b)
+            if dyn is not None and np.isfinite(dyn):
+                rate = float(dyn)
+        cost += abs(trade) * rate
         cash -= trade
         shares[b] = tgt_val / op
 
-    cost = traded_value * cost_rate
     cash -= cost
     turn = traded_value / port_val if port_val > 0 else 0.0
-    return cash, shares, len(target), turn
+    cost_pct = cost / port_val if port_val > 0 else 0.0
+    return cash, shares, len(target), turn, cost_pct
