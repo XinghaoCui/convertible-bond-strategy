@@ -53,6 +53,9 @@ def run_backtest(
 
     buffer_mult>1 启用降换手缓冲带：持仓只要仍在 top (buffer_mult×N) 内就保留，
     跌出该更宽的带才换出，减少边际券来回换仓的成本。buffer_mult=1 即严格 top N。
+
+    target_weight_wide 传入时按逐券目标权重交易。若单日权重和小于 1，剩余部分保留现金；
+    若权重和大于 1，则归一化到 100% 仓位，避免误传参数造成杠杆。
     """
     calendar = close_wide.index
     if start:
@@ -162,7 +165,10 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, raw_close, score,
         tw = tw[tw > 0]
         target = list(map(str, tw.sort_values(ascending=False).index))
         if len(target):
-            target_weights = (tw / tw.sum()).to_dict()
+            weight_sum = float(tw.sum())
+            if weight_sum > 1.0:
+                tw = tw / weight_sum
+            target_weights = tw.to_dict()
     ranked = list(elig.sort_values().index)        # 双低分升序，最好的在前
     if target_weights is not None:
         pass

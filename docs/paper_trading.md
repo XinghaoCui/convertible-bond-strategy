@@ -1,6 +1,6 @@
 # 模拟盘环境
 
-本页记录模拟盘环境搭建。当前阶段只做纸面模拟：生成候选池、调仓建议和复盘日志，不连接券商、不真实下单。
+本页记录模拟盘环境搭建。当前阶段只做纸面模拟：生成候选池、调仓建议、成交模板、复盘日志和图表，不连接券商、不真实下单。
 
 ## 目标
 
@@ -17,7 +17,9 @@
 | 策略代码 | 含义 | 用途 |
 | --- | --- | --- |
 | baseline_buffer | 双低 + 到期过滤 + 缓冲带x2 | 当前稳健主线 |
-| layered_ma60 | 三层组合 + 层内缓冲 + 市场温度MA60降至70% | 回撤改良候选 |
+| layered_ma60 | 三层组合 + 层内缓冲 + 市场温度MA60降至70% | MA降仓观察策略（已实现） |
+
+研究侧当前更均衡的回撤控制候选是 `layered_vol18_floor70` 这类波动目标版本。它还没有接入模拟盘脚本；当前脚本先保持两个策略，避免模拟盘一开始过散。
 
 ## 运行命令
 
@@ -26,6 +28,7 @@
 ```bash
 python -m src.paper_trading.generate_signals --strategy baseline_buffer
 python -m src.paper_trading.generate_signals --strategy layered_ma60
+python -m src.paper_trading.review_daily --date 2026-06-03 --strategy baseline_buffer
 ```
 
 本机建议使用 Windows Python：
@@ -33,26 +36,47 @@ python -m src.paper_trading.generate_signals --strategy layered_ma60
 ```powershell
 py -3.14 -B -m src.paper_trading.generate_signals --strategy baseline_buffer
 py -3.14 -B -m src.paper_trading.generate_signals --strategy layered_ma60
+py -3.14 -B -m src.paper_trading.review_daily --date 2026-06-03 --strategy baseline_buffer
 ```
 
-输出目录：
+没有真实成交、只验证链路时，可以用计划价做纸面成交：
+
+```bash
+python -m src.paper_trading.review_daily --date 2026-06-03 --strategy baseline_buffer --assume-paper-filled
+```
+
+确认要把复盘后的持仓写回总表时，再加：
+
+```bash
+python -m src.paper_trading.review_daily --date 2026-06-03 --strategy baseline_buffer --assume-paper-filled --update-positions
+```
+
+## 输出目录
 
 ```text
 data/paper/YYYY-MM-DD/<strategy>/orders.csv
 data/paper/YYYY-MM-DD/<strategy>/candidates.csv
+data/paper/YYYY-MM-DD/<strategy>/trades_template.csv
 data/paper/YYYY-MM-DD/<strategy>/summary.md
+data/paper/YYYY-MM-DD/<strategy>/candidate_scores.png
+data/paper/YYYY-MM-DD/<strategy>/target_weights.png
+data/paper/YYYY-MM-DD/<strategy>/review.md
+data/paper/YYYY-MM-DD/<strategy>/positions_after.csv
+data/paper/YYYY-MM-DD/<strategy>/trade_amount.png
+data/paper/YYYY-MM-DD/<strategy>/order_status.png
+data/paper/YYYY-MM-DD/<strategy>/slippage.png
+reports/paper_daily_YYYY-MM-DD_<strategy>.md
 ```
 
-`data/paper` 不进 Git，因为它会包含每日模拟盘流水和可能的资金信息。
+`data/paper` 和 `reports` 不进 Git，因为它们会包含每日模拟盘流水和可能的资金信息。
 
 ## 持仓文件
 
-如果还没有持仓文件，脚本会按空仓处理，输出第一次建仓建议。
-
-后续可以维护：
+如果还没有持仓文件，脚本会按空仓处理，输出第一次建仓建议。第一次运行信号脚本时会自动创建：
 
 ```text
 data/paper/positions.csv
+data/paper/trades.csv
 ```
 
 推荐字段：
@@ -62,9 +86,10 @@ data/paper/positions.csv
 | strategy | 策略代码，例如 baseline_buffer |
 | bond_code | 转债代码 |
 | current_weight | 当前纸面持仓权重 |
-| target_weight | 上次目标权重，可选 |
-| shares | 纸面持有张数，可选 |
-| last_price | 上次记录价格，可选 |
+| target_weight | 上次目标权重 |
+| shares | 纸面持有张数，可先不填 |
+| last_price | 上次记录价格 |
+| updated_at | 持仓更新时间 |
 
 最小可用格式：
 
@@ -73,13 +98,77 @@ strategy,bond_code,current_weight
 baseline_buffer,110000,0.05
 ```
 
+当前仍按权重管理纸面持仓。下一层实盘前检查再加入整数手、账户现金、最小交易单位和券商成交回报。
+
+## 成交日志
+
+`generate_signals` 会在当天策略目录下生成 `trades_template.csv`。模拟成交后，把成交结果追加到：
+
+```text
+data/paper/trades.csv
+```
+
+推荐字段：
+
+| 字段 | 说明 |
+| --- | --- |
+| order_id | 与 orders.csv 对齐的订单编号 |
+| signal_date | 信号日期 |
+| execution_date | 模拟成交日期 |
+| strategy | 策略代码 |
+| bond_code | 转债代码 |
+| bond_name | 转债名称 |
+| action | BUY / SELL |
+| planned_price | 计划价格 |
+| actual_price | 实际成交价 |
+| planned_amount | 计划成交金额 |
+| actual_amount | 实际成交金额 |
+| status | FILLED / PARTIAL / SKIPPED / CANCELLED / FAILED / PLANNED |
+| reason | 未成交或放弃原因 |
+| slippage_bp | 可手填；不填时复盘脚本会按计划价和实际价计算 |
+| notes | 备注 |
+
+买入滑点：
+
+```text
+(actual_price - planned_price) / planned_price × 10000
+```
+
+卖出滑点：
+
+```text
+(planned_price - actual_price) / planned_price × 10000
+```
+
+正数统一表示不利滑点。
+
+## 图表
+
+信号生成图：
+
+```text
+candidate_scores.png   前 20 候选券双低分
+target_weights.png     目标持仓权重
+```
+
+日终复盘图：
+
+```text
+trade_amount.png   BUY/SELL 计划金额
+order_status.png   订单状态数量
+slippage.png       滑点分布
+```
+
+这些图主要用来快速发现执行问题：是否交易过于集中，是否仍有大量订单未处理，是否滑点突然变大。
+
 ## 当前限制
 
 ```text
-1. 目前只生成订单草稿，不自动更新 positions.csv。
-2. 没有接券商接口，也没有真实成交回报。
+1. 没有接券商接口，也没有真实成交回报。
+2. positions.csv 只在 review_daily 加 --update-positions 时更新，避免误覆盖。
 3. layered_ma60 的 MA60 降仓只控制总仓位，剩余仓位视作现金。
 4. 信号依赖本地 data/，若数据没有更新，模拟盘日期也不会更新。
+5. 当前仍按权重管理纸面持仓，尚未加入整数手、账户现金和最小交易单位。
 ```
 
-下一步是加入“复盘输入”：记录实际成交价、成交金额、未成交原因和滑点，用 2 到 4 周观察回测成本假设是否可信。
+下一步是连续 2 到 4 周记录实际成交价、成交金额、未成交原因和滑点，用真实执行日志替代回测里的 proxy 滑点模型。

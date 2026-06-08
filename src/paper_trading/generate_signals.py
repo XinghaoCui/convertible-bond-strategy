@@ -12,7 +12,11 @@ import argparse
 import datetime as dt
 from pathlib import Path
 
+import matplotlib
 import pandas as pd
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
 
 from src.backtest.benchmark import load_cbond_index
 from src.backtest.loader import aligned_wides
@@ -23,11 +27,23 @@ from src.strategy.signals import make_score
 from src.strategy.timing import exposure_from_trend
 
 PAPER_DIR = DATA_DIR / "paper"
+POSITIONS_PATH = PAPER_DIR / "positions.csv"
+TRADES_PATH = PAPER_DIR / "trades.csv"
+
+POSITION_COLUMNS = [
+    "strategy", "bond_code", "current_weight", "target_weight", "shares", "last_price", "updated_at",
+]
+TRADE_COLUMNS = [
+    "order_id", "signal_date", "execution_date", "strategy", "bond_code", "bond_name", "action",
+    "planned_price", "actual_price", "planned_amount", "actual_amount", "status",
+    "reason", "slippage_bp", "notes",
+]
 
 
 def run(strategy: str = "baseline_buffer", capital: float = 100_000.0, date: str | None = None) -> dict[str, Path]:
     ensure_dirs()
     PAPER_DIR.mkdir(parents=True, exist_ok=True)
+    _ensure_journals()
     score_wide, _, close_wide = aligned_wides()
     raw_score = make_score("raw").reindex(index=score_wide.index, columns=score_wide.columns)
     masks = build_filter_masks(raw_score)
@@ -50,20 +66,33 @@ def run(strategy: str = "baseline_buffer", capital: float = 100_000.0, date: str
     else:
         raise ValueError(f"未知策略：{strategy}")
 
-    orders = _orders(target, current, panel, capital)
+    orders = _orders(target, current, panel, capital, strategy, signal_date)
     candidates = _candidates(raw_score, eligible, signal_date, panel)
+    trade_template = _trade_template(orders, signal_date, strategy)
     out_dir = PAPER_DIR / signal_date.strftime("%Y-%m-%d") / strategy
     out_dir.mkdir(parents=True, exist_ok=True)
     orders_path = out_dir / "orders.csv"
     candidates_path = out_dir / "candidates.csv"
+    trades_template_path = out_dir / "trades_template.csv"
     md_path = out_dir / "summary.md"
     orders.to_csv(orders_path, index=False, encoding="utf-8-sig")
     candidates.to_csv(candidates_path, index=False, encoding="utf-8-sig")
-    _write_summary(md_path, strategy, strategy_note, signal_date, cash_weight, orders, candidates)
+    trade_template.to_csv(trades_template_path, index=False, encoding="utf-8-sig")
+    charts = _plot_signal(out_dir, strategy, orders, candidates)
+    _write_summary(md_path, strategy, strategy_note, signal_date, cash_weight, orders, candidates, charts)
     print(f"[paper] strategy={strategy} signal_date={signal_date.date()}")
     print(f"[paper] orders: {orders_path}")
     print(f"[paper] candidates: {candidates_path}")
-    return {"orders": orders_path, "candidates": candidates_path, "summary": md_path}
+    print(f"[paper] trades template: {trades_template_path}")
+    return {"orders": orders_path, "candidates": candidates_path,
+            "trades_template": trades_template_path, "summary": md_path}
+
+
+def _ensure_journals() -> None:
+    if not POSITIONS_PATH.exists():
+        pd.DataFrame(columns=POSITION_COLUMNS).to_csv(POSITIONS_PATH, index=False, encoding="utf-8-sig")
+    if not TRADES_PATH.exists():
+        pd.DataFrame(columns=TRADE_COLUMNS).to_csv(TRADES_PATH, index=False, encoding="utf-8-sig")
 
 
 def _choose_date(score: pd.DataFrame, close: pd.DataFrame, date: str | None) -> pd.Timestamp:
@@ -136,7 +165,8 @@ def _trend_exposure(d: pd.Timestamp) -> float:
     return float(exp.iloc[-1])
 
 
-def _orders(target: pd.Series, current: pd.Series, panel: pd.DataFrame, capital: float) -> pd.DataFrame:
+def _orders(target: pd.Series, current: pd.Series, panel: pd.DataFrame, capital: float,
+            strategy: str, signal_date: pd.Timestamp) -> pd.DataFrame:
     idx = sorted(set(target.index) | set(current.index))
     rows = []
     for code in idx:
@@ -144,15 +174,85 @@ def _orders(target: pd.Series, current: pd.Series, panel: pd.DataFrame, capital:
         cw = float(current.get(code, 0.0))
         diff = tw - cw
         row = _describe(code, panel)
+        planned_price = row.get("price", "")
         row.update({
+            "signal_date": signal_date.date().isoformat(),
+            "strategy": strategy,
+            "order_id": f"{signal_date.date().isoformat()}_{strategy}_{code}",
             "current_weight": round(cw, 6),
             "target_weight": round(tw, 6),
             "trade_weight": round(diff, 6),
             "trade_amount": round(diff * capital, 2),
+            "planned_price": planned_price,
+            "planned_amount": round(abs(diff) * capital, 2),
             "action": "BUY" if diff > 0.002 else "SELL" if diff < -0.002 else "HOLD",
         })
         rows.append(row)
-    return pd.DataFrame(rows).sort_values(["action", "trade_weight"], ascending=[True, False])
+    cols = ["order_id", "signal_date", "strategy", "bond_code", "bond_name", "action",
+            "current_weight", "target_weight", "trade_weight", "trade_amount",
+            "planned_price", "planned_amount", "price", "premium_pct", "conv_value",
+            "rating", "maturity_date"]
+    out = pd.DataFrame(rows).sort_values(["action", "trade_weight"], ascending=[True, False])
+    return out[[c for c in cols if c in out.columns]]
+
+
+def _trade_template(orders: pd.DataFrame, signal_date: pd.Timestamp, strategy: str) -> pd.DataFrame:
+    todo = orders[orders["action"].isin(["BUY", "SELL"])].copy()
+    rows = []
+    for _, r in todo.iterrows():
+        rows.append({
+            "order_id": r["order_id"],
+            "signal_date": signal_date.date().isoformat(),
+            "execution_date": "",
+            "strategy": strategy,
+            "bond_code": r["bond_code"],
+            "bond_name": r.get("bond_name", ""),
+            "action": r["action"],
+            "planned_price": r.get("planned_price", ""),
+            "actual_price": "",
+            "planned_amount": r.get("planned_amount", ""),
+            "actual_amount": "",
+            "status": "PLANNED",
+            "reason": "",
+            "slippage_bp": "",
+            "notes": "",
+        })
+    return pd.DataFrame(rows, columns=TRADE_COLUMNS)
+
+
+def _plot_signal(out_dir: Path, strategy: str, orders: pd.DataFrame, candidates: pd.DataFrame) -> dict[str, Path]:
+    charts: dict[str, Path] = {}
+    if not candidates.empty and "double_low" in candidates.columns:
+        top = candidates.head(20).copy()
+        labels = top["bond_code"].astype(str)
+        fig, ax = plt.subplots(figsize=(9.0, 4.8))
+        ax.bar(range(len(top)), pd.to_numeric(top["double_low"], errors="coerce"), color="#2563eb")
+        ax.set_title(f"{strategy}: Top Candidate Double-Low Scores")
+        ax.set_ylabel("double_low")
+        ax.set_xticks(range(len(top)), labels, rotation=60, ha="right", fontsize=8)
+        ax.grid(axis="y", alpha=0.25)
+        fig.tight_layout()
+        path = out_dir / "candidate_scores.png"
+        fig.savefig(path, dpi=140)
+        plt.close(fig)
+        charts["candidate_scores"] = path
+
+    held = orders[pd.to_numeric(orders["target_weight"], errors="coerce") > 0].copy()
+    if not held.empty:
+        held = held.sort_values("target_weight", ascending=False)
+        labels = held["bond_code"].astype(str)
+        fig, ax = plt.subplots(figsize=(9.0, 4.8))
+        ax.bar(range(len(held)), pd.to_numeric(held["target_weight"], errors="coerce") * 100, color="#16a34a")
+        ax.set_title(f"{strategy}: Target Weights")
+        ax.set_ylabel("weight %")
+        ax.set_xticks(range(len(held)), labels, rotation=60, ha="right", fontsize=8)
+        ax.grid(axis="y", alpha=0.25)
+        fig.tight_layout()
+        path = out_dir / "target_weights.png"
+        fig.savefig(path, dpi=140)
+        plt.close(fig)
+        charts["target_weights"] = path
+    return charts
 
 
 def _candidates(raw_score, eligible, d: pd.Timestamp, panel: pd.DataFrame, n: int = 50) -> pd.DataFrame:
@@ -183,7 +283,8 @@ def _describe(code: str, panel: pd.DataFrame) -> dict:
 
 
 def _write_summary(path: Path, strategy: str, note: str, signal_date: pd.Timestamp,
-                   cash_weight: float, orders: pd.DataFrame, candidates: pd.DataFrame) -> None:
+                   cash_weight: float, orders: pd.DataFrame, candidates: pd.DataFrame,
+                   charts: dict[str, Path]) -> None:
     lines = [f"# 模拟盘信号：{strategy}\n"]
     lines.append(f"信号日期：{signal_date.date()}")
     lines.append(f"策略说明：{note}")
@@ -194,6 +295,10 @@ def _write_summary(path: Path, strategy: str, note: str, signal_date: pd.Timesta
     lines.append(f"- 保持：{int((orders['action'] == 'HOLD').sum())} 条\n")
     lines.append("## 前十候选")
     lines.append(candidates.head(10).to_markdown(index=False))
+    if charts:
+        lines.append("\n## 图表")
+        for name, chart_path in charts.items():
+            lines.append(f"- {name}: `{chart_path}`")
     path.write_text("\n".join(lines), encoding="utf-8")
 
 

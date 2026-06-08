@@ -29,6 +29,7 @@ def run() -> dict[str, Path]:
     priority = _load_latest("priority_optimizations_*.json")
     drawdown = _load_latest("drawdown_optimizations_*.json")
     execution = _load_latest("execution_*.json")
+    robustness = _load_latest("robustness_*.json")
 
     if priority:
         outputs["priority_scatter"] = _scatter(
@@ -52,6 +53,23 @@ def run() -> dict[str, Path]:
         )
     if execution:
         outputs["execution_cost"] = _execution_cost(execution, filename=f"execution_cost_impact_{today}.png")
+    if robustness:
+        selected = _selected_robustness(robustness["variants"])
+        outputs["robustness_scatter"] = _scatter(
+            selected,
+            cost_key="cost_dynamic",
+            title="Robustness: Dynamic Cost Return vs Drawdown",
+            filename=f"robustness_risk_return_{today}.png",
+            max_items=10,
+        )
+        outputs["robustness_ma"] = _robustness_heatmap(
+            robustness["variants"], group="ma", filename=f"robustness_ma_heatmap_{today}.png",
+            title="MA Robustness: Dynamic Sharpe",
+        )
+        outputs["robustness_vol"] = _robustness_heatmap(
+            robustness["variants"], group="vol", filename=f"robustness_vol_heatmap_{today}.png",
+            title="Vol Target Robustness: Dynamic Sharpe",
+        )
 
     _write_index(outputs, today)
     for name, path in outputs.items():
@@ -116,6 +134,19 @@ def _selected_drawdown(variants: list[dict]) -> list[dict]:
     return [by_label[k] for k in keep if k in by_label]
 
 
+def _selected_robustness(variants: list[dict]) -> list[dict]:
+    out = []
+    by_key = {v["key"]: v for v in variants}
+    for key in ("baseline_buffer", "layered_buffered"):
+        if key in by_key:
+            out.append(by_key[key])
+    for group in ("ma", "vol"):
+        ranked = sorted([v for v in variants if v.get("group") == group],
+                        key=lambda v: v["cost_dynamic"]["full"]["sharpe"], reverse=True)
+        out.extend(ranked[:4])
+    return out
+
+
 def _year_bars(variants: list[dict], filename: str) -> Path:
     years = ["2021", "2022", "2023", "2024", "2025", "2026"]
     fig, axes = plt.subplots(2, 1, figsize=(9.5, 6.2), sharex=True)
@@ -174,6 +205,52 @@ def _execution_cost(execution: dict, filename: str) -> Path:
     return path
 
 
+def _robustness_heatmap(variants: list[dict], group: str, filename: str, title: str) -> Path:
+    selected = [v for v in variants if v.get("group") == group]
+    if not selected:
+        path = DOCS_ASSETS_DIR / filename
+        return path
+    if group == "ma":
+        yvals = sorted({int(v["key"].split("_")[0].replace("ma", "")) for v in selected})
+        xvals = sorted({int(v["key"].split("_")[1].replace("exp", "")) / 100 for v in selected})
+        lookup = {
+            (int(v["key"].split("_")[0].replace("ma", "")),
+             int(v["key"].split("_")[1].replace("exp", "")) / 100): v
+            for v in selected
+        }
+        xlabel, ylabel = "Low exposure", "MA window"
+    else:
+        yvals = sorted({int(v["key"].split("_")[0].replace("vol", "")) / 100 for v in selected})
+        xvals = sorted({int(v["key"].split("_")[1].replace("floor", "")) / 100 for v in selected})
+        lookup = {
+            (int(v["key"].split("_")[0].replace("vol", "")) / 100,
+             int(v["key"].split("_")[1].replace("floor", "")) / 100): v
+            for v in selected
+        }
+        xlabel, ylabel = "Floor exposure", "Target vol"
+
+    matrix = [
+        [float(lookup[(y, x)]["cost_dynamic"]["full"]["sharpe"]) for x in xvals]
+        for y in yvals
+    ]
+    fig, ax = plt.subplots(figsize=(6.4, 4.8))
+    im = ax.imshow(matrix, cmap="YlGnBu", aspect="auto")
+    ax.set_title(title)
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel(ylabel)
+    ax.set_xticks(range(len(xvals)), [str(x) for x in xvals])
+    ax.set_yticks(range(len(yvals)), [str(y) for y in yvals])
+    for i, row in enumerate(matrix):
+        for j, v in enumerate(row):
+            ax.text(j, i, f"{v:.2f}", ha="center", va="center", fontsize=9)
+    fig.colorbar(im, ax=ax)
+    fig.tight_layout()
+    path = DOCS_ASSETS_DIR / filename
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    return path
+
+
 def _parse_cost_bps(text: str) -> float:
     digits = "".join(ch for ch in text if ch.isdigit() or ch == ".")
     return float(digits) if digits else 0.0
@@ -206,6 +283,11 @@ def _write_index(outputs: dict[str, Path], today: str) -> None:
         "到期过滤+缓冲带x2",
     ], 1):
         lines.append(f"- E{i}: {label}")
+    lines.append("\n## 稳健性图 R 编号")
+    lines.append("- R1: 主策略：双低+到期+缓冲x2")
+    lines.append("- R2: 三层组合+层内缓冲")
+    lines.append("- R3-R6: 动态滑点下夏普最高的 MA 降仓版本")
+    lines.append("- R7-R10: 动态滑点下夏普最高的波动目标版本")
     (DOCS_ASSETS_DIR.parent / "charts.md").write_text("\n".join(lines), encoding="utf-8")
 
 

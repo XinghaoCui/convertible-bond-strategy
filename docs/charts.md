@@ -1,14 +1,17 @@
 # 图表索引
 
-生成日期：2026-06-07
+生成日期：2026-06-08
 
 这些图片保存在 `docs/assets/`，会进入 Git，用于增强 README 和研究文档可读性。
 图中的 S1/S2/... 对应各专题文档表格中的策略顺序。
 
-- priority_scatter: `assets/priority_risk_return_2026-06-07.png`
-- drawdown_scatter: `assets/drawdown_risk_return_2026-06-07.png`
-- drawdown_years: `assets/drawdown_year_returns_2026-06-07.png`
-- execution_cost: `assets/execution_cost_impact_2026-06-07.png`
+- priority_scatter: `assets/priority_risk_return_2026-06-08.png`
+- drawdown_scatter: `assets/drawdown_risk_return_2026-06-08.png`
+- drawdown_years: `assets/drawdown_year_returns_2026-06-08.png`
+- execution_cost: `assets/execution_cost_impact_2026-06-08.png`
+- robustness_scatter: `assets/robustness_risk_return_2026-06-08.png`
+- robustness_ma: `assets/robustness_ma_heatmap_2026-06-08.png`
+- robustness_vol: `assets/robustness_vol_heatmap_2026-06-08.png`
 
 ## 第三层回撤优化图 S 编号
 - S1: 主策略：双低+到期+缓冲x2
@@ -24,3 +27,9 @@
 - E1: 基线
 - E2: 到期过滤
 - E3: 到期过滤+缓冲带x2
+
+## 稳健性图 R 编号
+- R1: 主策略：双低+到期+缓冲x2
+- R2: 三层组合+层内缓冲
+- R3-R6: 动态滑点下夏普最高的 MA 降仓版本
+- R7-R10: 动态滑点下夏普最高的波动目标版本

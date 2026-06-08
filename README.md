@@ -91,12 +91,14 @@ python -m src.backtest.run_execution  # 成本/滑点压力测试 + 缓冲带落
 python -m src.backtest.run_optimizations # 多方向优化实验
 python -m src.backtest.run_priority_optimizations # 第二层重点优化实验
 python -m src.backtest.run_drawdown_optimizations # 第三层收益/回撤优化实验
+python -m src.backtest.run_robustness # MA降仓/波动目标参数稳健性 + 热力图
 python -m src.reports.build_charts # 把核心结果转成 docs/assets 可提交图表
 python -m src.paper_trading.generate_signals --strategy baseline_buffer # 模拟盘主策略信号
-python -m src.paper_trading.generate_signals --strategy layered_ma60 # 模拟盘回撤改良候选信号
+python -m src.paper_trading.generate_signals --strategy layered_ma60 # 模拟盘 MA降仓观察信号（当前已实现）
+python -m src.paper_trading.review_daily --date 2026-06-03 --strategy baseline_buffer # 模拟盘日终复盘
 ```
 
-数据源细节见 `docs/data_sources.md`，回测方法见 `docs/backtest.md`，增强与样本外验证见 `docs/enhancements.md`，多方向优化实验见 `docs/optimizations.md`，第二层重点优化见 `docs/priority_optimizations.md`，收益/回撤优化见 `docs/drawdown_optimizations.md`，图表索引见 `docs/charts.md`，模拟盘环境见 `docs/paper_trading.md`。
+数据源细节见 `docs/data_sources.md`，回测方法见 `docs/backtest.md`，增强与样本外验证见 `docs/enhancements.md`，多方向优化实验见 `docs/optimizations.md`，第二层重点优化见 `docs/priority_optimizations.md`，收益/回撤优化见 `docs/drawdown_optimizations.md`，参数稳健性见 `docs/robustness.md`，图表索引见 `docs/charts.md`，模拟盘环境见 `docs/paper_trading.md`。
 
 ## 当前状态
 
@@ -158,8 +160,8 @@ python -m src.paper_trading.generate_signals --strategy layered_ma60 # 模拟盘
 第二层重点优化：
 
 ```text
-三层组合+层内缓冲：20bp 全样本 12.19%/夏普0.84，OOS 17.34%/夏普1.11，换手 648.51%
-50bp 下仍有全样本 10.03%/夏普0.71，OOS 14.24%/夏普0.94
+三层组合+层内缓冲：20bp 全样本 12.39%/夏普0.86，OOS 17.63%/夏普1.13，换手约 639%
+50bp 下仍有全样本 10.25%/夏普0.73，OOS 14.58%/夏普0.96
 月度三层组合与层内缓冲结果接近，说明三层组合更怕过度交易
 精细下修 sleeve 反而弱化，说明下修 alpha 不能靠简单静态过滤器堆出来
 20日信号平滑只适合作为降换手备选，不是收益增强主线
@@ -168,25 +170,41 @@ python -m src.paper_trading.generate_signals --strategy layered_ma60 # 模拟盘
 第三层收益/回撤优化：
 
 ```text
-三层缓冲+市场温度MA60降至70%：20bp 全样本 11.50%/回撤-21.87%/夏普0.88，OOS 14.52%/回撤-14.80%/夏普1.05
-三层缓冲+波动目标14%：20bp 全样本 10.89%/回撤-18.44%/夏普0.90，回撤最低但50bp收益较弱
+三层缓冲+市场温度MA60降至70%：20bp 全样本 11.04%/回撤-22.49%/夏普0.84，OOS 14.95%/夏普1.08
+三层缓冲+波动目标14%：20bp 全样本 11.18%/回撤-20.72%/夏普0.90，降回撤明显但高成本收益一般
+三层缓冲+波动目标18%：20bp 全样本 11.98%/回撤-21.36%/夏普0.89，收益保留更多
 防守层加权、价格软约束、回撤预算止损没有成为主线
-当前新增「回撤改良候选」：三层组合 + 层内缓冲 + 市场温度MA60降至70%
+当前新增「回撤控制候选」：三层组合 + 层内缓冲 + 波动目标18%/底仓70%
+```
+
+参数稳健性检查（现金仓位与再平衡成本计入引擎）：
+
+```text
+MA降仓：MA40/60/80/100 × 降至60/70/80%，动态滑点下最佳 MA40降至80% 为 10.00%/回撤-25.12%/夏普0.76
+波动目标：12/14/16/18% × 底仓50/60/70%，动态滑点下波动目标18%/底仓70% 为 10.74%/回撤-23.24%/夏普0.81
+波动目标能更稳定地压回撤；MA降仓在真实交易成本口径下换手和成本偏高
+当前不直接替换主策略，把波动目标18%/底仓70%作为回撤控制候选继续观察
 ```
 
 图表化展示：
 
-![第三层收益回撤散点](docs/assets/drawdown_risk_return_2026-06-07.png)
+![第三层收益回撤散点](docs/assets/drawdown_risk_return_2026-06-08.png)
 
-![执行成本冲击](docs/assets/execution_cost_impact_2026-06-07.png)
+![执行成本冲击](docs/assets/execution_cost_impact_2026-06-08.png)
+
+![稳健性收益回撤散点](docs/assets/robustness_risk_return_2026-06-08.png)
 
 模拟盘环境：
 
 ```text
 已新增 src/paper_trading/generate_signals.py
+已新增 src/paper_trading/review_daily.py
 已跑通 baseline_buffer 与 layered_ma60 两个纸面信号
+已生成 orders/candidates/trades_template/summary 和候选池、目标权重图
+已用 --assume-paper-filled 跑通日终复盘，输出 review/positions_after 和交易金额、状态、滑点图
 当前本地数据最新信号日：2026-06-03
 输出目录：data/paper/YYYY-MM-DD/<strategy>/
+下一步可把波动目标18%/底仓70%实现为第三个模拟盘策略版本
 ```
 
-当前仍不直接替换主策略。下一步研究侧做 MA60 降仓版和波动目标版参数稳健性与分年份归因；落地侧用模拟盘记录真实滑点和执行问题。
+当前仍不直接替换主策略。下一步落地侧连续 2~4 周记录真实成交价、成交金额、未成交原因和滑点；研究侧不再密集扫参数，优先用模拟盘验证执行成本。

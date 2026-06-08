@@ -25,7 +25,7 @@ from src.backtest.metrics import TRADING_DAYS, compute_metrics  # noqa: E402
 from src.config import DATA_DIR, REPORTS_DIR, ensure_dirs  # noqa: E402
 from src.strategy.filters import build_filter_masks, combine  # noqa: E402
 from src.strategy.signals import make_score  # noqa: E402
-from src.strategy.timing import apply_overlay, exposure_from_trend  # noqa: E402
+from src.strategy.timing import exposure_from_trend  # noqa: E402
 
 IS_END = "2022-12-31"
 OOS_START = "2023-01-01"
@@ -45,6 +45,7 @@ def run() -> dict:
     bench = load_cbond_index()
 
     base_navs = _base_navs(raw_score, open_w, close_w, maturity, field)
+    layered_w = base_navs["layered_weights"]
     rows, navs = [], {}
 
     def add(label: str, group: str, nav20: pd.Series, nav50: pd.Series,
@@ -76,10 +77,14 @@ def run() -> dict:
     if bench is not None:
         for ma, low in ((60, 0.70), (100, 0.70), (60, 0.50), (100, 0.50)):
             exp = exposure_from_trend(bench, layered20.nav.index, ma_window=ma, low_exposure=low)
+            w = _apply_exposure(layered_w, exp)
+            r20 = run_backtest(raw_score, open_w, close_w, n_hold=20, freq="W", cost_bps=20.0,
+                               eligible_wide=maturity, target_weight_wide=w)
+            r50 = run_backtest(raw_score, open_w, close_w, n_hold=20, freq="W", cost_bps=50.0,
+                               eligible_wide=maturity, target_weight_wide=w)
             add(f"三层缓冲+市场温度MA{ma}降至{int(low*100)}%", "market_timing",
-                apply_overlay(layered20.nav, exp), apply_overlay(layered50.nav, exp),
-                layered20.turnover, layered50.turnover,
-                "基准跌破均线时降低整体仓位，剩余视为现金。")
+                r20.nav, r50.nav, r20.turnover, r50.turnover,
+                "基准跌破均线时降低整体仓位，剩余保留现金，降仓/回补成本计入引擎。")
 
     # 2) 防守层加权：提高偏债防守层权重。
     defensive_specs = [
@@ -120,9 +125,14 @@ def run() -> dict:
     for target_vol, floor in ((0.14, 0.50), (0.16, 0.60), (0.18, 0.60)):
         exp20 = _vol_target_exposure(layered20.nav, target_vol=target_vol, floor=floor)
         exp50 = _vol_target_exposure(layered50.nav, target_vol=target_vol, floor=floor)
+        w20 = _apply_exposure(layered_w, exp20)
+        w50 = _apply_exposure(layered_w, exp50)
+        r20 = run_backtest(raw_score, open_w, close_w, n_hold=20, freq="W", cost_bps=20.0,
+                           eligible_wide=maturity, target_weight_wide=w20)
+        r50 = run_backtest(raw_score, open_w, close_w, n_hold=20, freq="W", cost_bps=50.0,
+                           eligible_wide=maturity, target_weight_wide=w50)
         add(f"三层缓冲+波动目标{int(target_vol*100)}%", "vol_target",
-            apply_overlay(layered20.nav, exp20), apply_overlay(layered50.nav, exp50),
-            layered20.turnover, layered50.turnover,
+            r20.nav, r50.nav, r20.turnover, r50.turnover,
             "20日实现波动超过目标时降仓。")
 
     # 6) 价格上限软约束。
@@ -146,9 +156,14 @@ def run() -> dict:
     for dd1, exp1, dd2, exp2 in ((0.08, 0.70, 0.12, 0.50), (0.10, 0.70, 0.15, 0.50)):
         exp20 = _drawdown_budget_exposure(layered20.nav, dd1, exp1, dd2, exp2)
         exp50 = _drawdown_budget_exposure(layered50.nav, dd1, exp1, dd2, exp2)
+        w20 = _apply_exposure(layered_w, exp20)
+        w50 = _apply_exposure(layered_w, exp50)
+        r20 = run_backtest(raw_score, open_w, close_w, n_hold=20, freq="W", cost_bps=20.0,
+                           eligible_wide=maturity, target_weight_wide=w20)
+        r50 = run_backtest(raw_score, open_w, close_w, n_hold=20, freq="W", cost_bps=50.0,
+                           eligible_wide=maturity, target_weight_wide=w50)
         add(f"三层缓冲+回撤预算{int(dd1*100)}/{int(dd2*100)}", "drawdown_budget",
-            apply_overlay(layered20.nav, exp20), apply_overlay(layered50.nav, exp50),
-            layered20.turnover, layered50.turnover,
+            r20.nav, r50.nav, r20.turnover, r50.turnover,
             "策略自身回撤超过阈值时降仓，信号滞后一日。")
 
     _plot(navs, today)
@@ -165,6 +180,7 @@ def run() -> dict:
 def _base_navs(raw_score, open_w, close_w, maturity, field) -> dict:
     layered_w = _layered_weights_buffered(raw_score, maturity, field)
     return {
+        "layered_weights": layered_w,
         "baseline20": run_backtest(raw_score, open_w, close_w, n_hold=20, freq="W", cost_bps=20.0,
                                   eligible_wide=maturity, buffer_mult=2.0),
         "baseline50": run_backtest(raw_score, open_w, close_w, n_hold=20, freq="W", cost_bps=50.0,
@@ -257,6 +273,11 @@ def _blend_nav(nav_base: pd.Series, nav_layered: pd.Series, w_layer: float) -> p
 def _blend_turnover(turn_base: pd.Series, turn_layered: pd.Series, w_layer: float) -> pd.Series:
     idx = turn_base.index.union(turn_layered.index).sort_values()
     return (1.0 - w_layer) * turn_base.reindex(idx).fillna(0.0) + w_layer * turn_layered.reindex(idx).fillna(0.0)
+
+
+def _apply_exposure(weights: pd.DataFrame, exposure: pd.Series) -> pd.DataFrame:
+    exp = exposure.reindex(weights.index).ffill().fillna(1.0).clip(lower=0.0, upper=1.0)
+    return weights.mul(exp, axis=0).fillna(0.0)
 
 
 def _vol_target_exposure(nav: pd.Series, target_vol: float, floor: float) -> pd.Series:
