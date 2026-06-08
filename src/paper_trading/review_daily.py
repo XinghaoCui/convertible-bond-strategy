@@ -2,6 +2,7 @@
 
 用法（仓库根）：
     python -m src.paper_trading.review_daily --date 2026-06-03 --strategy baseline_buffer
+    python -m src.paper_trading.review_daily --date 2026-06-03 --strategy layered_vol18_floor70
     python -m src.paper_trading.review_daily --date 2026-06-03 --strategy baseline_buffer --assume-paper-filled
 
 真实模拟盘时，把成交记录追加到 data/paper/trades.csv；没有真实成交时，
@@ -58,7 +59,7 @@ def run(strategy: str, date: str | None = None, assume_paper_filled: bool = Fals
     positions_after.to_csv(positions_after_path, index=False, encoding="utf-8-sig")
 
     if update_positions:
-        positions_after.to_csv(POSITIONS_PATH, index=False, encoding="utf-8-sig")
+        _save_positions(strategy, positions_after)
 
     report = _render_report(signal_date, strategy, orders, review, positions_after,
                             assume_paper_filled, update_positions, positions_after_path, charts)
@@ -69,6 +70,15 @@ def run(strategy: str, date: str | None = None, assume_paper_filled: bool = Fals
     if update_positions:
         print(f"[paper_review] positions updated: {POSITIONS_PATH}")
     return {"review": review_path, "report": report_path, "positions_after": positions_after_path}
+
+
+def _save_positions(strategy: str, positions_after: pd.DataFrame) -> None:
+    current = pd.read_csv(POSITIONS_PATH, dtype={"bond_code": str})
+    if not current.empty and "strategy" in current.columns:
+        current = current[current["strategy"].astype(str) != strategy]
+    merged = pd.concat([current, positions_after], ignore_index=True)
+    merged = merged.reindex(columns=POSITION_COLUMNS)
+    merged.to_csv(POSITIONS_PATH, index=False, encoding="utf-8-sig")
 
 
 def _choose_date(date: str | None) -> str:
@@ -288,7 +298,8 @@ def _render_report(signal_date: str, strategy: str, orders: pd.DataFrame, review
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--strategy", default="baseline_buffer", choices=["baseline_buffer", "layered_ma60"])
+    parser.add_argument("--strategy", default="baseline_buffer",
+                        choices=["baseline_buffer", "layered_ma60", "layered_vol18_floor70"])
     parser.add_argument("--date", default=None)
     parser.add_argument("--assume-paper-filled", action="store_true")
     parser.add_argument("--update-positions", action="store_true")

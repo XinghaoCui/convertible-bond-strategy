@@ -452,7 +452,7 @@ docs/data_sources.md：完整数据源说明与字段字典
   - generate_signals 现在输出 orders/candidates/trades_template/summary，以及 candidate_scores.png、target_weights.png。
   - 新增 src/paper_trading/review_daily.py，读取 trades.csv 或 --assume-paper-filled，输出 review.md、
     positions_after.csv、reports/paper_daily_*.md，以及 trade_amount/order_status/slippage 三张图。
-  - 已跑通 baseline_buffer 与 layered_ma60 的信号和纸面复盘。
+  - 已跑通 baseline_buffer、layered_ma60、layered_vol18_floor70 的信号和纸面复盘。
 
 私人学习区：
   - 新增 08_回测引擎如何搭建.md
@@ -469,9 +469,14 @@ docs/data_sources.md：完整数据源说明与字段字典
   - 稳健主线：双低 + 到期过滤 + 缓冲带x2
   - 收益候选：三层组合 + 层内缓冲
   - 已实现模拟盘 MA降仓观察策略：三层组合 + 层内缓冲 + 市场温度MA60降至70%
-  - 研究侧回撤控制候选：三层组合 + 层内缓冲 + 波动目标18%/底仓70%
+  - 已实现并正式并行模拟盘的回撤控制候选：三层组合 + 层内缓冲 + 波动目标18%/底仓70%
 
 落地侧已经能生成纸面候选池、调仓建议、成交模板、日终复盘和图表。
+2026-06-08 已更新数据并启动两套模拟盘：baseline_buffer 与 layered_vol18_floor70。
+当前数据源转债日线最新仍为 2026-06-03，所以首日信号日为 2026-06-03。
+已用 --fresh-start 从空仓生成首日建仓订单，并用 --assume-paper-filled --update-positions 初始化纸面持仓：
+  - baseline_buffer：20 只，权重和 100%
+  - layered_vol18_floor70：21 只，权重和 100%
 下一步不再是搭框架，而是连续记录真实模拟成交、未成交原因和滑点。
 ```
 
@@ -481,8 +486,7 @@ docs/data_sources.md：完整数据源说明与字段字典
 优先选项 A（落地侧）：开始真实模拟盘记录。
    已有：generate_signals 和 review_daily 已跑通，能生成信号、订单、成交模板、复盘和图表。
    下一步：
-     - 更新最新交易日数据后，为 baseline_buffer 和 layered_ma60 生成信号。
-     - 若要跟踪研究侧回撤控制候选，新增 layered_vol18_floor70 模拟盘策略。
+     - 每天先更新数据；若信号日推进，为 baseline_buffer 和 layered_vol18_floor70 生成新信号。
      - 根据 trades_template.csv 把模拟成交结果追加到 data/paper/trades.csv。
      - 每日运行 review_daily，检查滑点、未成交、持仓变化和图表。
      - 连续 2~4 周比较真实滑点、换手、未成交情况。
@@ -535,7 +539,8 @@ python -m src.backtest.run_drawdown_optimizations # 第三层收益/回撤优化
 python -m src.backtest.run_robustness # MA降仓/波动目标参数稳健性检查
 python -m src.reports.build_charts # 生成 docs/assets 下的可提交图表
 python -m src.paper_trading.generate_signals --strategy baseline_buffer # 模拟盘主策略信号
-python -m src.paper_trading.generate_signals --strategy layered_ma60 # 模拟盘 MA降仓观察信号
+python -m src.paper_trading.generate_signals --strategy layered_vol18_floor70 # 模拟盘回撤控制候选信号
+python -m src.paper_trading.generate_signals --strategy layered_ma60 # 模拟盘 MA降仓观察信号（可选）
 python -m src.paper_trading.review_daily --date 2026-06-03 --strategy baseline_buffer # 模拟盘日终复盘
 产物：data/ 下各类面板，reports/ 下各阶段报告与净值图（均不进 Git）
 ```

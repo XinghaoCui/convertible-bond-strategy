@@ -94,7 +94,8 @@ python -m src.backtest.run_drawdown_optimizations # 第三层收益/回撤优化
 python -m src.backtest.run_robustness # MA降仓/波动目标参数稳健性 + 热力图
 python -m src.reports.build_charts # 把核心结果转成 docs/assets 可提交图表
 python -m src.paper_trading.generate_signals --strategy baseline_buffer # 模拟盘主策略信号
-python -m src.paper_trading.generate_signals --strategy layered_ma60 # 模拟盘 MA降仓观察信号（当前已实现）
+python -m src.paper_trading.generate_signals --strategy layered_vol18_floor70 # 模拟盘优化候选信号（当前并行跟踪）
+python -m src.paper_trading.generate_signals --strategy layered_ma60 # 模拟盘 MA降仓观察信号（可选）
 python -m src.paper_trading.review_daily --date 2026-06-03 --strategy baseline_buffer # 模拟盘日终复盘
 ```
 
@@ -199,12 +200,13 @@ MA降仓：MA40/60/80/100 × 降至60/70/80%，动态滑点下最佳 MA40降至8
 ```text
 已新增 src/paper_trading/generate_signals.py
 已新增 src/paper_trading/review_daily.py
-已跑通 baseline_buffer 与 layered_ma60 两个纸面信号
+已接入 baseline_buffer、layered_ma60、layered_vol18_floor70 三个纸面信号
+当前正式开跑两套模拟盘：baseline_buffer 与 layered_vol18_floor70
 已生成 orders/candidates/trades_template/summary 和候选池、目标权重图
 已用 --assume-paper-filled 跑通日终复盘，输出 review/positions_after 和交易金额、状态、滑点图
-当前本地数据最新信号日：2026-06-03
+2026-06-08 已更新数据，但转债日线最新仍停在 2026-06-03，当前模拟盘信号日为 2026-06-03
+首日纸面建仓已写入 data/paper/positions.csv：baseline_buffer 20 只、layered_vol18_floor70 21 只，两个策略权重和均为 100%
 输出目录：data/paper/YYYY-MM-DD/<strategy>/
-下一步可把波动目标18%/底仓70%实现为第三个模拟盘策略版本
 ```
 
 当前仍不直接替换主策略。下一步落地侧连续 2~4 周记录真实成交价、成交金额、未成交原因和滑点；研究侧不再密集扫参数，优先用模拟盘验证执行成本。

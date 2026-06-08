@@ -3,6 +3,8 @@
 用法（仓库根）：
     python -m src.paper_trading.generate_signals --strategy baseline_buffer
     python -m src.paper_trading.generate_signals --strategy layered_ma60
+    python -m src.paper_trading.generate_signals --strategy layered_vol18_floor70
+    python -m src.paper_trading.generate_signals --strategy baseline_buffer --fresh-start
 
 当前只输出纸面信号，不连接券商、不真实下单。
 """
@@ -19,7 +21,9 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 from src.backtest.benchmark import load_cbond_index
+from src.backtest.engine import run_backtest
 from src.backtest.loader import aligned_wides
+from src.backtest.metrics import TRADING_DAYS
 from src.backtest.run_drawdown_optimizations import _layered_weights_buffered
 from src.config import DATA_DIR, REPORTS_DIR, ensure_dirs
 from src.strategy.filters import build_filter_masks, combine
@@ -40,29 +44,39 @@ TRADE_COLUMNS = [
 ]
 
 
-def run(strategy: str = "baseline_buffer", capital: float = 100_000.0, date: str | None = None) -> dict[str, Path]:
+def run(strategy: str = "baseline_buffer", capital: float = 100_000.0, date: str | None = None,
+        fresh_start: bool = False) -> dict[str, Path]:
     ensure_dirs()
     PAPER_DIR.mkdir(parents=True, exist_ok=True)
     _ensure_journals()
-    score_wide, _, close_wide = aligned_wides()
+    score_wide, open_wide, close_wide = aligned_wides()
     raw_score = make_score("raw").reindex(index=score_wide.index, columns=score_wide.columns)
     masks = build_filter_masks(raw_score)
     eligible = combine(masks, ["maturity"])
 
     signal_date = _choose_date(raw_score, close_wide, date)
     panel = _latest_panel(signal_date)
-    current = _load_positions(strategy)
+    current = pd.Series(dtype=float) if fresh_start else _load_positions(strategy)
 
     if strategy == "baseline_buffer":
         target = _baseline_target(raw_score, eligible, signal_date, current, n_hold=20, buffer_mult=2.0)
         cash_weight = 0.0
         strategy_note = "双低 + 到期过滤 + 缓冲带x2，当前稳健主线。"
     elif strategy == "layered_ma60":
-        target = _layered_target(raw_score, eligible, signal_date)
+        weights = _layered_weights(raw_score, eligible)
+        target = _target_from_weights(weights, signal_date)
         exposure = _trend_exposure(signal_date)
         target = target * exposure
-        cash_weight = 1.0 - float(target.sum())
-        strategy_note = "三层组合 + 层内缓冲 + 市场温度MA60降至70%，回撤改良候选。"
+        cash_weight = max(0.0, 1.0 - float(target.sum()))
+        strategy_note = "三层组合 + 层内缓冲 + 市场温度MA60降至70%，MA降仓观察策略。"
+    elif strategy == "layered_vol18_floor70":
+        weights = _layered_weights(raw_score, eligible)
+        target = _target_from_weights(weights, signal_date)
+        exposure = _vol_target_exposure(signal_date, raw_score, open_wide, close_wide, eligible, weights,
+                                        target_vol=0.18, floor=0.70)
+        target = target * exposure
+        cash_weight = max(0.0, 1.0 - float(target.sum()))
+        strategy_note = "三层组合 + 层内缓冲 + 波动目标18%/底仓70%，当前优化后回撤控制候选。"
     else:
         raise ValueError(f"未知策略：{strategy}")
 
@@ -143,14 +157,17 @@ def _baseline_target(raw_score, eligible, d: pd.Timestamp, current: pd.Series, n
     return pd.Series(1.0 / len(target), index=target) if target else pd.Series(dtype=float)
 
 
-def _layered_target(raw_score, eligible, d: pd.Timestamp) -> pd.Series:
+def _layered_weights(raw_score, eligible) -> pd.DataFrame:
     panel = pd.read_csv(DATA_DIR / "daily" / "double_low_panel.csv", dtype={"bond_code": str}, parse_dates=["date"])
     idx, cols = raw_score.index, raw_score.columns
     field = {
         c: panel.pivot_table(index="date", columns="bond_code", values=c).reindex(index=idx, columns=cols)
         for c in ["bond_price", "premium_em_pct", "conv_value_em", "bond_floor"]
     }
-    weights = _layered_weights_buffered(raw_score, eligible, field)
+    return _layered_weights_buffered(raw_score, eligible, field)
+
+
+def _target_from_weights(weights: pd.DataFrame, d: pd.Timestamp) -> pd.Series:
     return weights.loc[d][weights.loc[d] > 0].sort_values(ascending=False)
 
 
@@ -163,6 +180,17 @@ def _trend_exposure(d: pd.Timestamp) -> float:
         return 1.0
     exp = exposure_from_trend(bench, calendar, ma_window=60, low_exposure=0.70)
     return float(exp.iloc[-1])
+
+
+def _vol_target_exposure(d: pd.Timestamp, raw_score: pd.DataFrame, open_wide: pd.DataFrame,
+                         close_wide: pd.DataFrame, eligible: pd.DataFrame, weights: pd.DataFrame,
+                         target_vol: float, floor: float) -> float:
+    result = run_backtest(raw_score, open_wide, close_wide, n_hold=20, freq="W", cost_bps=20.0,
+                          eligible_wide=eligible, target_weight_wide=weights, end=str(d.date()))
+    ret = result.nav.pct_change()
+    vol20 = ret.rolling(20, min_periods=10).std() * (TRADING_DAYS ** 0.5)
+    exposure = (target_vol / vol20).clip(lower=floor, upper=1.0).shift(1).fillna(1.0)
+    return float(exposure.reindex(result.nav.index).loc[d])
 
 
 def _orders(target: pd.Series, current: pd.Series, panel: pd.DataFrame, capital: float,
@@ -304,11 +332,14 @@ def _write_summary(path: Path, strategy: str, note: str, signal_date: pd.Timesta
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--strategy", default="baseline_buffer", choices=["baseline_buffer", "layered_ma60"])
+    parser.add_argument("--strategy", default="baseline_buffer",
+                        choices=["baseline_buffer", "layered_ma60", "layered_vol18_floor70"])
     parser.add_argument("--capital", default=100_000.0, type=float)
     parser.add_argument("--date", default=None)
+    parser.add_argument("--fresh-start", action="store_true",
+                        help="首日开跑时忽略既有 positions.csv，按空仓生成建仓订单。")
     args = parser.parse_args()
-    run(strategy=args.strategy, capital=args.capital, date=args.date)
+    run(strategy=args.strategy, capital=args.capital, date=args.date, fresh_start=args.fresh_start)
 
 
 if __name__ == "__main__":

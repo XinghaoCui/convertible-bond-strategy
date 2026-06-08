@@ -12,14 +12,15 @@
 3. 回测里的成本假设和真实观察到的滑点是否接近
 ```
 
-当前优先并行跟踪两个版本：
+当前正式并行跟踪两个版本，另保留一个观察版本：
 
 | 策略代码 | 含义 | 用途 |
 | --- | --- | --- |
-| baseline_buffer | 双低 + 到期过滤 + 缓冲带x2 | 当前稳健主线 |
-| layered_ma60 | 三层组合 + 层内缓冲 + 市场温度MA60降至70% | MA降仓观察策略（已实现） |
+| baseline_buffer | 双低 + 到期过滤 + 缓冲带x2 | 当前稳健主线，正式模拟盘 |
+| layered_vol18_floor70 | 三层组合 + 层内缓冲 + 波动目标18%/底仓70% | 优化后回撤控制候选，正式模拟盘 |
+| layered_ma60 | 三层组合 + 层内缓冲 + 市场温度MA60降至70% | MA降仓观察策略，可选跟踪 |
 
-研究侧当前更均衡的回撤控制候选是 `layered_vol18_floor70` 这类波动目标版本。它还没有接入模拟盘脚本；当前脚本先保持两个策略，避免模拟盘一开始过散。
+`layered_vol18_floor70` 已接入模拟盘脚本。它不是主策略替换项，而是和主策略并行观察真实换手、滑点、未成交和持仓变化。
 
 ## 运行命令
 
@@ -27,7 +28,7 @@
 
 ```bash
 python -m src.paper_trading.generate_signals --strategy baseline_buffer
-python -m src.paper_trading.generate_signals --strategy layered_ma60
+python -m src.paper_trading.generate_signals --strategy layered_vol18_floor70
 python -m src.paper_trading.review_daily --date 2026-06-03 --strategy baseline_buffer
 ```
 
@@ -35,21 +36,44 @@ python -m src.paper_trading.review_daily --date 2026-06-03 --strategy baseline_b
 
 ```powershell
 py -3.14 -B -m src.paper_trading.generate_signals --strategy baseline_buffer
-py -3.14 -B -m src.paper_trading.generate_signals --strategy layered_ma60
+py -3.14 -B -m src.paper_trading.generate_signals --strategy layered_vol18_floor70
 py -3.14 -B -m src.paper_trading.review_daily --date 2026-06-03 --strategy baseline_buffer
+```
+
+首日从空仓开跑时，加 `--fresh-start`，避免已有 `positions.csv` 影响首日建仓订单：
+
+```powershell
+py -3.14 -B -m src.paper_trading.generate_signals --strategy baseline_buffer --fresh-start
+py -3.14 -B -m src.paper_trading.generate_signals --strategy layered_vol18_floor70 --fresh-start
 ```
 
 没有真实成交、只验证链路时，可以用计划价做纸面成交：
 
 ```bash
 python -m src.paper_trading.review_daily --date 2026-06-03 --strategy baseline_buffer --assume-paper-filled
+python -m src.paper_trading.review_daily --date 2026-06-03 --strategy layered_vol18_floor70 --assume-paper-filled
 ```
 
 确认要把复盘后的持仓写回总表时，再加：
 
 ```bash
 python -m src.paper_trading.review_daily --date 2026-06-03 --strategy baseline_buffer --assume-paper-filled --update-positions
+python -m src.paper_trading.review_daily --date 2026-06-03 --strategy layered_vol18_floor70 --assume-paper-filled --update-positions
 ```
+
+## 当前开跑记录
+
+2026-06-08 已执行数据更新与模拟盘启动：
+
+```text
+fetch_cb_list：横截面更新到 2026-06-08，可交易口径 338 只
+fetch_daily/build_panel/build_double_low：转债日线最新仍为 2026-06-03
+baseline_buffer：2026-06-03 信号，首日纸面买入 20 只，目标仓位 100%
+layered_vol18_floor70：2026-06-03 信号，首日纸面买入 21 只，目标仓位 100%
+positions.csv 已同时保留两套策略持仓
+```
+
+注意：今天能正式开跑台账，但由于数据源没有给到 2026-06-08 转债日线，当前信号日仍是 2026-06-03。后续每天先更新数据，若信号日推进，再生成新订单并复盘。
 
 ## 输出目录
 
