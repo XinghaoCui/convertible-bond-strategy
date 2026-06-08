@@ -87,11 +87,12 @@ python -m src.backtest.run_filters    # 风控过滤逐个评估 + 缓冲带对�
 python -m src.backtest.run_enhance    # 信号增强 + 择时，样本内外验证
 python -m src.backtest.run_downward   # 下修事件研究 + 预判策略
 python -m src.backtest.run_weighting  # 双低分配比（价格 vs 溢价率）扫描
-python -m src.backtest.run_execution  # 成本/滑点压力测试 + 缓冲带落地性评估
+python -m src.backtest.run_execution  # 成本/滑点压力测试 + 缓冲带执行可行性评估
 python -m src.backtest.run_optimizations # 多方向优化实验
 python -m src.backtest.run_priority_optimizations # 第二层重点优化实验
 python -m src.backtest.run_drawdown_optimizations # 第三层收益/回撤优化实验
 python -m src.backtest.run_robustness # MA降仓/波动目标参数稳健性 + 热力图
+python -m src.backtest.run_practical_optimizations # 实盘前执行可行性统一实验
 python -m src.reports.build_charts # 把核心结果转成 docs/assets 可提交图表
 python -m src.paper_trading.generate_signals --strategy baseline_buffer # 模拟盘主策略信号
 python -m src.paper_trading.generate_signals --strategy layered_vol18_floor70 # 模拟盘优化候选信号（当前并行跟踪）
@@ -99,11 +100,11 @@ python -m src.paper_trading.generate_signals --strategy layered_ma60 # 模拟盘
 python -m src.paper_trading.review_daily --date 2026-06-03 --strategy baseline_buffer # 模拟盘日终复盘
 ```
 
-数据源细节见 `docs/data_sources.md`，回测方法见 `docs/backtest.md`，增强与样本外验证见 `docs/enhancements.md`，多方向优化实验见 `docs/optimizations.md`，第二层重点优化见 `docs/priority_optimizations.md`，收益/回撤优化见 `docs/drawdown_optimizations.md`，参数稳健性见 `docs/robustness.md`，图表索引见 `docs/charts.md`，模拟盘环境见 `docs/paper_trading.md`。
+数据源细节见 `docs/data_sources.md`，回测方法见 `docs/backtest.md`，增强与样本外验证见 `docs/enhancements.md`，多方向优化实验见 `docs/optimizations.md`，第二层重点优化见 `docs/priority_optimizations.md`，收益/回撤优化见 `docs/drawdown_optimizations.md`，参数稳健性见 `docs/robustness.md`，实盘前执行可行性见 `docs/practical_optimizations.md`，图表索引见 `docs/charts.md`，模拟盘环境见 `docs/paper_trading.md`。
 
 ## 当前状态
 
-阶段 1 数据打通 + 阶段 2 基线回测 + 阶段 3 风控过滤 + 阶段 4 增强策略已完成。阶段 5 前置的成本/滑点压力测试、多方向优化实验已完成。
+阶段 1 数据打通 + 阶段 2 基线回测 + 阶段 3 风控过滤 + 阶段 4 增强策略已完成。阶段 5 前置的成本/滑点压力测试、多方向优化实验、参数稳健性检查、实盘前执行可行性统一实验和纸面模拟跟踪启动已完成。
 
 数据：
 
@@ -134,7 +135,7 @@ python -m src.paper_trading.review_daily --date 2026-06-03 --strategy baseline_b
 小盘 tilt、zscore 双低、择时降仓、下修博弈、配比扫描，没有一个在样本外稳健跑赢基线
 下修事件 alpha 真实（公告前 30 日 +4.2%、胜率 84%）但简单预判篮子不能稳健兑现
 双低配比 score=价格+k×溢价率，k=1 等权在样本内外都接近峰值，重调配比无额外夏普
-结论：基线「双低 + 到期过滤」稳健、难被简单技巧超越，是当前推荐的可落地策略
+结论：基线「双低 + 到期过滤」稳健、难被简单技巧超越，是当前推荐进入纸面模拟验证的策略
   全样本 11.6% / 夏普 0.83 / 回撤 -21%，年化跑赢中证转债约 4%
 ```
 
@@ -187,6 +188,18 @@ MA降仓：MA40/60/80/100 × 降至60/70/80%，动态滑点下最佳 MA40降至8
 当前不直接替换主策略，把波动目标18%/底仓70%作为回撤控制候选继续观察
 ```
 
+实盘前执行可行性统一实验：
+
+```text
+执行层低流动性跳过/每次最多新增5只：回撤降低但平均仓位约76%，动态滑点下收益降到约7%，不直接替换主策略
+强赎硬过滤和强赎分层惩罚：收益和夏普明显变弱，强赎更适合做监控和禁止新买规则
+低评级剔除、低评级仓位约束：结果有改善但使用当前评级快照，有前视偏差，只能作为实盘监控参考
+三层单券≤6%：动态滑点 9.22%/回撤-22.33%/夏普0.77，降低回撤但平均仓位约76%，可作为风控观察项
+下修 sleeve、偏债腿、低相关组合：没有形成足以替换主策略的稳定增量，暂不进入当前纸面跟踪组合
+三层波动18%/底仓70%：动态滑点 10.53%/回撤-23.06%/夏普0.79，仍是优化候选里最均衡的纸面跟踪版本
+极防守版三层波动12%/底仓50%：动态滑点 9.10%/回撤-21.21%/夏普0.79，可作为老板要求更低回撤时的展示版
+```
+
 图表化展示：
 
 ![第三层收益回撤散点](docs/assets/drawdown_risk_return_2026-06-08.png)
@@ -195,13 +208,15 @@ MA降仓：MA40/60/80/100 × 降至60/70/80%，动态滑点下最佳 MA40降至8
 
 ![稳健性收益回撤散点](docs/assets/robustness_risk_return_2026-06-08.png)
 
+![实盘前执行可行性散点](docs/assets/practical_risk_return_2026-06-08.png)
+
 模拟盘环境：
 
 ```text
 已新增 src/paper_trading/generate_signals.py
 已新增 src/paper_trading/review_daily.py
 已接入 baseline_buffer、layered_ma60、layered_vol18_floor70 三个纸面信号
-当前正式开跑两套模拟盘：baseline_buffer 与 layered_vol18_floor70
+当前开始纸面模拟跟踪两套版本：baseline_buffer 与 layered_vol18_floor70
 已生成 orders/candidates/trades_template/summary 和候选池、目标权重图
 已用 --assume-paper-filled 跑通日终复盘，输出 review/positions_after 和交易金额、状态、滑点图
 2026-06-08 已更新数据，但转债日线最新仍停在 2026-06-03，当前模拟盘信号日为 2026-06-03
@@ -209,4 +224,4 @@ MA降仓：MA40/60/80/100 × 降至60/70/80%，动态滑点下最佳 MA40降至8
 输出目录：data/paper/YYYY-MM-DD/<strategy>/
 ```
 
-当前仍不直接替换主策略。下一步落地侧连续 2~4 周记录真实成交价、成交金额、未成交原因和滑点；研究侧不再密集扫参数，优先用模拟盘验证执行成本。
+当前仍不直接替换主策略。下一步执行验证侧连续 2~4 周记录真实成交价、成交金额、未成交原因和滑点；研究侧不再密集扫参数，优先用纸面模拟验证执行成本。

@@ -12,6 +12,7 @@
 - robustness_scatter: `assets/robustness_risk_return_2026-06-08.png`
 - robustness_ma: `assets/robustness_ma_heatmap_2026-06-08.png`
 - robustness_vol: `assets/robustness_vol_heatmap_2026-06-08.png`
+- practical_scatter: `assets/practical_risk_return_2026-06-08.png`
 
 ## 第三层回撤优化图 S 编号
 - S1: 主策略：双低+到期+缓冲x2
@@ -33,3 +34,6 @@
 - R2: 三层组合+层内缓冲
 - R3-R6: 动态滑点下夏普最高的 MA 降仓版本
 - R7-R10: 动态滑点下夏普最高的波动目标版本
+
+## 实盘前执行可行性图 P 编号
+- P1-P21: 对应 `docs/practical_optimizations.md` 的动态滑点核心结果表
