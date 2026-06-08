@@ -116,7 +116,7 @@ akshare      免费，先跑通全流程
 阶段 2  基线回测              已完成（无泄漏引擎 + 基线 + 参数扫描 + 基准对比）
 阶段 3  风险过滤器            已完成（逐个评估，发现多数过滤无效，仅到期+缓冲带有用）
 阶段 4  增强策略              已完成（小盘/zscore/择时均未通过样本外验证，基线稳健难超越）
-阶段 5  模拟盘与实盘准备      进行中（已完成执行成本压力测试、纸面信号、复盘闭环；下一步记录真实成交/滑点）
+阶段 5  模拟盘与实盘准备      进行中（已完成执行成本压力测试、纸面信号、复盘闭环、每日入口和周报入口；下一步记录真实成交/滑点）
 ```
 
 各阶段要点：
@@ -452,6 +452,10 @@ docs/data_sources.md：完整数据源说明与字段字典
   - generate_signals 现在输出 orders/candidates/trades_template/summary，以及 candidate_scores.png、target_weights.png。
   - 新增 src/paper_trading/review_daily.py，读取 trades.csv 或 --assume-paper-filled，输出 review.md、
     positions_after.csv、reports/paper_daily_*.md，以及 trade_amount/order_status/slippage 三张图。
+  - 新增 src/paper_trading/run_daily.py，批量跑 baseline_buffer 与 layered_vol18_floor70 的每日纸面流程，
+    输出 daily_run.md、daily_turnover_by_strategy.png、daily_trade_amount_by_strategy.png。
+  - 新增 src/paper_trading/weekly_report.py，汇总 7 天纸面模拟周报和执行图表，
+    输出 weekly_report.md、weekly_turnover.png、weekly_trade_amount.png、weekly_order_status.png。
   - 已跑通 baseline_buffer、layered_ma60、layered_vol18_floor70 的信号和纸面复盘。
 
 私人学习区：
@@ -472,6 +476,10 @@ docs/data_sources.md：完整数据源说明与字段字典
   - 已实现并进入纸面并行跟踪的回撤控制候选：三层组合 + 层内缓冲 + 波动目标18%/底仓70%
 
 执行验证侧已经能生成纸面候选池、调仓建议、成交模板、日终复盘和图表。
+每日批量入口和周报入口已经跑通：
+  - py -3.14 -B -m src.paper_trading.run_daily --assume-paper-filled --update-positions
+  - py -3.14 -B -m src.paper_trading.weekly_report
+  - 当前同一信号日再次运行时，因为两套策略已在目标权重上，计划换手为 0%。
 2026-06-08 已更新数据并启动两套模拟盘：baseline_buffer 与 layered_vol18_floor70。
 当前数据源转债日线最新仍为 2026-06-03，所以首日信号日为 2026-06-03。
 已用 --fresh-start 从空仓生成首日建仓订单，并用 --assume-paper-filled --update-positions 初始化纸面持仓：
@@ -487,19 +495,20 @@ docs/data_sources.md：完整数据源说明与字段字典
   - 强赎硬过滤和分层惩罚削弱收益，保留为监控/禁止新买规则，不作为 alpha 规则。
   - 低评级规则使用当前评级快照，有前视偏差，只能作为实盘监控参考。
   - 下修 sleeve、偏债腿、低相关组合没有足够稳定增量，暂不进入当前纸面跟踪组合。
-下一步不再是搭框架，而是连续记录真实模拟成交、未成交原因和滑点。
+下一步不再是搭框架，而是连续记录真实模拟成交、未成交原因和滑点，并每周用 weekly_report 检查执行质量。
 ```
 
 下一步——下一个 agent 开工先做：
 
 ```text
 优先选项 A（执行验证侧）：开始纸面模拟成交记录。
-   已有：generate_signals 和 review_daily 已跑通，能生成信号、订单、成交模板、复盘和图表。
+   已有：generate_signals、review_daily、run_daily、weekly_report 已跑通，
+   能生成信号、订单、成交模板、日终复盘、每日汇总、周报和图表。
    下一步：
-     - 每天先更新数据；若信号日推进，为 baseline_buffer 和 layered_vol18_floor70 生成新信号。
+     - 每天先更新数据；若信号日推进，运行 run_daily 处理 baseline_buffer 和 layered_vol18_floor70。
      - 根据 trades_template.csv 把模拟成交结果追加到 data/paper/trades.csv。
-     - 每日运行 review_daily，检查滑点、未成交、持仓变化和图表。
-     - 连续 2~4 周比较真实滑点、换手、未成交情况。
+     - 每日检查 daily_run.md、review.md 和图表，确认滑点、未成交、持仓变化。
+     - 每周运行 weekly_report，连续 2~4 周比较真实滑点、换手、未成交情况。
 
 优先选项 B（研究侧）：暂缓密集参数扫描。
    2026-06-08 已把此前列出的实盘前执行可行性方向统一试完。
@@ -552,6 +561,8 @@ python -m src.paper_trading.generate_signals --strategy baseline_buffer # 模拟
 python -m src.paper_trading.generate_signals --strategy layered_vol18_floor70 # 模拟盘回撤控制候选信号
 python -m src.paper_trading.generate_signals --strategy layered_ma60 # 模拟盘 MA降仓观察信号（可选）
 python -m src.paper_trading.review_daily --date 2026-06-03 --strategy baseline_buffer # 模拟盘日终复盘
+python -m src.paper_trading.run_daily # 每日批量跑两套纸面跟踪策略
+python -m src.paper_trading.weekly_report # 生成纸面模拟周报和执行图表
 产物：data/ 下各类面板，reports/ 下各阶段报告与净值图（均不进 Git）
 ```
 

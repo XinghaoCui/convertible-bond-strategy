@@ -1,0 +1,207 @@
+"""纸面模拟每日流程入口。
+
+用法（仓库根）：
+    python -m src.paper_trading.run_daily
+    python -m src.paper_trading.run_daily --assume-paper-filled
+    python -m src.paper_trading.run_daily --assume-paper-filled --update-positions
+
+本脚本只批量生成纸面信号和复盘，不连接券商、不真实下单。
+"""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+import matplotlib
+import pandas as pd
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+
+from src.config import REPORTS_DIR, ensure_dirs
+from src.paper_trading import generate_signals, review_daily
+from src.paper_trading.generate_signals import PAPER_DIR
+
+DEFAULT_STRATEGIES = ("baseline_buffer", "layered_vol18_floor70")
+
+
+def run(strategies: list[str] | None = None, capital: float = 100_000.0,
+        date: str | None = None, fresh_start: bool = False,
+        skip_review: bool = False, assume_paper_filled: bool = False,
+        update_positions: bool = False) -> dict[str, Path]:
+    ensure_dirs()
+    PAPER_DIR.mkdir(parents=True, exist_ok=True)
+    strategies = strategies or list(DEFAULT_STRATEGIES)
+
+    rows = []
+    for strategy in strategies:
+        signal_paths = generate_signals.run(
+            strategy=strategy,
+            capital=capital,
+            date=date,
+            fresh_start=fresh_start,
+        )
+        signal_date = signal_paths["orders"].parent.parent.name
+        review_paths: dict[str, Path] = {}
+        if not skip_review:
+            review_paths = review_daily.run(
+                strategy=strategy,
+                date=signal_date,
+                assume_paper_filled=assume_paper_filled,
+                update_positions=update_positions,
+            )
+        rows.append(_strategy_row(strategy, signal_date, signal_paths, review_paths))
+
+    summary_date = max(r["signal_date"] for r in rows)
+    out_dir = PAPER_DIR / summary_date
+    out_dir.mkdir(parents=True, exist_ok=True)
+    charts = _plot_daily(rows, out_dir)
+    summary = _render_summary(rows, charts, skip_review, assume_paper_filled, update_positions)
+
+    summary_path = out_dir / "daily_run.md"
+    report_path = REPORTS_DIR / f"paper_daily_run_{summary_date}.md"
+    summary_path.write_text(summary, encoding="utf-8")
+    report_path.write_text(summary, encoding="utf-8")
+    print(f"[paper_daily] summary: {summary_path}")
+    print(f"[paper_daily] report: {report_path}")
+    return {"summary": summary_path, "report": report_path, **charts}
+
+
+def _strategy_row(strategy: str, signal_date: str, signal_paths: dict[str, Path],
+                  review_paths: dict[str, Path]) -> dict:
+    orders = pd.read_csv(signal_paths["orders"], dtype={"bond_code": str})
+    actions = orders["action"].astype(str).str.upper()
+    trade_weight = pd.to_numeric(orders.get("trade_weight"), errors="coerce").fillna(0.0)
+    planned_amount = pd.to_numeric(orders.get("planned_amount"), errors="coerce").fillna(0.0)
+    target_weight = pd.to_numeric(orders.get("target_weight"), errors="coerce").fillna(0.0)
+    positions_after = review_paths.get("positions_after")
+    if positions_after and positions_after.exists():
+        pos = pd.read_csv(positions_after, dtype={"bond_code": str})
+        exposure = pd.to_numeric(pos.get("current_weight"), errors="coerce").fillna(0.0).sum()
+    else:
+        exposure = target_weight[target_weight > 0].sum()
+    return {
+        "signal_date": signal_date,
+        "strategy": strategy,
+        "order_count": int(len(orders)),
+        "buy_count": int((actions == "BUY").sum()),
+        "sell_count": int((actions == "SELL").sum()),
+        "hold_count": int((actions == "HOLD").sum()),
+        "planned_turnover": float(trade_weight.abs().sum()),
+        "buy_amount": float(planned_amount[actions == "BUY"].sum()),
+        "sell_amount": float(planned_amount[actions == "SELL"].sum()),
+        "target_exposure": float(exposure),
+        "orders": signal_paths["orders"],
+        "candidates": signal_paths["candidates"],
+        "trades_template": signal_paths["trades_template"],
+        "signal_summary": signal_paths["summary"],
+        "review": review_paths.get("review", ""),
+        "positions_after": positions_after or "",
+    }
+
+
+def _plot_daily(rows: list[dict], out_dir: Path) -> dict[str, Path]:
+    df = pd.DataFrame(rows)
+    charts: dict[str, Path] = {}
+
+    fig, ax = plt.subplots(figsize=(7.2, 4.2))
+    ax.bar(df["strategy"], df["planned_turnover"] * 100, color="#2563eb")
+    ax.set_title("Daily Planned Turnover")
+    ax.set_ylabel("turnover %")
+    ax.set_xlabel("")
+    ax.tick_params(axis="x", rotation=15)
+    ax.grid(axis="y", alpha=0.25)
+    fig.tight_layout()
+    path = out_dir / "daily_turnover_by_strategy.png"
+    fig.savefig(path, dpi=140)
+    plt.close(fig)
+    charts["daily_turnover"] = path
+
+    fig, ax = plt.subplots(figsize=(7.2, 4.2))
+    x = range(len(df))
+    ax.bar(x, df["buy_amount"], label="BUY", color="#3b82f6")
+    ax.bar(x, df["sell_amount"], bottom=df["buy_amount"], label="SELL", color="#ef4444")
+    ax.set_title("Daily Planned Trade Amount")
+    ax.set_ylabel("amount")
+    ax.set_xlabel("")
+    ax.set_xticks(list(x), df["strategy"], rotation=15, ha="right")
+    ax.legend()
+    ax.grid(axis="y", alpha=0.25)
+    fig.tight_layout()
+    path = out_dir / "daily_trade_amount_by_strategy.png"
+    fig.savefig(path, dpi=140)
+    plt.close(fig)
+    charts["daily_trade_amount"] = path
+    return charts
+
+
+def _render_summary(rows: list[dict], charts: dict[str, Path], skip_review: bool,
+                    assume_paper_filled: bool, update_positions: bool) -> str:
+    df = pd.DataFrame(rows)
+    display = df[[
+        "signal_date", "strategy", "order_count", "buy_count", "sell_count",
+        "hold_count", "planned_turnover", "target_exposure",
+    ]].copy()
+    display["planned_turnover"] = display["planned_turnover"].map(lambda x: f"{x:.2%}")
+    display["target_exposure"] = display["target_exposure"].map(lambda x: f"{x:.2%}")
+
+    lines = ["# 纸面模拟每日流程\n"]
+    lines.append("本报告由 `src.paper_trading.run_daily` 生成，只记录纸面模拟跟踪，不代表实盘结论。")
+    lines.append(f"是否跳过日终复盘：{'是' if skip_review else '否'}")
+    lines.append(f"成交口径：{'纸面按计划价成交' if assume_paper_filled else '读取 data/paper/trades.csv'}")
+    lines.append(f"是否更新总持仓：{'是' if update_positions else '否'}\n")
+
+    lines.append("## 策略汇总")
+    lines.append(display.to_markdown(index=False))
+    lines.append("")
+
+    lines.append("## 输出文件")
+    for r in rows:
+        lines.append(f"### {r['strategy']}")
+        lines.append(f"- 信号摘要：`{r['signal_summary']}`")
+        lines.append(f"- 调仓订单：`{r['orders']}`")
+        lines.append(f"- 候选池：`{r['candidates']}`")
+        lines.append(f"- 成交模板：`{r['trades_template']}`")
+        if r["review"]:
+            lines.append(f"- 日终复盘：`{r['review']}`")
+        if r["positions_after"]:
+            lines.append(f"- 复盘持仓：`{r['positions_after']}`")
+    lines.append("")
+
+    if charts:
+        lines.append("## 图表")
+        for name, chart_path in charts.items():
+            lines.append(f"- {name}: `{chart_path}`")
+        lines.append("")
+
+    lines.append("## 下一步")
+    lines.append("- 若有真实模拟成交，把成交价、成交金额、未成交原因追加到 `data/paper/trades.csv`。")
+    lines.append("- 每周运行 `python -m src.paper_trading.weekly_report` 汇总滑点、换手和未成交情况。")
+    return "\n".join(lines)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--strategies", nargs="+", default=list(DEFAULT_STRATEGIES),
+                        choices=["baseline_buffer", "layered_ma60", "layered_vol18_floor70"])
+    parser.add_argument("--capital", default=100_000.0, type=float)
+    parser.add_argument("--date", default=None)
+    parser.add_argument("--fresh-start", action="store_true",
+                        help="首日开跑时忽略既有 positions.csv，按空仓生成建仓订单。")
+    parser.add_argument("--skip-review", action="store_true")
+    parser.add_argument("--assume-paper-filled", action="store_true")
+    parser.add_argument("--update-positions", action="store_true")
+    args = parser.parse_args()
+    run(
+        strategies=args.strategies,
+        capital=args.capital,
+        date=args.date,
+        fresh_start=args.fresh_start,
+        skip_review=args.skip_review,
+        assume_paper_filled=args.assume_paper_filled,
+        update_positions=args.update_positions,
+    )
+
+
+if __name__ == "__main__":
+    main()

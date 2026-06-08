@@ -37,3 +37,14 @@
 
 ## 实盘前执行可行性图 P 编号
 - P1-P21: 对应 `docs/practical_optimizations.md` 的动态滑点核心结果表
+
+## 模拟盘本地图
+
+这些图保存在 `data/paper/`，默认不进 Git，用于每日复盘和周报。
+
+- daily_turnover_by_strategy.png: 当天两套纸面跟踪策略的计划换手
+- daily_trade_amount_by_strategy.png: 当天两套纸面跟踪策略的计划买卖金额
+- weekly_turnover.png: 周度计划换手
+- weekly_trade_amount.png: 周度计划买卖金额
+- weekly_order_status.png: 周度订单状态
+- weekly_slippage.png: 周度平均滑点，有真实成交日志时生成

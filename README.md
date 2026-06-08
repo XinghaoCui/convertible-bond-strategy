@@ -98,13 +98,15 @@ python -m src.paper_trading.generate_signals --strategy baseline_buffer # 模拟
 python -m src.paper_trading.generate_signals --strategy layered_vol18_floor70 # 模拟盘优化候选信号（当前并行跟踪）
 python -m src.paper_trading.generate_signals --strategy layered_ma60 # 模拟盘 MA降仓观察信号（可选）
 python -m src.paper_trading.review_daily --date 2026-06-03 --strategy baseline_buffer # 模拟盘日终复盘
+python -m src.paper_trading.run_daily # 批量跑 baseline_buffer 与 layered_vol18_floor70 的每日纸面流程
+python -m src.paper_trading.weekly_report # 汇总纸面模拟周报和执行图表
 ```
 
 数据源细节见 `docs/data_sources.md`，回测方法见 `docs/backtest.md`，增强与样本外验证见 `docs/enhancements.md`，多方向优化实验见 `docs/optimizations.md`，第二层重点优化见 `docs/priority_optimizations.md`，收益/回撤优化见 `docs/drawdown_optimizations.md`，参数稳健性见 `docs/robustness.md`，实盘前执行可行性见 `docs/practical_optimizations.md`，图表索引见 `docs/charts.md`，模拟盘环境见 `docs/paper_trading.md`。
 
 ## 当前状态
 
-阶段 1 数据打通 + 阶段 2 基线回测 + 阶段 3 风控过滤 + 阶段 4 增强策略已完成。阶段 5 前置的成本/滑点压力测试、多方向优化实验、参数稳健性检查、实盘前执行可行性统一实验和纸面模拟跟踪启动已完成。
+阶段 1 数据打通 + 阶段 2 基线回测 + 阶段 3 风控过滤 + 阶段 4 增强策略已完成。阶段 5 前置的成本/滑点压力测试、多方向优化实验、参数稳健性检查、实盘前执行可行性统一实验、纸面模拟跟踪启动、每日入口和周报入口已完成。
 
 数据：
 
@@ -215,12 +217,17 @@ MA降仓：MA40/60/80/100 × 降至60/70/80%，动态滑点下最佳 MA40降至8
 ```text
 已新增 src/paper_trading/generate_signals.py
 已新增 src/paper_trading/review_daily.py
+已新增 src/paper_trading/run_daily.py
+已新增 src/paper_trading/weekly_report.py
 已接入 baseline_buffer、layered_ma60、layered_vol18_floor70 三个纸面信号
 当前开始纸面模拟跟踪两套版本：baseline_buffer 与 layered_vol18_floor70
 已生成 orders/candidates/trades_template/summary 和候选池、目标权重图
 已用 --assume-paper-filled 跑通日终复盘，输出 review/positions_after 和交易金额、状态、滑点图
+已新增每日批量入口，输出 daily_run.md、daily_turnover_by_strategy.png、daily_trade_amount_by_strategy.png
+已新增周报入口，输出 weekly_report.md、weekly_turnover.png、weekly_trade_amount.png、weekly_order_status.png
 2026-06-08 已更新数据，但转债日线最新仍停在 2026-06-03，当前模拟盘信号日为 2026-06-03
 首日纸面建仓已写入 data/paper/positions.csv：baseline_buffer 20 只、layered_vol18_floor70 21 只，两个策略权重和均为 100%
+再次运行每日流程时，因为两套策略已经在目标持仓上，当前信号日计划换手为 0%
 输出目录：data/paper/YYYY-MM-DD/<strategy>/
 ```
 

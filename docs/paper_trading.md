@@ -30,6 +30,8 @@
 python -m src.paper_trading.generate_signals --strategy baseline_buffer
 python -m src.paper_trading.generate_signals --strategy layered_vol18_floor70
 python -m src.paper_trading.review_daily --date 2026-06-03 --strategy baseline_buffer
+python -m src.paper_trading.run_daily
+python -m src.paper_trading.weekly_report
 ```
 
 本机建议使用 Windows Python：
@@ -38,6 +40,93 @@ python -m src.paper_trading.review_daily --date 2026-06-03 --strategy baseline_b
 py -3.14 -B -m src.paper_trading.generate_signals --strategy baseline_buffer
 py -3.14 -B -m src.paper_trading.generate_signals --strategy layered_vol18_floor70
 py -3.14 -B -m src.paper_trading.review_daily --date 2026-06-03 --strategy baseline_buffer
+py -3.14 -B -m src.paper_trading.run_daily
+py -3.14 -B -m src.paper_trading.weekly_report
+```
+
+## 每日批量入口
+
+每天常规跟踪优先使用批量入口，它会依次处理 `baseline_buffer` 和 `layered_vol18_floor70`：
+
+```bash
+python -m src.paper_trading.run_daily
+```
+
+本机 Windows Python：
+
+```powershell
+py -3.14 -B -m src.paper_trading.run_daily
+```
+
+这个命令会做：
+
+```text
+1. 为两套纸面跟踪策略生成信号
+2. 输出 orders/candidates/trades_template/summary
+3. 运行日终复盘
+4. 输出 daily_run.md
+5. 输出 daily_turnover_by_strategy.png 和 daily_trade_amount_by_strategy.png
+```
+
+如果当天还没有真实模拟成交，只想验证链路：
+
+```powershell
+py -3.14 -B -m src.paper_trading.run_daily --assume-paper-filled
+```
+
+如果确认要把复盘后的持仓写回总持仓：
+
+```powershell
+py -3.14 -B -m src.paper_trading.run_daily --assume-paper-filled --update-positions
+```
+
+第一天从空仓开始才加 `--fresh-start`：
+
+```powershell
+py -3.14 -B -m src.paper_trading.run_daily --fresh-start --assume-paper-filled --update-positions
+```
+
+后续正常跟踪不要加 `--fresh-start`，否则会把已有持仓当成不存在。
+
+## 周报入口
+
+每周或需要汇报前运行：
+
+```bash
+python -m src.paper_trading.weekly_report
+```
+
+本机 Windows Python：
+
+```powershell
+py -3.14 -B -m src.paper_trading.weekly_report
+```
+
+默认汇总最新信号日前 7 个自然日。也可以指定日期：
+
+```powershell
+py -3.14 -B -m src.paper_trading.weekly_report --start 2026-06-03 --end 2026-06-07
+```
+
+周报输出：
+
+```text
+data/paper/weekly/YYYY-MM-DD_YYYY-MM-DD/weekly_report.md
+data/paper/weekly/YYYY-MM-DD_YYYY-MM-DD/weekly_turnover.png
+data/paper/weekly/YYYY-MM-DD_YYYY-MM-DD/weekly_trade_amount.png
+data/paper/weekly/YYYY-MM-DD_YYYY-MM-DD/weekly_order_status.png
+reports/paper_weekly_YYYY-MM-DD_YYYY-MM-DD.md
+```
+
+周报重点看执行记录，不用来单独判断策略优劣：
+
+```text
+计划换手
+买卖金额
+订单状态
+成交日志是否完整
+平均滑点和最大不利滑点
+未成交/放弃原因
 ```
 
 首日从空仓开跑时，加 `--fresh-start`，避免已有 `positions.csv` 影响首日建仓订单：
@@ -71,6 +160,8 @@ fetch_daily/build_panel/build_double_low：转债日线最新仍为 2026-06-03
 baseline_buffer：2026-06-03 信号，首日纸面买入 20 只，目标仓位 100%
 layered_vol18_floor70：2026-06-03 信号，首日纸面买入 21 只，目标仓位 100%
 positions.csv 已同时保留两套策略持仓
+run_daily：再次批量运行后，因当前仍是同一信号日且持仓已经在目标权重上，两套策略计划换手均为 0%
+weekly_report：已生成 2026-05-28 至 2026-06-03 的第一版周报模板
 ```
 
 注意：今天能开始纸面台账，但由于数据源没有给到 2026-06-08 转债日线，当前信号日仍是 2026-06-03。后续每天先更新数据，若信号日推进，再生成新订单并复盘。
@@ -89,7 +180,16 @@ data/paper/YYYY-MM-DD/<strategy>/positions_after.csv
 data/paper/YYYY-MM-DD/<strategy>/trade_amount.png
 data/paper/YYYY-MM-DD/<strategy>/order_status.png
 data/paper/YYYY-MM-DD/<strategy>/slippage.png
+data/paper/YYYY-MM-DD/daily_run.md
+data/paper/YYYY-MM-DD/daily_turnover_by_strategy.png
+data/paper/YYYY-MM-DD/daily_trade_amount_by_strategy.png
+data/paper/weekly/YYYY-MM-DD_YYYY-MM-DD/weekly_report.md
+data/paper/weekly/YYYY-MM-DD_YYYY-MM-DD/weekly_turnover.png
+data/paper/weekly/YYYY-MM-DD_YYYY-MM-DD/weekly_trade_amount.png
+data/paper/weekly/YYYY-MM-DD_YYYY-MM-DD/weekly_order_status.png
 reports/paper_daily_YYYY-MM-DD_<strategy>.md
+reports/paper_daily_run_YYYY-MM-DD.md
+reports/paper_weekly_YYYY-MM-DD_YYYY-MM-DD.md
 ```
 
 `data/paper` 和 `reports` 不进 Git，因为它们会包含每日模拟盘流水和可能的资金信息。
@@ -183,6 +283,22 @@ order_status.png   订单状态数量
 slippage.png       滑点分布
 ```
 
+每日批量图：
+
+```text
+daily_turnover_by_strategy.png       两套策略计划换手
+daily_trade_amount_by_strategy.png   两套策略计划买卖金额
+```
+
+周报图：
+
+```text
+weekly_turnover.png       周度计划换手
+weekly_trade_amount.png   周度计划买卖金额
+weekly_order_status.png   周度订单状态
+weekly_slippage.png       周度平均滑点，有真实成交日志时生成
+```
+
 这些图主要用来快速发现执行问题：是否交易过于集中，是否仍有大量订单未处理，是否滑点突然变大。
 
 ## 当前限制
@@ -193,6 +309,7 @@ slippage.png       滑点分布
 3. layered_ma60 的 MA60 降仓只控制总仓位，剩余仓位视作现金。
 4. 信号依赖本地 data/，若数据没有更新，模拟盘日期也不会更新。
 5. 当前仍按权重管理纸面持仓，尚未加入整数手、账户现金和最小交易单位。
+6. 周报只能汇总已经写入本地台账的内容；如果没有把真实模拟成交写进 trades.csv，周报会提示成交总账缺口。
 ```
 
 下一步是连续 2 到 4 周记录实际成交价、成交金额、未成交原因和滑点，用真实执行日志替代回测里的 proxy 滑点模型。
