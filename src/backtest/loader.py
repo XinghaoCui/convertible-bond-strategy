@@ -5,6 +5,8 @@ import pandas as pd
 
 from src.config import DATA_DIR
 from src.data.panel import load_all
+from src.data.quality import is_active
+from src.data.storage import load_latest_universe
 
 
 def load_score_wide() -> pd.DataFrame:
@@ -37,3 +39,25 @@ def aligned_wides() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     open_wide = open_wide.reindex(index=cal, columns=cols)
     close_wide = close_wide.reindex(index=cal, columns=cols)
     return score, open_wide, close_wide
+
+
+def coverage_summary(score_wide: pd.DataFrame) -> dict:
+    """回测历史面板相对最新全域快照的覆盖摘要。"""
+    out = {
+        "panel_bonds": int(score_wide.dropna(axis=1, how="all").shape[1]),
+        "panel_start": str(score_wide.index.min().date()) if len(score_wide.index) else None,
+        "panel_end": str(score_wide.index.max().date()) if len(score_wide.index) else None,
+        "note": "历史双低面板来自当前可获取历史数据的转债集合，不等同于完整历史上市/退市全域。",
+    }
+    try:
+        uni = load_latest_universe()
+    except FileNotFoundError:
+        return out
+    active = uni[is_active(uni)]
+    out.update({
+        "latest_universe_bonds": int(len(uni)),
+        "latest_active_bonds": int(len(active)),
+        "panel_vs_latest_universe_pct": round(out["panel_bonds"] / max(len(uni), 1) * 100, 2),
+        "panel_vs_latest_active_pct": round(out["panel_bonds"] / max(len(active), 1) * 100, 2),
+    })
+    return out

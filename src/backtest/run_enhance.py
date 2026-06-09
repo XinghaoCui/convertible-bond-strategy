@@ -121,6 +121,12 @@ def _write_report(res, today):
     L = ["# 阶段 4 — 信号增强（样本内外验证）\n"]
     L.append(f"对比口径 {res['params']} + 到期≥1年过滤；样本内 ≤{res['is_end']}，样本外 ≥{res['oos_start']}。\n")
     L.append("每格为 `CAGR% | 最大回撤% | 夏普`。\n")
+    base = res["variants"][0]
+    tilt02 = next((v for v in res["variants"] if "tilt 0.2" in v["label"]), None)
+    tilt03 = next((v for v in res["variants"] if "tilt 0.3" in v["label"] and "zscore" not in v["label"]), None)
+    tilt05 = next((v for v in res["variants"] if "tilt 0.5" in v["label"]), None)
+    zscore = next((v for v in res["variants"] if v["label"] == "zscore双低"), None)
+    ma60 = next((v for v in res.get("timing", []) if "MA60" in v["label"]), None)
     L.append("| 变体 | 全样本 | 样本内 IS | 样本外 OOS |")
     L.append("| --- | --- | --- | --- |")
     for v in res["variants"]:
@@ -135,14 +141,26 @@ def _write_report(res, today):
 
     L.append("\n## 关键结论")
     L.append("- 没有一个增强在样本外稳健跑赢基线：")
-    L.append("  - 小盘 tilt 轻权重(0.2)全样本收益略升到 12.1%，但样本外风险调整并不更好"
-             "（夏普 0.78<0.82、回撤更大）；加重(0.3/0.5)样本外明显恶化，典型过拟合信号。")
-    L.append("  - zscore 双低整体不如裸双低，样本内尤其弱。")
-    L.append("  - 择时降仓能压回撤、抬全样本夏普(MA60 到 0.89)，但回撤红利主要来自样本内的 2022，"
-             "样本外收益与夏普反而下降。")
+    if tilt02 is not None:
+        L.append(f"  - 小盘 tilt 0.2 全样本 CAGR {tilt02['full']['cagr_pct']}%，"
+                 f"略高于基线 {base['full']['cagr_pct']}%，但样本外夏普 "
+                 f"{tilt02['oos']['sharpe']} 与基线 {base['oos']['sharpe']} 基本持平，"
+                 "没有给出清晰增量。")
+    if tilt03 is not None and tilt05 is not None:
+        L.append(f"  - 小盘 tilt 加重到 0.3/0.5 后，样本外夏普降到 "
+                 f"{tilt03['oos']['sharpe']}/{tilt05['oos']['sharpe']}，"
+                 "说明更像过拟合而不是稳定小盘 alpha。")
+    if zscore is not None:
+        L.append(f"  - zscore 双低全样本 CAGR {zscore['full']['cagr_pct']}%、"
+                 f"夏普 {zscore['full']['sharpe']}，弱于裸双低。")
+    if ma60 is not None:
+        L.append(f"  - 择时降仓能把全样本回撤压到 {ma60['full']['max_drawdown_pct']}%，"
+                 f"但样本外 CAGR/夏普只有 {ma60['oos']['cagr_pct']}%/{ma60['oos']['sharpe']}，"
+                 "收益和风险调整后表现都低于基线。")
     L.append("- 严格样本外验证把这些「看着不错」的增强挡在门外，这本身就是结果：基线"
              "「双低 + 到期过滤」是个稳健、难被简单技巧超越的策略"
-             "（全样本 11.6% / 夏普 0.83 / 回撤 -21%，年化跑赢中证转债约 4%）。")
+             f"（全样本 {base['full']['cagr_pct']}% / 夏普 {base['full']['sharpe']} / "
+             f"回撤 {base['full']['max_drawdown_pct']}%）。")
     L.append("- 提收益没有免费午餐：要么有意识承担更多风险（N=10 集中到约 14% CAGR 但回撤更大），"
              "要么去拿更难的数据（逐时点剩余规模捕捉真小盘 alpha、下修事件 alpha）。"
              "本轮小盘 tilt 用的是发行规模（静态无泄漏），真小盘 alpha 需要逐时点剩余规模，"

@@ -114,6 +114,9 @@ def _plot(navs: dict, bench, today):
 def _write_report(res, today):
     L = ["# 阶段 3 — 风控过滤与降换手对比\n"]
     L.append(f"基线参数 {res['params']}（成本用 20bp 贴近实盘）\n")
+    baseline = res["baseline"]
+    maturity = next((r for r in res["individual"] if r["label"].startswith("仅 maturity")), None)
+    buffer2 = next((r for r in res["buffer_sweep"] if "×2.0" in r["label"]), None)
 
     L.append("## 每个过滤器单独加在基线上（边际效果）")
     L.append("| 配置 | CAGR% | 最大回撤% | 夏普 | Calmar | 年换手% | 平均持仓 |")
@@ -133,10 +136,18 @@ def _write_report(res, today):
     L.append("\n## 关键发现")
     L.append("- 价格上限、强赎这类「上行封顶」过滤会砍掉赢家（强股性券正股拉升时最赚），"
              "单独加入同时拉低收益、加大回撤，不能无脑照搬面试版规则。")
-    L.append("- 五个过滤器里只有「到期≥1 年」真正改善风险调整后收益（夏普 0.78→0.83）；"
-             "信用/流动性能小幅压回撤但也压收益，性价比一般。")
-    L.append("- 降换手靠缓冲带最有效：buffer×2.0 把年换手从约 1260% 砍到约 380%（降七成），"
-             "收益夏普基本不掉——这对实盘滑点是实打实的净收益改善。")
+    if maturity is not None:
+        L.append(f"- 单独过滤里「到期≥1 年」改善风险调整后收益最清楚："
+                 f"夏普 {baseline['sharpe']}→{maturity['sharpe']}，"
+                 f"CAGR {baseline['cagr_pct']}%→{maturity['cagr_pct']}%。"
+                 "信用/流动性能压一部分回撤，但也压收益，性价比一般。")
+    if buffer2 is not None:
+        combo = res["combo"]
+        L.append(f"- 降换手靠缓冲带最有效：推荐组合叠 buffer×2.0 后，"
+                 f"年换手 {combo['annual_turnover_pct']}%→{buffer2['annual_turnover_pct']}%。"
+                 f"代价是 CAGR {combo['cagr_pct']}%→{buffer2['cagr_pct']}%、"
+                 f"夏普 {combo['sharpe']}→{buffer2['sharpe']}，"
+                 "是否采用取决于真实滑点是否足够高。")
     L.append("- 评级过滤用当前快照评级，对历史有前视偏差（标「前视」），单列参考、不进推荐组合。")
     L.append("- 结论：过滤器不是这个策略的收益主引擎。下一步更大的杠杆在信号增强"
              "（小盘 tilt、zscore 双低）与择时降仓（削平 2022/2026 回撤）。")

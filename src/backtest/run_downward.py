@@ -145,12 +145,17 @@ def _write_report(res, today):
     L.append("| --- | --- | --- | --- |")
     for r in res["strategies"]:
         L.append(f"| {r['label']} | {_r(r['full'])} | {_r(r['is'])} | {_r(r['oos'])} |")
+    base = res["strategies"][0]
+    pred = res["strategies"][1]
+    mix = res["strategies"][2]
     L.append("\n## 诚实结论")
     L.append("- 下修事件 alpha 是真的：事件研究干净（生效日前 30 日异常收益约 +4%、胜率约 84%）。")
-    L.append("- 但作为持续持有候选篮子的「预判策略」并不稳健：样本内夏普仅 0.40、样本外 1.22，"
+    L.append(f"- 但作为持续持有候选篮子的「预判策略」并不稳健："
+             f"样本内夏普 {pred['is']['sharpe']}、样本外夏普 {pred['oos']['sharpe']}，"
              "这是 regime 依赖（2023-2026 下修密集），不是验证过的稳定边际。训练期差、测试期好，"
              "更可能是运气而非 alpha，不能据此重仓。")
-    L.append("- 等权混合全样本夏普 0.80，略低于基线 0.83（样本内拖累、样本外改善，互相抵消）。")
+    L.append(f"- 等权混合全样本夏普 {mix['full']['sharpe']}，"
+             f"低于基线 {base['full']['sharpe']}；样本外改善不能抵消全样本和样本内拖累。")
     L.append("- 要真正吃到这个 alpha，需要更精准的下修概率模型（接近回售触发、距回售时间、"
              "公司下修历史与现金压力），是更大的工程，且未必能稳健交易。")
     L.append(f"\n> 候选信号 = 转股价值最低的 N 只（深度低于转股价、下修概率高、偏债）；"

@@ -70,6 +70,7 @@ double_low_score = bond_price + 100 * conversion_premium_rate
     strategy_brief.md
     git_setup.md
   src/               代码，按数据 / 信号 / 回测 / 风控 / 报告分模块
+  platforms/         外部平台策略脚本（如聚宽模拟盘）
   data/              本地数据，默认不提交（见 .gitignore）
   reports/           回测图表与阶段报告，默认不提交
   notebooks/         临时研究 notebook
@@ -116,7 +117,7 @@ akshare      免费，先跑通全流程
 阶段 2  基线回测              已完成（无泄漏引擎 + 基线 + 参数扫描 + 基准对比）
 阶段 3  风险过滤器            已完成（逐个评估，发现多数过滤无效，仅到期+缓冲带有用）
 阶段 4  增强策略              已完成（小盘/zscore/择时均未通过样本外验证，基线稳健难超越）
-阶段 5  模拟盘与实盘准备      进行中（已完成执行成本压力测试、纸面信号、复盘闭环、每日入口和周报入口；下一步记录真实成交/滑点）
+阶段 5  模拟盘与实盘准备      进行中（已完成执行成本压力测试、纸面信号、复盘闭环、每日入口、周报入口和聚宽外部模拟盘脚本；下一步在聚宽创建模拟交易并记录执行表现）
 ```
 
 各阶段要点：
@@ -152,9 +153,58 @@ akshare      免费，先跑通全流程
 
 ## 7. 当前状态
 
-> 这一节是活的。每次开工读它确认接力点，收工按第 9 节回写。最近更新：2026-06-08。
+> 这一节是活的。每次开工读它确认接力点，收工按第 9 节回写。最近更新：2026-06-09。
 
-已完成：
+## 2026-06-09 最新接力点
+
+```text
+本轮已完成：
+  - 修复回测引擎执行日前估值、信号日过滤、停牌持仓资金占用和目标权重现金仓位口径。
+  - 新增 tests/test_backtest_engine.py，4 个单元测试覆盖执行开盘价、信号日过滤、停牌持仓不融资、低仓位留现金。
+  - 重新拉取 2026-06-09 横截面和日线增量，重建 panel/double_low，重跑全部回测、图表、纸面日报、周报和单元测试。
+  - 更新 README、docs/backtest.md、docs/data_sources.md、docs/enhancements.md、docs/optimizations.md、
+    docs/priority_optimizations.md、docs/drawdown_optimizations.md、docs/robustness.md、docs/paper_trading.md。
+  - 在私人学习区新增 12_回测逻辑与排错清单.md 和 13_给老板汇报的工作报告_回测修正版.md。
+
+最新数据口径：
+  - 最新全域快照 1019 只，当前可交易 337 只。
+  - 历史双低面板 323 只 / 260357 行，2018-09-04 至 2026-06-03。
+  - 转债日线 332 只 / 269628 行，最新转债日期仍为 2026-06-03。
+  - 正股日线 336 只 / 575630 行，最新正股日期 2026-06-08。
+  - 历史双低面板覆盖当前可交易口径 95.85%。
+  - 重要限制：该面板来自当前可获取历史数据的转债集合，不等同于完整历史上市/退市全域，幸存者偏差仍需保守说明。
+
+修正版关键结果：
+  - 裸基线 N=20 周频 10bp：CAGR 11.26%，最大回撤 -19.84%，夏普 0.82，年化换手 1223.75%。
+  - 主策略 baseline_buffer，动态 30/50/80bp：CAGR 8.41%，最大回撤 -22.33%，夏普 0.64，年化换手 348.60%。
+  - 收益候选三层组合+层内缓冲，动态滑点：CAGR 9.92%，最大回撤 -23.77%，夏普 0.71。
+  - 当前并行纸面候选 layered_vol18_floor70，动态滑点：CAGR 9.73%，最大回撤 -21.97%，夏普 0.74；OOS 夏普 0.85。
+  - 防守展示版三层波动12%/底仓50%，动态滑点：CAGR 8.38%，最大回撤 -20.00%，夏普 0.74。
+
+当前策略分层：
+  - 稳健主线：baseline_buffer = 双低 + 到期过滤 + 缓冲带x2。
+  - 优化候选：layered_vol18_floor70 = 三层组合 + 层内缓冲 + 波动目标18%/底仓70%。
+  - 防守展示：三层组合 + 层内缓冲 + 波动目标12%/底仓50%。
+  - 暂不进入纸面跟踪：下修 sleeve、偏债腿、强赎分层、低评级回测优化、简单低流动性跳过。
+
+实盘判断：
+  - 可以进入纸面模拟和外部模拟盘验证。
+  - 还不适合真实资金自动实盘。
+  - 若要小资金试运行，也必须先完成 2 到 4 周模拟成交日志，重点记录真实成交价、未成交原因、滑点和持仓偏离。
+
+当前模拟盘：
+  - 本地纸面信号日仍是 2026-06-03。
+  - 2026-06-09 已重跑 run_daily --assume-paper-filled --update-positions。
+  - 已重跑 weekly_report，周报区间为 2026-05-28 至 2026-06-03。
+  - 聚宽外部模拟仍处平台字段兼容排错，最新版 baseline_buffer_v5.py 已增加数值清洗和更细日志。
+
+下一步优先级：
+  1. 聚宽侧：让用户复制 baseline_buffer_v5.py 到聚宽短回测 2026-05-01 至 2026-06-05，确认 merged_candidates > 20 和 09:35 ORDER 日志。
+  2. 本地执行侧：如果转债日线信号日推进，继续 run_daily，手工或外部模拟把成交写进 trades.csv，再用 weekly_report 汇总。
+  3. 研究侧：暂停密集扫参数，除非真实滑点明显高于动态 proxy，再回头做更低换手版本。
+```
+
+历史记录（2026-06-08 以前，供追溯；最新接力以上方 2026-06-09 为准）：
 
 ```text
 读取并消化原始策略（笔试题 2 双低轮动）与项目既有规划
@@ -458,6 +508,20 @@ docs/data_sources.md：完整数据源说明与字段字典
     输出 weekly_report.md、weekly_turnover.png、weekly_trade_amount.png、weekly_order_status.png。
   - 已跑通 baseline_buffer、layered_ma60、layered_vol18_floor70 的信号和纸面复盘。
 
+外部模拟盘：
+  - 在不能开券商模拟柜台的前提下，选择聚宽 JoinQuant 作为外部云端模拟盘。
+  - 新增 platforms/joinquant/baseline_buffer.py：可复制到聚宽策略编辑器的独立脚本。
+  - 新增 platforms/joinquant/README.md：记录聚宽模拟盘设置、运行口径、观察清单和已知差异。
+  - 聚宽第一版只迁移 baseline_buffer 的核心：双低 + 缓冲带x2，09:05 生成目标、09:35 下模拟单、14:55 观察持仓。
+  - 已知差异：本地主线包含到期≥1年过滤；聚宽第一版暂未完全复刻该过滤，聚宽结果只用于外部执行观察，不替代本地研究结论。
+  - 2026-06-08 聚宽回测暴露全现金问题：旧版在 2026-05-06 对 2026-04-30 生成候选为空，随后因非周度调仓日继续保持现金。
+    已修复：直接用 bond.CONBOND_DAILY_CONVERT 作为可转债候选来源，不再依赖 get_all_securities(types="conbond")；
+    若账户仍空仓，即使不是每周第一个交易日也继续尝试首次建仓；并增加 candidate build 调试日志。
+  - 同日继续排查聚宽全现金：v4 已改为按 6 位 bond_code 合并转股溢价率表与价格表，并新增 baseline_buffer_v4.py 供用户显式复制。
+    用户回测日志显示 convert_rows=310、price_rows=310，但 merged_candidates=0；merge sample 中 conv 与 price 的 bond_code 已一致。
+    当前判断：问题大概率不是证券池或价格缺失，而是 close / convert_premium_rate 在聚宽返回格式下被 pd.to_numeric 转成 NaN 后全部 dropna。
+    已完成 v5：新增 baseline_buffer_v5.py；增加 raw_merge_rows、close_notna、premium_notna、positive_close_rows、原始样例日志，并实现去 `%`、中文百分号、逗号和空白的数值清洗。
+
 私人学习区：
   - 新增 08_回测引擎如何搭建.md
   - 新增 09_模拟盘环境如何搭建.md
@@ -465,7 +529,7 @@ docs/data_sources.md：完整数据源说明与字段字典
   - 新增 11_小白阅读仓库指南.md
 ```
 
-当前正在做什么：
+2026-06-08 历史接力点（已被上方 2026-06-09 最新接力点覆盖）：
 
 ```text
 已完成阶段 5 模拟盘环境第一版。
@@ -480,6 +544,7 @@ docs/data_sources.md：完整数据源说明与字段字典
   - py -3.14 -B -m src.paper_trading.run_daily --assume-paper-filled --update-positions
   - py -3.14 -B -m src.paper_trading.weekly_report
   - 当前同一信号日再次运行时，因为两套策略已在目标权重上，计划换手为 0%。
+外部云端模拟盘已选聚宽，脚本在 platforms/joinquant/baseline_buffer.py；当前还在聚宽平台兼容排错，尚未确认建仓跑通。最新显式版本为 platforms/joinquant/baseline_buffer_v5.py，下一步让用户复制 v5 后短回测 2026-05-01 ~ 2026-06-05，检查 raw_merge_rows、close_notna、premium_notna、positive_close_rows、merged_candidates 和 ORDER 日志。
 2026-06-08 已更新数据并启动两套模拟盘：baseline_buffer 与 layered_vol18_floor70。
 当前数据源转债日线最新仍为 2026-06-03，所以首日信号日为 2026-06-03。
 已用 --fresh-start 从空仓生成首日建仓订单，并用 --assume-paper-filled --update-positions 初始化纸面持仓：
@@ -495,13 +560,22 @@ docs/data_sources.md：完整数据源说明与字段字典
   - 强赎硬过滤和分层惩罚削弱收益，保留为监控/禁止新买规则，不作为 alpha 规则。
   - 低评级规则使用当前评级快照，有前视偏差，只能作为实盘监控参考。
   - 下修 sleeve、偏债腿、低相关组合没有足够稳定增量，暂不进入当前纸面跟踪组合。
-下一步不再是搭框架，而是连续记录真实模拟成交、未成交原因和滑点，并每周用 weekly_report 检查执行质量。
+下一步不再是搭框架，而是先把聚宽候选池生成跑通，同时连续记录本地纸面成交、未成交原因和滑点，并每周用 weekly_report 检查执行质量。
 ```
 
-下一步——下一个 agent 开工先做：
+2026-06-08 历史下一步（仅供追溯，不作为当前优先级）：
 
 ```text
-优先选项 A（执行验证侧）：开始纸面模拟成交记录。
+优先选项 A（外部模拟侧）：验证聚宽 baseline_buffer v5。
+   已有：platforms/joinquant/baseline_buffer.py 和 platforms/joinquant/README.md。
+   下一步：
+     - 让用户复制 platforms/joinquant/baseline_buffer_v5.py 后先短回测 2026-05-01 ~ 2026-06-05。
+     - 检查 candidate build 日志里的 raw_merge_rows、close_notna、premium_notna、positive_close_rows、merged_candidates。
+     - 只有 merged_candidates > 20 后，再检查 09:35 是否发可转债订单、14:55 是否输出持仓。
+     - 若 merged_candidates 仍为 0，把 raw numeric sample 日志发回来继续定位。
+     - 如果聚宽无法识别可转债表字段或无法下单，先记录错误日志，再按平台字段做最小兼容修正。
+
+优先选项 B（本地执行验证侧）：开始纸面模拟成交记录。
    已有：generate_signals、review_daily、run_daily、weekly_report 已跑通，
    能生成信号、订单、成交模板、日终复盘、每日汇总、周报和图表。
    下一步：
@@ -510,7 +584,7 @@ docs/data_sources.md：完整数据源说明与字段字典
      - 每日检查 daily_run.md、review.md 和图表，确认滑点、未成交、持仓变化。
      - 每周运行 weekly_report，连续 2~4 周比较真实滑点、换手、未成交情况。
 
-优先选项 B（研究侧）：暂缓密集参数扫描。
+优先选项 C（研究侧）：暂缓密集参数扫描。
    2026-06-08 已把此前列出的实盘前执行可行性方向统一试完。
    后续只有在真实滑点显著高于 30/50/80bp proxy 时，再回头做更低换手版本；
    当前不再新增纸面跟踪策略，避免记录质量被过多版本稀释。

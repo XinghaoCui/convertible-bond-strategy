@@ -21,7 +21,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 
 from src.backtest.benchmark import load_cbond_index  # noqa: E402
 from src.backtest.engine import run_backtest  # noqa: E402
-from src.backtest.loader import aligned_wides  # noqa: E402
+from src.backtest.loader import aligned_wides, coverage_summary  # noqa: E402
 from src.backtest.metrics import compute_metrics  # noqa: E402
 from src.config import REPORTS_DIR, ensure_dirs  # noqa: E402
 
@@ -36,6 +36,7 @@ def run() -> dict:
     print("[backtest] 载入面板...")
     score, open_w, close_w = aligned_wides()
     print(f"    日历 {score.index.min().date()} ~ {score.index.max().date()}，券 {score.shape[1]} 只")
+    coverage = coverage_summary(score)
     bench = load_cbond_index()
     print(f"    基准中证转债指数：{'已载入' if bench is not None else '未取到（不影响回测）'}")
 
@@ -62,7 +63,7 @@ def run() -> dict:
                 print(f"    N={n} {fq} {c}bp -> CAGR {m['cagr_pct']}% MDD {m['max_drawdown_pct']}% Sharpe {m['sharpe']}")
 
     _plot(base.nav, bench, today)
-    res = {"baseline": base_metrics, "sweep": sweep}
+    res = {"baseline": base_metrics, "sweep": sweep, "coverage": coverage}
     _write_report(res, today)
     print(f"\n[backtest] 报告：{REPORTS_DIR / f'backtest_{today}.md'}")
     return res
@@ -88,6 +89,14 @@ def _write_report(res, today):
     m = res["baseline"]
     L = ["# 双低可转债轮动 — 基线回测报告\n"]
     L.append(f"区间 {m['start']} ~ {m['end']}（{m['years']} 年），基线参数 {m['params']}\n")
+    cov = res.get("coverage") or {}
+    if cov:
+        L.append("## 数据覆盖口径")
+        L.append(f"- 历史双低面板：{cov.get('panel_bonds')} 只，区间 {cov.get('panel_start')} ~ {cov.get('panel_end')}")
+        if cov.get("latest_universe_bonds") is not None:
+            L.append(f"- 最新全域快照：{cov.get('latest_universe_bonds')} 只；当前可交易：{cov.get('latest_active_bonds')} 只")
+            L.append(f"- 面板覆盖最新全域 {cov.get('panel_vs_latest_universe_pct')}%，覆盖当前可交易口径 {cov.get('panel_vs_latest_active_pct')}%")
+        L.append(f"- 口径提醒：{cov.get('note')}\n")
     L.append("## 基线绩效")
     L.append(f"- 累计收益：**{m['total_return_pct']}%**，年化（CAGR）：**{m['cagr_pct']}%**")
     L.append(f"- 最大回撤：**{m['max_drawdown_pct']}%**，年化波动：{m['vol_pct']}%")

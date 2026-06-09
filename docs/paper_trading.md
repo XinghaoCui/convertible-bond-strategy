@@ -22,6 +22,88 @@
 
 `layered_vol18_floor70` 已接入模拟盘脚本。它不是主策略替换项，而是和主策略并行观察真实换手、滑点、未成交和持仓变化。
 
+## 外部模拟盘：聚宽
+
+在不能开券商模拟柜台的前提下，当前新增聚宽作为外部云端模拟盘：
+
+```text
+platforms/joinquant/baseline_buffer.py
+platforms/joinquant/baseline_buffer_v4.py
+platforms/joinquant/baseline_buffer_v5.py
+platforms/joinquant/README.md
+```
+
+聚宽的角色是“外部准时运行和模拟成交观察”，本地 `src.paper_trading` 的角色是“研究基准、候选池、订单台账和周报复盘”。两者并行，不互相替代。
+
+第一版聚宽只迁移主线 `baseline_buffer`，暂不上 `layered_vol18_floor70`。原因是先验证平台是否稳定、是否能买卖可转债、订单和持仓是否清楚，再迁移复杂候选。
+
+聚宽版当前口径：
+
+```text
+09:05  用上一交易日数据生成目标持仓
+09:35  发模拟调仓订单
+14:55  打印持仓观察日志
+每周第一个交易日调仓一次
+N=20，缓冲带x2，50bp 保守滑点
+```
+
+重要差异：
+
+```text
+本地主线：双低 + 到期过滤 + 缓冲带x2
+聚宽第一版：双低 + 缓冲带x2
+```
+
+聚宽策略运行环境里最方便拿到的是可转债每日转股溢价率表和日行情，第一版没有完全复刻本地的“到期≥1年”过滤。因此聚宽结果只用于执行观察，不单独作为策略优劣结论。正式研究结论仍以本地回测和本地纸面台账为准。
+
+聚宽每日重点看：
+
+```text
+定时任务是否触发
+可转债订单是否发出
+成交/撤单/失败状态
+持仓数量和仓位
+现金比例
+运行日志中的 top10 双低候选和 planned_turnover
+```
+
+### 2026-06-08 聚宽排错记录
+
+用户已把聚宽脚本复制到平台并开始回测。第一轮发现组合每天都是 cash，日志显示：
+
+```text
+2026-05-06 09:05:00 - 2026-04-30 无候选人
+2026-05-07 09:05:00 - 非每周再平衡日
+```
+
+据此判断，不是下单失败，而是目标持仓没有生成。随后做了三次兼容修正：
+
+```text
+v2：不再依赖 get_all_securities(types="conbond")，改用 bond.CONBOND_DAILY_CONVERT 作为可转债候选源。
+v3：如果账户仍空仓，即使不是每周第一个交易日，也继续尝试首次建仓。
+v4：转股溢价率表和价格表不再按完整 security 合并，改按 6 位 bond_code 合并。
+```
+
+当前最新日志：
+
+```text
+candidate build: convert_rows=310 price_rows=310 merged_candidates=0
+merge sample conv=[{'bond_code':'123114','security':'123114.XSHE'}, ...]
+price=[{'bond_code':'123114','security':'123114.XSHE'}, ...]
+```
+
+这说明可转债表、价格表都拿到了，且样本 `bond_code` 已经能对上；候选仍为 0，问题更可能发生在合并后的数值清洗阶段，比如聚宽返回的 `convert_premium_rate` 或 `close` 带百分号、逗号、空字符串或其他格式，导致 `pd.to_numeric` 后全部变成 NaN。
+
+v5 已完成：
+
+```text
+1. 在聚宽脚本里增加 raw_merge_rows、close_notna、premium_notna、positive_close_rows 日志。
+2. 对 close 和 premium 先转字符串，去掉 %、中文百分号、逗号和空白，再转数值。
+3. 若 premium 以小数形式返回，再乘以 100。
+4. 若候选仍为空，会打印合并样例和 raw numeric sample。
+5. 只有 merged_candidates > 20 后，再检查 09:35 的 ORDER 日志。
+```
+
 ## 运行命令
 
 在仓库根目录运行：
@@ -152,19 +234,20 @@ python -m src.paper_trading.review_daily --date 2026-06-03 --strategy layered_vo
 
 ## 当前开跑记录
 
-2026-06-08 已执行数据更新与模拟盘启动：
+2026-06-09 已执行数据更新、报告重跑与模拟盘日报/周报：
 
 ```text
-fetch_cb_list：横截面更新到 2026-06-08，可交易口径 338 只
-fetch_daily/build_panel/build_double_low：转债日线最新仍为 2026-06-03
+fetch_cb_list：横截面更新到 2026-06-09，全域 1019 只，可交易口径 337 只
+fetch_daily/build_panel/build_double_low：转债日线最新仍为 2026-06-03，正股日线到 2026-06-08
+历史双低面板：323 只 / 260357 行，覆盖当前可交易口径 95.85%
 baseline_buffer：2026-06-03 信号，首日纸面买入 20 只，目标仓位 100%
 layered_vol18_floor70：2026-06-03 信号，首日纸面买入 21 只，目标仓位 100%
 positions.csv 已同时保留两套策略持仓
-run_daily：再次批量运行后，因当前仍是同一信号日且持仓已经在目标权重上，两套策略计划换手均为 0%
-weekly_report：已生成 2026-05-28 至 2026-06-03 的第一版周报模板
+run_daily：已用 --assume-paper-filled --update-positions 重跑两套策略日报
+weekly_report：已生成 2026-05-28 至 2026-06-03 周报
 ```
 
-注意：今天能开始纸面台账，但由于数据源没有给到 2026-06-08 转债日线，当前信号日仍是 2026-06-03。后续每天先更新数据，若信号日推进，再生成新订单并复盘。
+注意：由于数据源没有给到 2026-06-09 转债日线，当前信号日仍是 2026-06-03。后续每天先更新数据，若信号日推进，再生成新订单并复盘。
 
 ## 输出目录
 

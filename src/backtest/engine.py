@@ -65,6 +65,7 @@ def run_backtest(
     calendar = pd.DatetimeIndex(sorted(calendar.unique()))
 
     close_ff = close_wide.reindex(calendar).ffill()          # 盯市价：停牌/退市沿用最后价
+    prev_close_ff = close_ff.shift(1)                         # 执行日开盘前可知的上一有效收盘价
     raw_close = close_wide.reindex(calendar)                  # 原始收盘，判断退市用
     open_px = open_wide.reindex(calendar)
     score = score_wide.reindex(calendar)
@@ -104,7 +105,7 @@ def run_backtest(
         if d in exec_set:
             sd = exec_map[d]
             cash, shares, n_sel, turn, cost_pct = _rebalance(
-                d, sd, shares, cash, open_px, close_ff, raw_close,
+                d, sd, shares, cash, open_px, close_ff, prev_close_ff, raw_close,
                 score, last_valid, n_hold, cost_rate, eligible_wide, calendar, pos_to_day,
                 buffer_mult, cost_rate_wide, target_weights,
             )
@@ -133,7 +134,7 @@ def run_backtest(
     )
 
 
-def _rebalance(d, sd, shares, cash, open_px, close_ff, raw_close, score,
+def _rebalance(d, sd, shares, cash, open_px, close_ff, prev_close_ff, raw_close, score,
                last_valid, n_hold, cost_rate, eligible_wide, calendar, pos_to_day,
                buffer_mult=1.0, cost_rate_wide=None, target_weight_wide=None):
     """在执行日 d 的开盘，把组合调成等权 top N（信号取自 sd 收盘）。"""
@@ -154,7 +155,7 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, raw_close, score,
     elig = sc[tradable]
     elig = elig[elig.notna()]
     if eligible_wide is not None:
-        em = eligible_wide.loc[d] if d in eligible_wide.index else None
+        em = eligible_wide.loc[sd] if sd in eligible_wide.index else None
         if em is not None:
             ok = em.reindex(elig.index).fillna(False).astype(bool)
             elig = elig[ok]
@@ -187,12 +188,16 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, raw_close, score,
                 target.append(b)
     target = list(map(str, target))
 
-    # 开盘市值（含仍停牌的持仓，用最后价估）
-    port_val = cash + float((shares * close_ff.loc[d]).sum(skipna=True))
-    # 已能在开盘交易的持仓，用开盘价重估
+    # 执行日开盘前组合市值：可交易持仓用开盘价，停牌持仓只能用上一有效收盘价。
     tradable_set = set(tradable)
-    if target and port_val > 0 and target_weights is None:
-        tgt_each = port_val / len(target)
+    pre_trade_px = _pre_trade_prices(d, shares, open_px, prev_close_ff, close_ff)
+    held_value = shares * pre_trade_px
+    port_val = cash + float(held_value.sum(skipna=True))
+    stuck = [b for b in shares[shares != 0].index if b not in tradable_set]
+    stuck_val = float(held_value.reindex(stuck).sum(skipna=True)) if stuck else 0.0
+    alloc_base = max(port_val - stuck_val, 0.0)
+    if target and alloc_base > 0 and target_weights is None:
+        tgt_each = alloc_base / len(target)
     else:
         tgt_each = 0.0
 
@@ -205,7 +210,13 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, raw_close, score,
             continue  # 停牌：无法成交，保持持有
         cur_val = shares[b] * op
         if target_weights is not None:
-            tgt_val = port_val * float(target_weights.get(str(b), 0.0))
+            weight_sum = sum(target_weights.values())
+            scale = 1.0
+            if port_val > 0 and weight_sum > 0:
+                desired_total = port_val * weight_sum
+                if desired_total > alloc_base:
+                    scale = alloc_base / desired_total if desired_total > 0 else 0.0
+            tgt_val = port_val * float(target_weights.get(str(b), 0.0)) * scale
         else:
             tgt_val = tgt_each if b in set(map(str, target)) else 0.0
         trade = tgt_val - cur_val
@@ -223,3 +234,14 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, raw_close, score,
     turn = traded_value / port_val if port_val > 0 else 0.0
     cost_pct = cost / port_val if port_val > 0 else 0.0
     return cash, shares, len(target), turn, cost_pct
+
+
+def _pre_trade_prices(d, shares, open_px, prev_close_ff, close_ff) -> pd.Series:
+    """执行日开盘前可知估值价。可交易用开盘价，停牌/无开盘价用上一有效收盘价。"""
+    o = open_px.loc[d]
+    prev = prev_close_ff.loc[d]
+    fallback = close_ff.loc[d]
+    px = prev.where(prev.notna(), fallback)
+    tradable_open = o.where(o.notna() & np.isfinite(o) & (o > 0))
+    px = px.where(tradable_open.isna(), tradable_open)
+    return px.reindex(shares.index)
