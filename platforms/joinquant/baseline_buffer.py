@@ -1,158 +1,300 @@
 # -*- coding: utf-8 -*-
-"""JoinQuant paper-trading version of the baseline convertible-bond strategy.
+"""JoinQuant baseline convertible-bond paper strategy.
 
-Copy this file into the JoinQuant strategy editor.
+Copy this whole file into the JoinQuant strategy editor.
 
-Strategy mapping from the local repo:
-    baseline_buffer = raw double-low score + turnover buffer x2
+Goal of this version:
+    1. First make JoinQuant data, target generation and orders work.
+    2. Keep the strategy simple: double-low score + buffer x2.
+    3. Log every important row count so a failed run is easy to diagnose.
 
-Execution design:
-    - 09:05 on the first trading day of each week:
-      use the previous trading day's convertible-bond data to build targets.
-    - 09:35 on the same day:
-      rebalance to target weights in the JoinQuant simulation account.
+Local repo mapping:
+    baseline_buffer = double-low + turnover buffer x2
 
-Notes:
-    1. This script is intentionally self-contained. It cannot import the local
-       repo's src modules inside JoinQuant.
-    2. The local repo applies a maturity>=1Y filter. JoinQuant's public
-       convertible-bond daily conversion table does not expose the same
-       maturity field in the trading script, so this first version keeps the
-       core double-low + buffer logic and logs all targets for manual review.
-    3. Keep the local data/paper workflow as the audit ledger. Use JoinQuant
-       for external timed execution and simulated fills.
-
-Version:
-    2026-06-08 v2: use bond.CONBOND_DAILY_CONVERT directly as the convertible
-    universe. Some JoinQuant environments do not support
-    get_all_securities(types="conbond"), which would leave the portfolio in
-    cash forever.
-    2026-06-08 v3: if the account is still empty, retry initial entry on the
-    next trading day instead of waiting until the next weekly rebalance day.
-    2026-06-08 v4: merge conversion data and price data by 6-digit bond_code.
-    JoinQuant get_price(panel=False) may return code formats that do not
-    exactly match "110xxx.XSHG", which caused merged_candidates=0.
-    2026-06-08 v5: clean numeric fields after merge. Some JoinQuant fields may
-    come back as strings with percent signs, commas or spaces; plain
-    pd.to_numeric would turn them into NaN and drop all candidates.
+Important difference:
+    The local repo also has a maturity>=1Y filter. This JoinQuant version does
+    not add it yet. After the simulation account can build positions reliably,
+    add stronger risk filters step by step.
 """
 
-from jqdata import *  # noqa: F401,F403 - JoinQuant strategy environment
-from jqdata import bond
+from jqdata import *  # noqa: F401,F403
+
+try:
+    from jqdata import bond
+except Exception:
+    bond = None
 
 import pandas as pd
 
 
 def initialize(context):
-    set_option("avoid_future_data", True)
-    set_option("use_real_price", True)
+    safe_set_option("avoid_future_data", True)
+    safe_set_option("use_real_price", True)
 
     try:
-        set_benchmark("000832.XSHG")  # 中证转债指数；若平台不可用则忽略
+        set_benchmark("000832.XSHG")
     except Exception as exc:
-        log.warn("benchmark skipped: %s" % exc)
+        log.warn("set_benchmark skipped: %s" % exc)
 
-    # Conservative execution assumptions for small-cap convertible bonds.
-    g.slippage_rate = 0.005  # 50bp price-related slippage
     try:
-        set_slippage(PriceRelatedSlippage(g.slippage_rate))
+        set_slippage(PriceRelatedSlippage(0.005))
     except Exception as exc:
-        log.warn("slippage setup skipped: %s" % exc)
+        log.warn("set_slippage skipped: %s" % exc)
 
     g.n_hold = 20
     g.buffer_mult = 2.0
-    g.trade_time = "09:35"
-    g.min_trade_value = 1000.0
+    g.min_order_value = 1000.0
+    g.diagnostic_only = False
     g.target_weights = {}
-    g.should_trade_today = False
+    g.should_trade = False
     g.signal_date = None
-    g.last_candidates = pd.DataFrame()
+    g.last_target = []
 
     run_daily(prepare_targets, time="09:05")
-    run_daily(rebalance, time=g.trade_time)
+    run_daily(rebalance, time="09:35")
     run_daily(observe, time="14:55")
 
 
-def prepare_targets(context):
-    today = context.current_dt.date()
-    signal_date = previous_trading_day(today)
-    g.should_trade_today = False
-    g.target_weights = {}
-    g.signal_date = signal_date
-    current = current_convertible_positions(context)
-    has_cb_position = len(current) > 0
+def safe_set_option(name, value):
+    try:
+        set_option(name, value)
+    except Exception as exc:
+        log.warn("set_option %s skipped: %s" % (name, exc))
 
-    if not is_first_trading_day_of_week(today, signal_date) and has_cb_position:
-        log.info("not weekly rebalance day: today=%s signal_date=%s" % (today, signal_date))
+
+def prepare_targets(context):
+    today = as_date(context.current_dt.date())
+    signal_date = previous_trading_day(today)
+    g.signal_date = signal_date
+    g.should_trade = False
+    g.target_weights = {}
+
+    current = current_cb_positions(context)
+    if current and not is_weekly_rebalance_day(today, signal_date):
+        log.info("skip non-weekly day: today=%s signal_date=%s current_cb=%d" %
+                 (today, signal_date, len(current)))
         return
-    if not is_first_trading_day_of_week(today, signal_date) and not has_cb_position:
-        log.info("no convertible position yet, retry initial entry: today=%s signal_date=%s" %
+    if not current and not is_weekly_rebalance_day(today, signal_date):
+        log.info("no cb position yet, retry initial entry on non-weekly day: today=%s signal_date=%s" %
                  (today, signal_date))
 
-    candidates = load_double_low_candidates(signal_date)
-    g.last_candidates = candidates.copy()
+    candidates = build_candidates(signal_date)
     if candidates.empty:
-        log.warn("no candidates on %s" % signal_date)
+        log.warn("no candidates built for signal_date=%s" % signal_date)
+        return
+    if len(candidates) < g.n_hold:
+        log.warn("too few candidates: %d < %d" % (len(candidates), g.n_hold))
         return
 
     ranked = list(candidates["security"])
     band = set(ranked[: int(round(g.n_hold * g.buffer_mult))])
-
-    target = [code for code in ranked if code in current and code in band][: g.n_hold]
-    for code in ranked:
+    target = [s for s in ranked if s in current and s in band][: g.n_hold]
+    for security in ranked:
         if len(target) >= g.n_hold:
             break
-        if code not in target:
-            target.append(code)
-
-    if not target:
-        log.warn("empty target list on %s" % signal_date)
-        return
+        if security not in target:
+            target.append(security)
 
     weight = 1.0 / len(target)
-    g.target_weights = {code: weight for code in target}
-    g.should_trade_today = True
+    g.target_weights = dict((s, weight) for s in target)
+    g.last_target = target
+    g.should_trade = not g.diagnostic_only
 
     turnover = estimate_turnover(context, g.target_weights)
-    log.info("signal_date=%s target_count=%d planned_turnover=%.2f%%" %
-             (signal_date, len(target), turnover * 100))
-    log.info("top10 double-low: %s" %
-             candidates[["security", "name", "close", "premium", "double_low"]].head(10).to_dict("records"))
-    log.info("target: %s" % target)
+    log.info("TARGET_READY signal_date=%s target_count=%d planned_turnover=%.2f%% diagnostic_only=%s" %
+             (signal_date, len(target), turnover * 100, g.diagnostic_only))
+    log.info("TOP10 %s" %
+             candidates[["security", "name", "close", "premium_rate", "double_low"]].head(10).to_dict("records"))
+    log.info("TARGET %s" % target)
     record(target_count=len(target), planned_turnover=turnover)
 
 
-def rebalance(context):
-    if not g.should_trade_today or not g.target_weights:
-        return
+def build_candidates(signal_date):
+    conv = query_convert_table(signal_date)
+    if conv.empty:
+        return pd.DataFrame()
 
+    conv["bond_code"] = conv["code"].map(normalize_bond_code)
+    conv = conv.dropna(subset=["bond_code"]).copy()
+    conv["security"] = conv.apply(to_jq_security, axis=1)
+    conv = conv[conv["security"].map(is_cb_security)].drop_duplicates("security")
+
+    conv["premium_rate"] = clean_number_series(conv["premium_rate"])
+    valid_premium = int(conv["premium_rate"].notna().sum())
+    conv = conv.dropna(subset=["premium_rate"])
+    if not conv.empty and conv["premium_rate"].abs().quantile(0.75) < 1:
+        conv["premium_rate"] = conv["premium_rate"] * 100.0
+
+    prices = query_close_prices(list(conv["security"]), signal_date)
+    if prices.empty:
+        log.warn("price query returned empty on %s" % signal_date)
+        return pd.DataFrame()
+
+    df = conv.merge(prices, on="security", how="inner", suffixes=("", "_px"))
+    raw_merge_rows = len(df)
+    df["close"] = clean_number_series(df["close"])
+    close_notna = int(df["close"].notna().sum())
+    positive_close = int((df["close"] > 0).sum())
+    df = df.dropna(subset=["close", "premium_rate"])
+    df = df[df["close"] > 0].copy()
+    df["double_low"] = df["close"] + df["premium_rate"]
+    df = df.sort_values(["double_low", "security"]).reset_index(drop=True)
+
+    log.info("CANDIDATE_BUILD signal_date=%s conv_rows=%d premium_notna=%d price_rows=%d "
+             "raw_merge_rows=%d close_notna=%d positive_close=%d final_candidates=%d" %
+             (signal_date, len(conv), valid_premium, len(prices), raw_merge_rows,
+              close_notna, positive_close, len(df)))
+    if len(df) == 0:
+        log.warn("conv_sample=%s" %
+                 conv[["code", "security", "premium_rate"]].head(8).to_dict("records"))
+        log.warn("price_sample=%s" %
+                 prices[["security", "close"]].head(8).to_dict("records"))
+    return df[["security", "code", "name", "close", "premium_rate", "double_low"]]
+
+
+def query_convert_table(signal_date):
+    if bond is None:
+        log.warn("jqdata.bond is unavailable in this JoinQuant environment")
+        return pd.DataFrame()
+
+    dates = list(get_trade_days(end_date=signal_date, count=7))
+    dates = [as_date(d) for d in dates]
+    for d in sorted(dates, reverse=True):
+        try:
+            q = query(
+                bond.CONBOND_DAILY_CONVERT.code,
+                bond.CONBOND_DAILY_CONVERT.name,
+                bond.CONBOND_DAILY_CONVERT.exchange_code,
+                bond.CONBOND_DAILY_CONVERT.convert_premium_rate,
+            ).filter(
+                bond.CONBOND_DAILY_CONVERT.date == d
+            )
+            df = bond.run_query(q)
+        except Exception as exc:
+            log.warn("CONBOND_DAILY_CONVERT query failed on %s: %s" % (d, exc))
+            continue
+        if df is None or df.empty:
+            continue
+        df = df.rename(columns={"convert_premium_rate": "premium_rate"})
+        if d != signal_date:
+            log.warn("convert table fallback: signal_date=%s data_date=%s" % (signal_date, d))
+        log.info("CONVERT_TABLE date=%s rows=%d columns=%s sample=%s" %
+                 (d, len(df), list(df.columns), df.head(3).to_dict("records")))
+        return df
+    log.warn("CONBOND_DAILY_CONVERT empty in recent 7 trading days before %s" % signal_date)
+    return pd.DataFrame()
+
+
+def query_close_prices(securities, signal_date):
+    rows = []
+    for i in range(0, len(securities), 200):
+        batch = securities[i: i + 200]
+        part = query_price_batch(batch, signal_date)
+        if not part.empty:
+            rows.append(part)
+    if rows:
+        return pd.concat(rows, ignore_index=True).drop_duplicates("security")
+
+    # Fallback: slower but easier to diagnose when batch get_price shape changes.
+    for security in securities[:300]:
+        one = query_price_one(security, signal_date)
+        if one is not None:
+            rows.append(one)
+    if rows:
+        return pd.DataFrame(rows).drop_duplicates("security")
+    return pd.DataFrame(columns=["security", "close"])
+
+
+def query_price_batch(batch, signal_date):
+    try:
+        px = get_price(
+            batch,
+            start_date=signal_date,
+            end_date=signal_date,
+            frequency="daily",
+            fields=["close"],
+            skip_paused=False,
+            fq=None,
+            panel=False,
+        )
+    except Exception as exc:
+        log.warn("batch get_price failed: start=%s size=%d err=%s" % (batch[:3], len(batch), exc))
+        return pd.DataFrame(columns=["security", "close"])
+    return normalize_price_frame(px, batch)
+
+
+def query_price_one(security, signal_date):
+    try:
+        px = get_price(
+            security,
+            start_date=signal_date,
+            end_date=signal_date,
+            frequency="daily",
+            fields=["close"],
+            skip_paused=False,
+            fq=None,
+            panel=False,
+        )
+        df = normalize_price_frame(px, [security])
+        if not df.empty:
+            return df.iloc[0].to_dict()
+    except Exception as exc:
+        log.warn("single get_price failed: %s %s" % (security, exc))
+    return None
+
+
+def normalize_price_frame(px, batch):
+    if px is None or len(px) == 0:
+        return pd.DataFrame(columns=["security", "close"])
+    df = px.copy()
+    if isinstance(df.index, pd.MultiIndex):
+        df = df.reset_index()
+    else:
+        df = df.reset_index()
+    if "code" in df.columns:
+        df = df.rename(columns={"code": "security"})
+    if "security" not in df.columns:
+        if len(df) == len(batch):
+            df["security"] = batch
+        elif len(batch) == 1:
+            df["security"] = batch[0]
+    if "close" not in df.columns or "security" not in df.columns:
+        log.warn("unexpected price frame columns=%s sample=%s" %
+                 (list(df.columns), df.head(3).to_dict("records")))
+        return pd.DataFrame(columns=["security", "close"])
+    df["security"] = df["security"].astype(str)
+    return df[["security", "close"]]
+
+
+def rebalance(context):
+    if not g.should_trade or not g.target_weights:
+        return
     total_value = context.portfolio.total_value
     targets = set(g.target_weights)
 
     for security in list(context.portfolio.positions.keys()):
-        if security not in targets and is_convertible_code(security):
-            pos_value = position_value(context, security)
-            if pos_value >= g.min_trade_value:
-                log.info("SELL target zero: %s value=%.2f" % (security, pos_value))
+        if security not in targets and is_cb_security(security):
+            cur_value = position_value(context, security)
+            if cur_value >= g.min_order_value:
+                log.info("ORDER_SELL %s target=0 current_value=%.2f" % (security, cur_value))
                 order_target_value(security, 0)
 
     for security, weight in sorted(g.target_weights.items()):
         target_value = total_value * weight
         cur_value = position_value(context, security)
-        if abs(target_value - cur_value) < g.min_trade_value:
+        if abs(target_value - cur_value) < g.min_order_value:
             continue
-        log.info("ORDER %s target_weight=%.2f%% target_value=%.2f current_value=%.2f" %
+        log.info("ORDER_BUY %s target_weight=%.2f%% target_value=%.2f current_value=%.2f" %
                  (security, weight * 100, target_value, cur_value))
         order_target_value(security, target_value)
-
-    g.should_trade_today = False
+    g.should_trade = False
 
 
 def observe(context):
     total_value = context.portfolio.total_value
     positions = []
     for security, pos in context.portfolio.positions.items():
-        if not is_convertible_code(security):
+        if not is_cb_security(security):
             continue
         value = position_value(context, security)
         if value <= 0:
@@ -160,151 +302,22 @@ def observe(context):
         positions.append({
             "security": security,
             "value": round(value, 2),
-            "weight_pct": round(value / total_value * 100, 2) if total_value else 0,
+            "weight_pct": round(value / total_value * 100, 2) if total_value else 0.0,
             "amount": getattr(pos, "total_amount", 0),
         })
     positions = sorted(positions, key=lambda x: x["weight_pct"], reverse=True)
-    log.info("observe total_value=%.2f cash=%.2f cb_positions=%d" %
-             (context.portfolio.total_value, context.portfolio.available_cash, len(positions)))
-    log.info("positions: %s" % positions[:30])
-    record(cb_count=len(positions), cash_pct=context.portfolio.available_cash / total_value if total_value else 0)
+    log.info("OBSERVE total_value=%.2f cash=%.2f cb_positions=%d positions=%s" %
+             (context.portfolio.total_value, context.portfolio.available_cash,
+              len(positions), positions[:30]))
+    record(cb_count=len(positions), cash_pct=context.portfolio.available_cash / total_value if total_value else 0.0)
 
 
 def after_trading_end(context):
-    log.info("end of day: %s total_value=%.2f cash=%.2f" %
-             (context.current_dt.date(), context.portfolio.total_value, context.portfolio.available_cash))
-
-
-def load_double_low_candidates(signal_date):
-    conv = query_convertible_premium(signal_date)
-    if conv.empty:
-        log.warn("empty CONBOND_DAILY_CONVERT on %s" % signal_date)
-        return pd.DataFrame()
-    conv["security"] = conv.apply(to_jq_security, axis=1)
-    conv["bond_code"] = conv["code"].astype(str).str.zfill(6)
-    conv = conv[conv["security"].map(is_convertible_code)].copy()
-    conv = conv.drop_duplicates("security")
-    if conv.empty:
-        log.warn("no convertible securities after code mapping on %s" % signal_date)
-        return pd.DataFrame()
-
-    prices = get_price_frame(list(conv["security"]), signal_date)
-    if prices.empty:
-        log.warn("empty price frame on %s, sample securities=%s" %
-                 (signal_date, list(conv["security"].head(5))))
-        return pd.DataFrame()
-
-    df = conv.merge(prices, on="bond_code", how="inner", suffixes=("", "_price"))
-    raw_merge_rows = len(df)
-    raw_sample = df[["bond_code", "security", "close", "premium"]].head(5).to_dict("records") if raw_merge_rows else []
-
-    df["close"] = clean_number_series(df["close"])
-    df["premium"] = clean_number_series(df["premium"])
-    close_notna = int(df["close"].notna().sum())
-    premium_notna = int(df["premium"].notna().sum())
-    positive_close_rows = int((df["close"] > 0).sum())
-    df = df.dropna(subset=["close", "premium"])
-    df = df[(df["close"] > 0)]
-
-    # Some data vendors store rates as decimals. The JoinQuant table is
-    # documented as a rate field; this guard keeps the score sane if the unit
-    # changes in the platform.
-    if not df["premium"].empty and df["premium"].abs().quantile(0.75) < 1:
-        df["premium"] = df["premium"] * 100.0
-
-    df["double_low"] = df["close"] + df["premium"]
-    df = df.sort_values(["double_low", "security"]).reset_index(drop=True)
-    log.info("candidate build: convert_rows=%d price_rows=%d raw_merge_rows=%d "
-             "close_notna=%d premium_notna=%d positive_close_rows=%d merged_candidates=%d" %
-             (len(conv), len(prices), raw_merge_rows, close_notna, premium_notna,
-              positive_close_rows, len(df)))
-    if len(df) == 0:
-        log.warn("merge sample conv=%s price=%s" %
-                 (conv[["bond_code", "security"]].head(5).to_dict("records"),
-                  prices[["bond_code", "security"]].head(5).to_dict("records")
-                  if "security" in prices.columns else prices[["bond_code"]].head(5).to_dict("records")))
-        log.warn("raw numeric sample after merge=%s" % raw_sample)
-    return df[["security", "code", "name", "close", "premium", "double_low"]]
-
-
-def query_convertible_premium(signal_date):
-    # The conversion table occasionally lags the trading calendar. Try the
-    # signal date first, then walk back a few trading days.
-    dates = list(get_trade_days(end_date=signal_date, count=5))
-    dates = sorted(dates, reverse=True)
-    for d in dates:
-        q = query(
-            bond.CONBOND_DAILY_CONVERT.code,
-            bond.CONBOND_DAILY_CONVERT.name,
-            bond.CONBOND_DAILY_CONVERT.exchange_code,
-            bond.CONBOND_DAILY_CONVERT.convert_premium_rate,
-        ).filter(
-            bond.CONBOND_DAILY_CONVERT.date == d
-        )
-        df = bond.run_query(q)
-        if df is None or df.empty:
-            continue
-        df = df.rename(columns={"convert_premium_rate": "premium"})
-        df["code"] = df["code"].astype(str).str.zfill(6)
-        if d != signal_date:
-            log.warn("CONBOND_DAILY_CONVERT fallback: signal_date=%s data_date=%s" %
-                     (signal_date, d))
-        return df
-    return pd.DataFrame()
-
-
-def get_price_frame(securities, signal_date):
-    rows = []
-    batch_size = 200
-    for i in range(0, len(securities), batch_size):
-        batch = securities[i: i + batch_size]
-        try:
-            px = get_price(
-                batch,
-                end_date=signal_date,
-                count=1,
-                frequency="daily",
-                fields=["close"],
-                skip_paused=False,
-                fq="none",
-                panel=False,
-            )
-        except Exception as exc:
-            log.warn("get_price failed on batch %s: %s" % (i, exc))
-            continue
-        if px is None or len(px) == 0:
-            continue
-        part = normalize_price_result(px, batch)
-        if not part.empty:
-            rows.append(part)
-    if not rows:
-        return pd.DataFrame(columns=["security", "close"])
-    return pd.concat(rows, ignore_index=True).drop_duplicates("security")
-
-
-def normalize_price_result(px, batch):
-    df = px.copy()
-    if isinstance(df.index, pd.MultiIndex):
-        df = df.reset_index()
-    if "code" in df.columns:
-        df = df.rename(columns={"code": "security"})
-    elif "security" not in df.columns:
-        # JoinQuant may return one row per requested security without an
-        # explicit code column in some environments.
-        if len(batch) == len(df):
-            df["security"] = batch
-        elif len(batch) == 1:
-            df["security"] = batch[0]
-    if "security" not in df.columns or "close" not in df.columns:
-        return pd.DataFrame(columns=["security", "close"])
-    df["security"] = df["security"].astype(str)
-    df["bond_code"] = df["security"].map(to_bond_code)
-    df = df.dropna(subset=["bond_code"])
-    return df[["bond_code", "security", "close"]]
+    log.info("END total_value=%.2f cash=%.2f last_target_count=%d" %
+             (context.portfolio.total_value, context.portfolio.available_cash, len(g.last_target)))
 
 
 def clean_number_series(s):
-    """Convert JoinQuant numeric-like values to float robustly."""
     out = s.astype(str)
     out = out.str.replace("\ufeff", "", regex=False)
     out = out.str.replace(",", "", regex=False)
@@ -326,45 +339,58 @@ def clean_number_series(s):
 
 
 def to_jq_security(row):
-    code = str(row["code"]).zfill(6)
+    code = normalize_bond_code(row.get("code"))
+    if not code:
+        return ""
     exchange = str(row.get("exchange_code", "")).upper()
-    if exchange in ("XSHG", "SH", "SHSE", "SSE") or code.startswith("11"):
-        return code + ".XSHG"
-    if exchange in ("XSHE", "SZ", "SZSE") or code.startswith("12"):
+    if exchange in ("XSHE", "SZ", "SZSE") or code.startswith(("12", "123", "127", "128")):
         return code + ".XSHE"
     return code + ".XSHG"
 
 
-def to_bond_code(security):
-    s = str(security)
-    code = s.split(".")[0].strip()
-    if code.isdigit():
-        return code.zfill(6)
-    return None
+def normalize_bond_code(value):
+    text = str(value).split(".")[0].strip()
+    digits = "".join(ch for ch in text if ch.isdigit())
+    if not digits:
+        return None
+    return digits.zfill(6)[-6:]
+
+
+def is_cb_security(security):
+    code = str(security).split(".")[0]
+    return code.startswith(("11", "12"))
+
+
+def as_date(value):
+    try:
+        return value.date()
+    except Exception:
+        return value
 
 
 def previous_trading_day(today):
-    days = list(get_trade_days(end_date=today, count=2))
-    if len(days) == 1:
-        return days[0]
-    if days[-1] == today:
+    days = [as_date(d) for d in get_trade_days(end_date=today, count=3)]
+    days = sorted(days)
+    if not days:
+        return today
+    if days[-1] == today and len(days) >= 2:
         return days[-2]
     return days[-1]
 
 
-def is_first_trading_day_of_week(today, signal_date):
+def is_weekly_rebalance_day(today, signal_date):
     return (today.isocalendar()[0], today.isocalendar()[1]) != (
         signal_date.isocalendar()[0],
         signal_date.isocalendar()[1],
     )
 
 
-def current_convertible_positions(context):
-    return {
-        security
-        for security, pos in context.portfolio.positions.items()
-        if is_convertible_code(security) and getattr(pos, "total_amount", 0) > 0
-    }
+def current_cb_positions(context):
+    out = set()
+    for security, pos in context.portfolio.positions.items():
+        if is_cb_security(security) and getattr(pos, "total_amount", 0) > 0:
+            out.add(security)
+    return out
 
 
 def estimate_turnover(context, target_weights):
@@ -374,11 +400,9 @@ def estimate_turnover(context, target_weights):
     securities = set(target_weights) | set(context.portfolio.positions.keys())
     turnover = 0.0
     for security in securities:
-        if not is_convertible_code(security):
+        if not is_cb_security(security):
             continue
-        current_weight = position_value(context, security) / total_value
-        target_weight = target_weights.get(security, 0.0)
-        turnover += abs(target_weight - current_weight)
+        turnover += abs(target_weights.get(security, 0.0) - position_value(context, security) / total_value)
     return turnover
 
 
@@ -392,8 +416,3 @@ def position_value(context, security):
     price = getattr(pos, "price", 0.0) or 0.0
     amount = getattr(pos, "total_amount", 0.0) or 0.0
     return float(price) * float(amount)
-
-
-def is_convertible_code(security):
-    code = str(security).split(".")[0]
-    return code.startswith(("11", "12"))

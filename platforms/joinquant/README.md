@@ -6,7 +6,15 @@
 baseline_buffer = 双低 + 缓冲带x2
 ```
 
-本地仓库的正式研究主线是“裸双低 + 到期过滤 + 缓冲带x2”。聚宽脚本第一版保留双低和缓冲带，但没有完全复刻“到期>=1年”过滤，因为聚宽策略运行环境里最方便拿到的是可转债每日转股溢价率表和日行情，未把本地全域表里的到期字段直接带过去。这个版本先用于外部模拟成交、准时运行和持仓观察，不替代本地回测结论。
+本地仓库的正式研究主线是“裸双低 + 到期过滤 + 缓冲带x2”。聚宽脚本先只保留双低和缓冲带，没有完全复刻“到期>=1年”过滤。原因是第一阶段目标不是追求策略完全一致，而是先确认聚宽能稳定完成三件事：
+
+```text
+拿到可转债转股溢价率数据
+拿到可转债前一交易日收盘价
+生成目标持仓并发出模拟订单
+```
+
+这三件事跑通后，再逐步加到期过滤、强赎监控和执行约束。
 
 ## 为什么先用聚宽
 
@@ -24,12 +32,13 @@ baseline_buffer = 双低 + 缓冲带x2
 ## 策略文件
 
 ```text
-platforms/joinquant/baseline_buffer.py      最新主脚本
-platforms/joinquant/baseline_buffer_v4.py   v4 显式版本，避免聚宽编辑器或浏览器缓存旧代码
-platforms/joinquant/baseline_buffer_v5.py   v5 显式版本，增加数值清洗和更细日志
+platforms/joinquant/baseline_buffer.py      当前唯一推荐复制的主脚本
+platforms/joinquant/baseline_buffer_v3.py   历史调试版，不再推荐
+platforms/joinquant/baseline_buffer_v4.py   历史调试版，不再推荐
+platforms/joinquant/baseline_buffer_v5.py   历史调试版，不再推荐
 ```
 
-把 `baseline_buffer.py` 或当前指定的显式版本完整复制到聚宽策略编辑器，新建模拟交易。若用户反馈“还是上一版代码”，优先让用户复制显式版本文件，例如 `baseline_buffer_v5.py`。
+后续只复制 `baseline_buffer.py`。旧版保留只是为了追溯之前排错，不再继续维护。
 
 ## 运行口径
 
@@ -80,13 +89,26 @@ t日收盘信号，t+1开盘后成交
 第一次开跑后重点看：
 
 ```text
-1. 09:05 是否按时打印 signal_date 和 top10 double-low
-2. 09:35 是否生成订单
-3. 订单是否买到可转债，而不是股票或基金
-4. 持仓数量是否接近20只
-5. 计划换手是否合理
-6. 聚宽持仓和本地 data/paper/positions.csv 是否大体一致
+1. 09:05 是否打印 CONVERT_TABLE
+2. 09:05 是否打印 CANDIDATE_BUILD，且 final_candidates > 20
+3. 09:05 是否打印 TARGET_READY target_count=20
+4. 09:35 是否打印 ORDER_BUY 或 ORDER_SELL
+5. 14:55 是否打印 OBSERVE，且 cb_positions 接近 20
+6. 订单是否买到 11xxxx.XSHG 或 12xxxx.XSHE 的可转债，而不是股票或基金
 ```
+
+最重要的成功日志是：
+
+```text
+CONVERT_TABLE date=... rows=...
+CANDIDATE_BUILD ... final_candidates=...
+TARGET_READY signal_date=... target_count=20 ...
+ORDER_BUY 11xxxx.XSHG ...
+ORDER_BUY 12xxxx.XSHE ...
+OBSERVE ... cb_positions=...
+```
+
+如果没有这些日志，不要判断策略收益，先排查数据和订单链路。
 
 ## 每日观察
 
@@ -142,91 +164,38 @@ py -3.14 -B -m src.paper_trading.weekly_report
 
 如果一周内出现可转债无法下单、数据缺失严重、定时任务不稳定，再退回本地纸面盘或改试米筐。
 
-## 2026-06-08 全现金修复记录
+## 下一步操作
 
-第一次在聚宽回测时出现：
+在聚宽里先不要直接开长期模拟。按这个顺序做：
 
 ```text
-2026-05-06 09:05:00 - 警告 - 2026-04-30 无候选人
-2026-05-06 14:55:00 - total_value=100000 cash=100000 cb_positions=0
-2026-05-07 09:05:00 - 非每周再平衡日
+1. 新建策略，完整复制 platforms/joinquant/baseline_buffer.py。
+2. 先跑短回测：2026-05-01 到 2026-06-05，初始资金 100000 元。
+3. 看日志是否出现 CONVERT_TABLE、CANDIDATE_BUILD、TARGET_READY、ORDER_BUY、OBSERVE。
+4. 如果 final_candidates > 20 且有 ORDER_BUY，再开模拟交易。
+5. 如果 final_candidates=0、price_rows=0 或没有 ORDER_BUY，把完整日志复制回来排查。
 ```
 
-判断：不是下单失败，而是 09:05 没有生成候选池，导致目标持仓为空。旧版还只在每周第一个交易日尝试调仓，所以第一天失败后，后面几天会继续保持现金。
+这次新主脚本把平台设置都包进安全 `try`，用 `CONBOND_DAILY_CONVERT` 查转股溢价率，用 `get_price` 查前一交易日收盘价，并给批量取价失败留了单券取价 fallback。目标是减少“代码直接报错”或“一直全现金但不知道原因”的情况。
 
-已修复：
+## 旧版问题记录
+
+之前 v3/v4/v5 的主要问题是版本太多、排错路径太复杂。后续只维护 `baseline_buffer.py`。如果聚宽仍然全现金，只看新脚本的固定日志字段：
 
 ```text
-v2:
-1. 不再依赖 get_all_securities(types="conbond") 取可转债池。
-   改为直接使用 bond.CONBOND_DAILY_CONVERT 作为候选来源。
-
-v3:
-2. 如果账户还没有任何可转债持仓，即使不是每周第一个交易日，也继续尝试首次建仓。
-   这样 5月6日候选为空后，5月7日会再次尝试，而不是等到下周。
-
-v4:
-3. 转股溢价率表和价格表改用 6 位 bond_code 合并，不再依赖完整 security 字符串完全一致。
-
-v5:
-4. 对 close 和 convert_premium_rate 做数值清洗，兼容百分号、中文百分号、逗号、空白和空字符串。
-   同时增加 raw_merge_rows、close_notna、premium_notna、positive_close_rows 和原始数值样例日志。
-
-调试日志:
-5. 增加候选构建日志：
-   candidate build: convert_rows=... price_rows=... raw_merge_rows=... close_notna=... premium_notna=... positive_close_rows=... merged_candidates=...
+CONVERT_TABLE rows
+CANDIDATE_BUILD conv_rows / premium_notna / price_rows / raw_merge_rows / close_notna / positive_close / final_candidates
+TARGET_READY target_count
+ORDER_BUY / ORDER_SELL
+OBSERVE cb_positions
 ```
 
-把新版 `baseline_buffer.py` 重新复制到聚宽后，回测日志里应至少看到：
+常见失败判断：
 
 ```text
-candidate build: convert_rows=... price_rows=... merged_candidates=...
-signal_date=... target_count=20 planned_turnover=...
-ORDER 11xxxx.XSHG ...
-ORDER 12xxxx.XSHE ...
-```
-
-### 当前未解决点
-
-用户复制 v4 后，最新日志为：
-
-```text
-candidate build: convert_rows=310 price_rows=310 merged_candidates=0
-merge sample conv=[{'bond_code':'123114','security':'123114.XSHE'}, ...]
-price=[{'bond_code':'123114','security':'123114.XSHE'}, ...]
-```
-
-这说明：
-
-```text
-1. bond.CONBOND_DAILY_CONVERT 能取到 310 行。
-2. get_price 也能取到 310 行。
-3. 两边样例 bond_code 已经一致，例如 123114。
-4. 仍然 merged_candidates=0，问题大概率在合并后的数值清洗阶段。
-```
-
-最可能原因：
-
-```text
-convert_premium_rate 或 close 在聚宽环境里不是普通数字，可能含 %、逗号、空字符串、中文格式或对象类型。
-pd.to_numeric 后 close/premium 全部变成 NaN，随后 dropna 把候选全删掉。
-```
-
-v5 已完成。下一次复制 `baseline_buffer_v5.py` 后，应重点看：
-
-```text
-1. raw_merge_rows 是否大于 0。
-2. close_notna、premium_notna 是否接近 raw_merge_rows。
-3. positive_close_rows 是否大于 20。
-4. merged_candidates 是否大于 20。
-5. 若 merged_candidates 大于 20，再看 target_count=20 和 ORDER 日志。
-```
-
-如果仍然全现金，把这些日志复制回来：
-
-```text
-candidate build
-raw merge / numeric clean
-close/premium raw sample
-empty / no candidates 警告
+CONVERT_TABLE 没有出现：聚宽 bond 表或字段不可用。
+price_rows=0：可转债行情代码或 get_price 参数有问题。
+raw_merge_rows=0：转股表 security 与价格表 security 对不上。
+close_notna 或 positive_close 很低：价格字段格式/停牌/取价失败。
+final_candidates>20 但没有 ORDER_BUY：交易函数、交易时间或模拟盘权限问题。
 ```

@@ -162,8 +162,13 @@ akshare      免费，先跑通全流程
   - 修复回测引擎执行日前估值、信号日过滤、停牌持仓资金占用和目标权重现金仓位口径。
   - 新增 tests/test_backtest_engine.py，4 个单元测试覆盖执行开盘价、信号日过滤、停牌持仓不融资、低仓位留现金。
   - 重新拉取 2026-06-09 横截面和日线增量，重建 panel/double_low，重跑全部回测、图表、纸面日报、周报和单元测试。
+  - 按高优先级继续补测执行层、数据层、组合构建：
+    1) 执行层新增 50万资金规模、单券买入/加仓≤前20日均成交额5%的容量约束；
+    2) 数据层新增 src/data/coverage_audit.py 和 docs/data_coverage_audit.md；
+    3) 组合层新增同正股≤8%、单券6%+同正股8%集中度约束。
   - 更新 README、docs/backtest.md、docs/data_sources.md、docs/enhancements.md、docs/optimizations.md、
-    docs/priority_optimizations.md、docs/drawdown_optimizations.md、docs/robustness.md、docs/paper_trading.md。
+    docs/priority_optimizations.md、docs/drawdown_optimizations.md、docs/robustness.md、docs/paper_trading.md、
+    docs/practical_optimizations.md、docs/data_coverage_audit.md、docs/charts.md。
   - 在私人学习区新增 12_回测逻辑与排错清单.md 和 13_给老板汇报的工作报告_回测修正版.md。
 
 最新数据口径：
@@ -172,6 +177,8 @@ akshare      免费，先跑通全流程
   - 转债日线 332 只 / 269628 行，最新转债日期仍为 2026-06-03。
   - 正股日线 336 只 / 575630 行，最新正股日期 2026-06-08。
   - 历史双低面板覆盖当前可交易口径 95.85%。
+  - 数据覆盖审计：当前可交易转债有转债日线 327/337（97.03%），对应正股有日线 334/337（99.11%），进入历史双低面板 323/337（95.85%）。
+  - 最近一次日线抓取仍失败 10 只转债、3 只正股；转债日线和历史双低面板最新日期仍停在 2026-06-03。
   - 重要限制：该面板来自当前可获取历史数据的转债集合，不等同于完整历史上市/退市全域，幸存者偏差仍需保守说明。
 
 修正版关键结果：
@@ -180,12 +187,15 @@ akshare      免费，先跑通全流程
   - 收益候选三层组合+层内缓冲，动态滑点：CAGR 9.92%，最大回撤 -23.77%，夏普 0.71。
   - 当前并行纸面候选 layered_vol18_floor70，动态滑点：CAGR 9.73%，最大回撤 -21.97%，夏普 0.74；OOS 夏普 0.85。
   - 防守展示版三层波动12%/底仓50%，动态滑点：CAGR 8.38%，最大回撤 -20.00%，夏普 0.74。
+  - 新增执行容量约束（50万资金、单券买入/加仓≤前20日均成交额5%）：动态滑点 CAGR 5.73%，最大回撤 -22.88%，夏普 0.52，平均仓位 83.48%。
+  - 新增最保守执行叠加（流动性跳过+最多新增5只+容量）：动态滑点 CAGR 5.82%，最大回撤 -23.16%，夏普 0.56，平均仓位 75.61%。
+  - 新增组合集中度：三层单券≤6% 为 8.20%/-21.91%/夏普0.70；同正股≤8% 为 7.88%/-22.79%/夏普0.67。
 
 当前策略分层：
   - 稳健主线：baseline_buffer = 双低 + 到期过滤 + 缓冲带x2。
   - 优化候选：layered_vol18_floor70 = 三层组合 + 层内缓冲 + 波动目标18%/底仓70%。
   - 防守展示：三层组合 + 层内缓冲 + 波动目标12%/底仓50%。
-  - 暂不进入纸面跟踪：下修 sleeve、偏债腿、强赎分层、低评级回测优化、简单低流动性跳过。
+  - 暂不进入纸面跟踪：下修 sleeve、偏债腿、强赎分层、低评级回测优化、简单低流动性跳过、容量约束版、同正股集中度版。
 
 实盘判断：
   - 可以进入纸面模拟和外部模拟盘验证。
@@ -196,12 +206,13 @@ akshare      免费，先跑通全流程
   - 本地纸面信号日仍是 2026-06-03。
   - 2026-06-09 已重跑 run_daily --assume-paper-filled --update-positions。
   - 已重跑 weekly_report，周报区间为 2026-05-28 至 2026-06-03。
-  - 聚宽外部模拟仍处平台字段兼容排错，最新版 baseline_buffer_v5.py 已增加数值清洗和更细日志。
+  - 聚宽外部模拟仍处平台字段兼容排错。2026-06-09 已收敛为只维护 platforms/joinquant/baseline_buffer.py 一个主脚本；v3/v4/v5 只保留为历史调试记录。
 
 下一步优先级：
-  1. 聚宽侧：让用户复制 baseline_buffer_v5.py 到聚宽短回测 2026-05-01 至 2026-06-05，确认 merged_candidates > 20 和 09:35 ORDER 日志。
+  1. 聚宽侧：让用户复制 platforms/joinquant/baseline_buffer.py 到聚宽短回测 2026-05-01 至 2026-06-05，确认 CONVERT_TABLE、CANDIDATE_BUILD final_candidates > 20、TARGET_READY target_count=20 和 09:35 ORDER_BUY 日志。
   2. 本地执行侧：如果转债日线信号日推进，继续 run_daily，手工或外部模拟把成交写进 trades.csv，再用 weekly_report 汇总。
-  3. 研究侧：暂停密集扫参数，除非真实滑点明显高于动态 proxy，再回头做更低换手版本。
+  3. 数据侧：每次更新数据后先跑 py -3.14 -B -m src.data.coverage_audit，看转债日线和双低面板是否推进。
+  4. 研究侧：暂停密集扫参数，除非真实滑点明显高于动态 proxy，再回头做更低换手版本。
 ```
 
 历史记录（2026-06-08 以前，供追溯；最新接力以上方 2026-06-09 为准）：
@@ -619,6 +630,7 @@ python -m src.data.fetch_cb_list      # 横截面快照 + 质量报告
 python -m src.data.fetch_daily        # 转债与正股日线（增量，--limit N 取样）
 python -m src.data.build_panel        # 转债收盘价面板 + 日线质量报告
 python -m src.data.build_double_low   # 历史双低面板（双口径互验）+ 报告
+python -m src.data.coverage_audit     # 本地数据覆盖率、新鲜度和失败清单审计
 python -m src.backtest.run_backtest   # 基线回测 + 参数扫描 + 净值图
 python -m src.backtest.run_filters    # 风控过滤逐个评估 + 缓冲带对比
 python -m src.backtest.run_enhance    # 信号增强 + 择时，样本内外验证

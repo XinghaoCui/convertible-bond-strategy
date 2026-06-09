@@ -72,6 +72,7 @@ py -3.14 -B -m src.data.fetch_cb_list
 py -3.14 -B -m src.data.fetch_daily
 py -3.14 -B -m src.data.build_panel
 py -3.14 -B -m src.data.build_double_low
+py -3.14 -B -m src.data.coverage_audit
 py -3.14 -B -m src.backtest.run_backtest
 py -3.14 -B -m src.backtest.run_filters
 py -3.14 -B -m src.backtest.run_enhance
@@ -104,6 +105,7 @@ py -3.14 -B -m unittest discover -s tests
 多方向优化、第二层重点优化、第三层收益/回撤优化
 参数稳健性检查
 实盘前执行可行性统一实验
+高优先级执行/数据/组合优化补测
 纸面模拟日报、周报
 聚宽外部模拟盘脚本
 回测引擎修复和单元测试
@@ -130,6 +132,15 @@ py -3.14 -B -m unittest discover -s tests
 转债日线：332 只 / 269628 行，最新转债日线日期 2026-06-03
 正股日线：336 只 / 575630 行，最新正股日线日期 2026-06-08
 面板覆盖当前可交易口径：95.85%
+```
+
+覆盖审计（`docs/data_coverage_audit.md`）显示：
+
+```text
+当前可交易转债有转债日线：327 / 337，覆盖率 97.03%
+当前可交易转债对应正股有日线：334 / 337，覆盖率 99.11%
+当前可交易转债进入历史双低面板：323 / 337，覆盖率 95.85%
+最近一次日线抓取失败：10 只转债、3 只正股
 ```
 
 限制：历史双低面板来自当前可获取历史数据的转债集合，不等同于完整历史上市和退市全域。幸存者偏差仍然存在，结论必须保守解释。
@@ -173,6 +184,17 @@ layered_vol18_floor70，动态30/50/80bp：CAGR 9.73%，回撤 -21.97%，夏普 
 layered_vol18_floor70 OOS：CAGR 11.88%，回撤 -17.90%，夏普 0.85
 极防守版 vol12/floor50，动态30/50/80bp：CAGR 8.38%，回撤 -20.00%，夏普 0.74
 ```
+
+高优先级补测（2026-06-09）：
+
+```text
+执行容量约束：50万资金、单券买入/加仓≤前20日均成交额5%，动态滑点 CAGR 5.73%，回撤 -22.88%，夏普 0.52
+执行最保守叠加：流动性跳过+最多新增5只+容量上限，动态滑点 CAGR 5.82%，回撤 -23.16%，夏普 0.56
+组合集中度：三层单券≤6%，动态滑点 CAGR 8.20%，回撤 -21.91%，夏普 0.70
+组合集中度：同正股≤8%，动态滑点 CAGR 7.88%，回撤 -22.79%，夏普 0.67
+```
+
+结论：执行容量约束更像压力测试，会显著牺牲收益；同正股集中度约束没有明显改善收益/回撤。当前仍不替换主策略和纸面候选。
 
 ## 策略判断
 
@@ -225,19 +247,20 @@ data/paper/weekly/2026-05-28_2026-06-03/weekly_report.md
 外部模拟盘：
 
 ```text
-platforms/joinquant/baseline_buffer.py
-platforms/joinquant/baseline_buffer_v3.py
-platforms/joinquant/baseline_buffer_v4.py
-platforms/joinquant/baseline_buffer_v5.py
-platforms/joinquant/README.md
+platforms/joinquant/baseline_buffer.py       当前唯一推荐复制的主脚本
+platforms/joinquant/baseline_buffer_v3.py    历史调试版
+platforms/joinquant/baseline_buffer_v4.py    历史调试版
+platforms/joinquant/baseline_buffer_v5.py    历史调试版
+platforms/joinquant/README.md                聚宽接入说明
 ```
 
-聚宽当前只用于验证云端定时、可转债候选池、订单和持仓观察，不替代本地研究结果。最新版 v5 增加了数值清洗和更细日志，下一步是在聚宽短回测中确认 `merged_candidates > 20` 和 09:35 是否出现订单。
+聚宽当前只用于验证云端定时、可转债候选池、订单和持仓观察，不替代本地研究结果。现在只维护 `platforms/joinquant/baseline_buffer.py` 一个主脚本；v3/v4/v5 只作为历史调试记录。下一步是在聚宽短回测中确认 `CONVERT_TABLE`、`CANDIDATE_BUILD final_candidates > 20`、`TARGET_READY target_count=20` 和 09:35 `ORDER_BUY` 日志。
 
 ## 文档索引
 
 ```text
 docs/data_sources.md              数据源、字段和覆盖率
+docs/data_coverage_audit.md       数据覆盖审计
 docs/backtest.md                  回测方法和基线结果
 docs/enhancements.md              信号增强、下修事件、配比扫描
 docs/optimizations.md             多方向优化实验

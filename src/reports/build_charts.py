@@ -30,6 +30,7 @@ def run() -> dict[str, Path]:
     drawdown = _load_latest("drawdown_optimizations_*.json")
     execution = _load_latest("execution_*.json")
     robustness = _load_latest("robustness_*.json")
+    practical = _load_latest("practical_optimizations_*.json")
 
     if priority:
         outputs["priority_scatter"] = _scatter(
@@ -69,6 +70,10 @@ def run() -> dict[str, Path]:
         outputs["robustness_vol"] = _robustness_heatmap(
             robustness["variants"], group="vol", filename=f"robustness_vol_heatmap_{today}.png",
             title="Vol Target Robustness: Dynamic Sharpe",
+        )
+    if practical:
+        outputs["practical_scatter"] = _practical_scatter(
+            practical["variants"], filename=f"practical_risk_return_{today}.png",
         )
 
     _write_index(outputs, today)
@@ -251,6 +256,30 @@ def _robustness_heatmap(variants: list[dict], group: str, filename: str, title: 
     return path
 
 
+def _practical_scatter(variants: list[dict], filename: str) -> Path:
+    fig, ax = plt.subplots(figsize=(9.5, 5.8))
+    xs, ys, colors = [], [], []
+    for v in variants:
+        m = _metric(v, "cost_dynamic")
+        xs.append(abs(float(m["max_drawdown_pct"])))
+        ys.append(float(m["cagr_pct"]))
+        colors.append(float(m["sharpe"]))
+    sc = ax.scatter(xs, ys, c=colors, cmap="viridis", s=90, edgecolor="black", linewidth=0.4)
+    for i, (x, y) in enumerate(zip(xs, ys, strict=True), 1):
+        ax.annotate(f"P{i}", (x, y), xytext=(5, 4), textcoords="offset points", fontsize=8)
+    ax.set_title("Practical Optimizations: Dynamic Cost Return vs Drawdown")
+    ax.set_xlabel("Max drawdown, abs % (lower is better)")
+    ax.set_ylabel("CAGR % (higher is better)")
+    ax.grid(alpha=0.25)
+    cbar = fig.colorbar(sc, ax=ax)
+    cbar.set_label("Sharpe")
+    fig.tight_layout()
+    path = DOCS_ASSETS_DIR / filename
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    return path
+
+
 def _parse_cost_bps(text: str) -> float:
     digits = "".join(ch for ch in text if ch.isdigit() or ch == ".")
     return float(digits) if digits else 0.0
@@ -288,6 +317,8 @@ def _write_index(outputs: dict[str, Path], today: str) -> None:
     lines.append("- R2: 三层组合+层内缓冲")
     lines.append("- R3-R6: 动态滑点下夏普最高的 MA 降仓版本")
     lines.append("- R7-R10: 动态滑点下夏普最高的波动目标版本")
+    lines.append("\n## 实盘前优化图 P 编号")
+    lines.append("- P 编号对应 `docs/practical_optimizations.md` 的表格顺序。")
     (DOCS_ASSETS_DIR.parent / "charts.md").write_text("\n".join(lines), encoding="utf-8")
 
 

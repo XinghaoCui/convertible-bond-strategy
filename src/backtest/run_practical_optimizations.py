@@ -27,12 +27,14 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 from src.backtest.benchmark import load_cbond_index  # noqa: E402
+from src.backtest.calendar import rebalance_dates  # noqa: E402
 from src.backtest.engine import run_backtest  # noqa: E402
 from src.backtest.loader import aligned_wides  # noqa: E402
 from src.backtest.metrics import TRADING_DAYS, compute_metrics  # noqa: E402
 from src.backtest.run_drawdown_optimizations import _layered_weights_buffered  # noqa: E402
 from src.backtest.run_execution import _liquidity_cost_bps  # noqa: E402
 from src.config import DATA_DIR, DOCS_ASSETS_DIR, REPORTS_DIR, ensure_dirs  # noqa: E402
+from src.data.panel import load_all  # noqa: E402
 from src.strategy.downward import candidate_signal  # noqa: E402
 from src.strategy.filters import build_filter_masks, combine  # noqa: E402
 from src.strategy.signals import make_score  # noqa: E402
@@ -41,6 +43,8 @@ IS_END = "2022-12-31"
 OOS_START = "2023-01-01"
 BASE = {"n_hold": 20, "freq": "W"}
 RATING_RANK = {"AAA": 7, "AA+": 6, "AA": 5, "AA-": 4, "A+": 3, "A": 2, "A-": 1}
+PRACTICAL_CAPITAL_RMB = 500_000
+MAX_ORDER_PARTICIPATION = 0.05
 
 
 def run() -> dict:
@@ -70,6 +74,17 @@ def run() -> dict:
     defensive_w = _equal_topn_weights(_defensive_score(field), maturity, n=20)
     low_premium_w = _equal_topn_weights(_low_premium_score(field), maturity, n=20)
     baseline_w = _baseline_buffered_weights(raw_score, maturity, n=20, buffer_mult=2.0)
+    amount20 = _amount20_wide(idx, cols)
+    capacity_w = _cap_weight_increases(
+        baseline_w, amount20, capital_rmb=PRACTICAL_CAPITAL_RMB, max_participation=MAX_ORDER_PARTICIPATION,
+    )
+    liq_max5_w = _baseline_buffered_weights(
+        raw_score, maturity, n=20, buffer_mult=2.0, buy_mask=liquidity, max_new=5, leave_cash=True,
+    )
+    liq_max5_capacity_w = _cap_weight_increases(
+        liq_max5_w, amount20, capital_rmb=PRACTICAL_CAPITAL_RMB, max_participation=MAX_ORDER_PARTICIPATION,
+    )
+    stock_group = _stock_group_map(cols)
 
     variants: list[dict] = [
         {
@@ -112,8 +127,23 @@ def run() -> dict:
             "label": "执行约束：流动性跳过+最多新增5只",
             "group": "execution",
             "note": "更保守的执行层组合，可能牺牲仓位和收益。",
-            "weights": _baseline_buffered_weights(raw_score, maturity, n=20, buffer_mult=2.0,
-                                                   buy_mask=liquidity, max_new=5, leave_cash=True),
+            "weights": liq_max5_w,
+            "eligible": maturity,
+        },
+        {
+            "key": "exec_participation5_capital50w",
+            "label": "执行约束：单券买入≤5%成交额",
+            "group": "execution",
+            "note": "按前20日成交额proxy和50万资金规模，把每次买入/加仓限制在成交额5%以内，买不满保留现金。",
+            "weights": capacity_w,
+            "eligible": maturity,
+        },
+        {
+            "key": "exec_liq_max5_capacity",
+            "label": "执行约束：流动性+新增5+容量",
+            "group": "execution",
+            "note": "把低流动性跳过、最多新增5只和5%成交额容量上限叠加，作为最保守执行压力版本。",
+            "weights": liq_max5_capacity_w,
             "eligible": maturity,
         },
         {
@@ -150,6 +180,22 @@ def run() -> dict:
             "group": "portfolio",
             "note": "控制三层组合重叠导致的单券权重过高。",
             "weights": _cap_single(layered_w, cap=0.06),
+            "eligible": maturity,
+        },
+        {
+            "key": "stock_cap8",
+            "label": "组合约束：同正股≤8%",
+            "group": "portfolio",
+            "note": "用最新全域表 stock_code 做发行人/正股集中度 proxy，限制同一正股对应转债合计权重。",
+            "weights": _cap_group(layered_w, stock_group, cap=0.08),
+            "eligible": maturity,
+        },
+        {
+            "key": "single6_stock8",
+            "label": "组合约束：单券6%+同正股8%",
+            "group": "portfolio",
+            "note": "同时控制单券重叠和同一正股集中度，适合作为三层候选的实盘前组合约束压力测试。",
+            "weights": _cap_group(_cap_single(layered_w, cap=0.06), stock_group, cap=0.08),
             "eligible": maturity,
         },
         {
@@ -339,6 +385,54 @@ def _rating_rank(r) -> int:
     return RATING_RANK.get(r.strip().replace("sti", "").strip(), 0)
 
 
+def _amount20_wide(idx, cols) -> pd.DataFrame:
+    """前20日平均成交额 proxy；shift(1) 避免使用信号日当天成交额。"""
+    cb = load_all("cb")
+    if cb.empty or "volume" not in cb.columns:
+        return pd.DataFrame(0.0, index=idx, columns=cols)
+    cb = cb.copy()
+    cb["bond_code"] = cb["bond_code"].astype(str).str.zfill(6)
+    cb["volume"] = pd.to_numeric(cb["volume"], errors="coerce")
+    amount = cb.pivot_table(index="date", columns="bond_code", values="volume").reindex(index=idx, columns=cols)
+    return amount.rolling(20, min_periods=5).mean().shift(1)
+
+
+def _cap_weight_increases(weights: pd.DataFrame, amount20: pd.DataFrame, capital_rmb: float,
+                          max_participation: float) -> pd.DataFrame:
+    """限制每次买入/加仓不超过前20日均成交额的一定比例；卖出不在此处硬限。"""
+    amount20 = amount20.reindex(index=weights.index, columns=weights.columns)
+    max_increase = (amount20 * max_participation / capital_rmb).clip(lower=0.0, upper=1.0).fillna(0.0)
+    signal_days = set(rebalance_dates(weights.index, BASE["freq"]))
+    out = pd.DataFrame(0.0, index=weights.index, columns=weights.columns)
+    prev = pd.Series(0.0, index=weights.columns)
+    for d in weights.index:
+        if d not in signal_days:
+            out.loc[d] = prev
+            continue
+        target = weights.loc[d].fillna(0.0).clip(lower=0.0)
+        inc = (target - prev).clip(lower=0.0)
+        cap = max_increase.loc[d]
+        limited = target.copy()
+        over = inc > cap
+        if bool(over.any()):
+            limited[over] = prev[over] + cap[over]
+        limited = limited.where(target > 0, 0.0)
+        out.loc[d] = limited
+        prev = limited
+    return out.fillna(0.0)
+
+
+def _stock_group_map(cols) -> pd.Series:
+    path = DATA_DIR / "cb_universe" / "cb_universe_latest.csv"
+    if not path.exists():
+        return pd.Series({c: c for c in cols})
+    uni = pd.read_csv(path, dtype={"bond_code": str, "stock_code": str})
+    mapping = uni.set_index("bond_code")["stock_code"].reindex(cols)
+    mapping = mapping.fillna(pd.Series(cols, index=cols)).astype(str)
+    mapping = mapping.where(mapping.str.strip() != "", pd.Series(cols, index=cols))
+    return mapping
+
+
 def _rank_score(*parts: pd.DataFrame, weights: tuple[float, ...]) -> pd.DataFrame:
     out = pd.DataFrame(0.0, index=parts[0].index, columns=parts[0].columns)
     for p, w in zip(parts, weights, strict=True):
@@ -454,6 +548,42 @@ def _cap_bucket(weights: pd.DataFrame, mask: pd.DataFrame, cap: float) -> pd.Dat
             w[other] = w[other] + freed * w[other] / osum
         out.loc[d] = w
     return out
+
+
+def _cap_group(weights: pd.DataFrame, groups: pd.Series, cap: float) -> pd.DataFrame:
+    """限制同一 group 的合计权重；多出来的权重尽量分给仍有 group 空间的持仓。"""
+    groups = groups.reindex(weights.columns).fillna(pd.Series(weights.columns, index=weights.columns)).astype(str)
+    out = []
+    for _, row in weights.iterrows():
+        w = row.copy().fillna(0.0).clip(lower=0.0)
+        for _ in range(20):
+            grouped = w.groupby(groups).sum()
+            over_groups = grouped[grouped > cap + 1e-12]
+            if over_groups.empty:
+                break
+            freed = 0.0
+            for group, total in over_groups.items():
+                idx = (groups == group) & (w > 0)
+                if total <= 0:
+                    continue
+                w[idx] = w[idx] * cap / float(total)
+                freed += float(total) - cap
+            if freed <= 0:
+                break
+            grouped = w.groupby(groups).sum()
+            room_groups = grouped[(grouped > 0) & (grouped < cap - 1e-12)]
+            room = (cap - room_groups).clip(lower=0.0)
+            room_sum = float(room.sum())
+            if room_sum <= 0:
+                break
+            add_groups = room / room_sum * min(freed, room_sum)
+            for group, add in add_groups.items():
+                idx = (groups == group) & (w > 0)
+                denom = float(w[idx].sum())
+                if denom > 0:
+                    w[idx] = w[idx] + float(add) * w[idx] / denom
+        out.append(w)
+    return pd.DataFrame(out, index=weights.index, columns=weights.columns).fillna(0.0)
 
 
 def _nav_for_weights(raw_score, open_w, close_w, eligible, weights) -> pd.Series:
@@ -603,7 +733,9 @@ def _write_docs(res: dict, today: str) -> None:
         lines.append(f"- {line}")
     lines.append("\n## 口径提醒")
     lines.append("- `低评级剔除`、`低评级≤20%` 使用当前评级快照，历史回测有前视偏差，只能作为实盘监控约束参考。")
-    lines.append("- 执行层约束更应该用真实模拟盘成交记录验证；回测里的成交额分位只是 proxy。")
+    lines.append(f"- 容量约束按 {PRACTICAL_CAPITAL_RMB:,.0f} 元资金、单券买入/加仓不超过前20日均成交额 {MAX_ORDER_PARTICIPATION:.0%} 建模；这是小资金执行压力 proxy，不等同于盘口逐笔成交。")
+    lines.append("- 执行层约束更应该用真实模拟盘成交记录验证；回测里的成交额分位和容量上限都只是 proxy。")
+    lines.append("- `同正股≤8%` 使用最新全域表的 stock_code 做映射，主要用于实盘前集中度检查。")
     lines.append("- 当前主策略不替换。纸面模拟仍以 `baseline_buffer` 和 `layered_vol18_floor70` 为主。")
     Path("docs/practical_optimizations.md").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
 
@@ -633,7 +765,8 @@ def _decision_lines(rows: list[dict]) -> list[str]:
     by_key = {r["key"]: r for r in rows}
     out = []
     for key in ("baseline_buffer", "layered_vol18_floor70", "exec_skip_illiquid_no_fill",
-                "redeem_block", "single_cap6", "combo_def30", "layered_vol12_floor50"):
+                "exec_participation5_capital50w", "exec_liq_max5_capacity",
+                "redeem_block", "single_cap6", "single6_stock8", "combo_def30", "layered_vol12_floor50"):
         if key not in by_key:
             continue
         r = by_key[key]
