@@ -41,7 +41,7 @@ def _select_targets(limit: int | None) -> pd.DataFrame:
 def run(limit: int | None = None, refresh: bool = False) -> dict:
     ensure_dirs()
     targets = _select_targets(limit)
-    fresh_floor = None if refresh else _recent_trading_floor()
+    fresh_floor = None if refresh else _source_freshness_floor(targets)
 
     bond_codes = targets["bond_code"].dropna().astype(str).tolist()
     stock_codes = sorted(set(targets["stock_code"].dropna().astype(str).tolist()))
@@ -84,8 +84,39 @@ def _fetch_loop(kind, codes, fetcher, refresh, fresh_floor):
     return ok, skipped, failed
 
 
+def _source_freshness_floor(targets: pd.DataFrame, probe_n: int = 8) -> str:
+    """增量新鲜度下限：探测数据源真实最新交易日，本地没到这天的才重抓。
+
+    旧逻辑用固定的"今天-7天"做下限：一旦数据源滞后几天，本地最后日期会持续
+    落在这个窗口里被判定为"够新"而跳过，新数据永远补不进来（信号日因此冻住）。
+    改为探测若干只活跃券，取它们日线的最大日期当下限——既保留增量续传省时，
+    又能在数据源出新数据时自动补齐。探测全失败再回退到旧的 7 天窗口。
+    """
+    codes = targets["bond_code"].dropna().astype(str).head(probe_n).tolist()
+    latest: pd.Timestamp | None = None
+    for code in codes:
+        try:
+            df = fetch_cb_daily(code)
+        except Exception:  # noqa: BLE001 - 探测失败不致命
+            continue
+        finally:
+            polite_sleep()
+        if df is None or df.empty:
+            continue
+        last = pd.to_datetime(df["date"], errors="coerce").max()
+        if pd.notna(last) and (latest is None or last > latest):
+            latest = last
+    if latest is None:
+        floor = _recent_trading_floor()
+        print(f"[fetch_daily] 数据源最新日期探测失败，回退新鲜度下限：{floor}")
+        return floor
+    floor = latest.date().isoformat()
+    print(f"[fetch_daily] 数据源最新交易日：{floor}（本地未达此日期的标的将重抓）")
+    return floor
+
+
 def _recent_trading_floor() -> str:
-    """增量新鲜度下限：最近 7 天内有数据就算新（粗略覆盖周末与假期）。"""
+    """兜底新鲜度下限：最近 7 天内有数据就算新（粗略覆盖周末与假期）。"""
     return (dt.date.today() - dt.timedelta(days=7)).isoformat()
 
 
