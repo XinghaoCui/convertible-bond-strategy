@@ -109,7 +109,31 @@ def prepare_targets(context):
     record(target_count=len(target), planned_turnover=turnover)
 
 
+def dump_bond_tables_once():
+    """One-time introspection: print bond-DB table names and price-table columns.
+
+    close_notna=0 means get_price returns all-nan close for convertible bonds, so
+    we switch to the bond price DB table. Table/column names vary across JoinQuant
+    versions, so dump what this environment actually exposes to pin it down in one run.
+    """
+    if getattr(g, "_bond_tables_dumped", False):
+        return
+    g._bond_tables_dumped = True
+    if bond is None:
+        log.warn("BOND_TABLES bond module unavailable")
+        return
+    names = [n for n in dir(bond) if n.isupper() and ("BOND" in n or "CONV" in n)]
+    log.info("BOND_TABLES candidates=%s" % names)
+    for name in names:
+        table = getattr(bond, name, None)
+        cols = [c for c in dir(table) if not c.startswith("_")] if table is not None else []
+        price_like = [c for c in cols if any(k in c.lower() for k in ("close", "price"))]
+        if price_like:
+            log.info("BOND_TABLE %s price_like_columns=%s" % (name, price_like))
+
+
 def build_candidates(signal_date):
+    dump_bond_tables_once()
     conv = query_convert_table(signal_date)
     if conv.empty:
         return pd.DataFrame()
@@ -186,6 +210,14 @@ def query_convert_table(signal_date):
 
 
 def query_close_prices(securities, signal_date):
+    # Primary: pull close from the bond daily-price DB table. JoinQuant get_price
+    # on convertible bonds for a single day often returns all-nan close (this was
+    # the actual cause of close_notna=0). The bond DB table is the same source and
+    # date convention as the convert-premium table that already works.
+    table_px = query_convert_price_table(securities, signal_date)
+    if not table_px.empty and int(table_px["close"].notna().sum()) > 0:
+        return table_px
+
     rows = []
     for i in range(0, len(securities), 200):
         batch = securities[i: i + 200]
@@ -193,9 +225,12 @@ def query_close_prices(securities, signal_date):
         if not part.empty:
             rows.append(part)
     if rows:
-        return pd.concat(rows, ignore_index=True).drop_duplicates("security")
+        merged = pd.concat(rows, ignore_index=True).drop_duplicates("security")
+        if int(pd.to_numeric(merged["close"], errors="coerce").notna().sum()) > 0:
+            return merged
 
     # Fallback: slower but easier to diagnose when batch get_price shape changes.
+    rows = []
     for security in securities[:300]:
         one = query_price_one(security, signal_date)
         if one is not None:
@@ -203,6 +238,76 @@ def query_close_prices(securities, signal_date):
     if rows:
         return pd.DataFrame(rows).drop_duplicates("security")
     return pd.DataFrame(columns=["security", "close"])
+
+
+def query_convert_price_table(securities, signal_date):
+    """Pull convertible-bond close from the bond daily-price DB table.
+
+    Tries the known JoinQuant bond price tables and close-like columns. Returns a
+    DataFrame with columns [security, close]; empty if nothing usable is found.
+    """
+    if bond is None:
+        return pd.DataFrame(columns=["security", "close"])
+
+    table_names = ["CONBOND_DAILY_PRICE", "CONBOND_DAILY", "BOND_DAILY_PRICE"]
+    close_fields = ["close", "close_price", "closeprice", "pre_close"]
+
+    dates = sorted({as_date(d) for d in get_trade_days(end_date=signal_date, count=7)}, reverse=True)
+    for table_name in table_names:
+        table = getattr(bond, table_name, None)
+        if table is None:
+            continue
+        code_attr = getattr(table, "code", None)
+        date_attr = getattr(table, "date", None)
+        if code_attr is None or date_attr is None:
+            continue
+        close_attr = None
+        close_name = None
+        for fname in close_fields:
+            attr = getattr(table, fname, None)
+            if attr is not None:
+                close_attr, close_name = attr, fname
+                break
+        if close_attr is None:
+            continue
+
+        for d in dates:
+            try:
+                q = query(code_attr, close_attr).filter(date_attr == d)
+                df = bond.run_query(q)
+            except Exception as exc:
+                log.warn("%s query failed on %s: %s" % (table_name, d, exc))
+                break  # table exists but query shape is wrong; try next table
+            if df is None or df.empty:
+                continue
+            df = df.rename(columns={close_name: "close", "code": "raw_code"})
+            df["bond_code"] = df["raw_code"].map(normalize_bond_code)
+            df = df.dropna(subset=["bond_code"])
+            df["security"] = df["raw_code"].astype(str).map(_code_to_security)
+            df["close"] = clean_number_series(df["close"])
+            df = df[df["security"].isin(set(securities))]
+            notna = int(df["close"].notna().sum())
+            log.info("PRICE_TABLE table=%s date=%s rows=%d close_notna=%d" %
+                     (table_name, d, len(df), notna))
+            if notna > 0:
+                if d != signal_date:
+                    log.warn("price table fallback: signal_date=%s data_date=%s" % (signal_date, d))
+                return df[["security", "close"]].drop_duplicates("security")
+    return pd.DataFrame(columns=["security", "close"])
+
+
+def _code_to_security(raw_code):
+    """JoinQuant security id from a bond table code, e.g. '123114.XSHE' or '123114'."""
+    text = str(raw_code).strip()
+    if "." in text and text.split(".")[-1].upper() in ("XSHE", "XSHG"):
+        code = normalize_bond_code(text)
+        return code + "." + text.split(".")[-1].upper() if code else text
+    code = normalize_bond_code(text)
+    if not code:
+        return text
+    if code.startswith(("12", "123", "127", "128")):
+        return code + ".XSHE"
+    return code + ".XSHG"
 
 
 def query_price_batch(batch, signal_date):

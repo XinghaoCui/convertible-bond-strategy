@@ -180,9 +180,20 @@ py -3.14 -B -m src.paper_trading.weekly_report
 
 ## 旧版问题记录
 
-之前 v3/v4/v5 的主要问题是版本太多、排错路径太复杂。后续只维护 `baseline_buffer.py`。如果聚宽仍然全现金，只看新脚本的固定日志字段：
+之前 v3/v4/v5 的主要问题是版本太多、排错路径太复杂。后续只维护 `baseline_buffer.py`。
+
+2026-06-10 定位到全现金的真正原因：转股溢价率表（`CONBOND_DAILY_CONVERT`）一切正常，
+`premium_notna=310`、`raw_merge_rows=310`，但 `close_notna=0`、`price_sample` 里 close 全是 nan。
+即问题不在证券池、不在 merge、不在数值清洗，而在 `get_price` 对可转债取单日收盘价返回全 nan。
+新版 `baseline_buffer.py` 因此把取价主来源改为 bond 数据库的可转债日行情表（与溢价率表同源同口径），
+`get_price` 降级为 fallback，并在首次构建候选时打印 `BOND_TABLES` / `BOND_TABLE price_like_columns`
+自检日志，便于在不同聚宽版本下确认真实表名和价格列名。
+
+如果聚宽仍然全现金，只看新脚本的固定日志字段：
 
 ```text
+BOND_TABLES candidates / BOND_TABLE price_like_columns
+PRICE_TABLE table / date / close_notna
 CONVERT_TABLE rows
 CANDIDATE_BUILD conv_rows / premium_notna / price_rows / raw_merge_rows / close_notna / positive_close / final_candidates
 TARGET_READY target_count
@@ -194,8 +205,9 @@ OBSERVE cb_positions
 
 ```text
 CONVERT_TABLE 没有出现：聚宽 bond 表或字段不可用。
-price_rows=0：可转债行情代码或 get_price 参数有问题。
+close_notna=0（旧症状）：get_price 对可转债返回全 nan，已改用 bond 价格表为主来源。
+PRICE_TABLE 未出现：候选价格表名都不匹配，把 BOND_TABLES 那行发回来确认真实表名。
+PRICE_TABLE 出现但 close_notna=0：表对列不对，把 BOND_TABLE price_like_columns 发回来。
 raw_merge_rows=0：转股表 security 与价格表 security 对不上。
-close_notna 或 positive_close 很低：价格字段格式/停牌/取价失败。
 final_candidates>20 但没有 ORDER_BUY：交易函数、交易时间或模拟盘权限问题。
 ```
