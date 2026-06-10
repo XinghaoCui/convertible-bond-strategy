@@ -44,8 +44,10 @@ def initialize(context):
     g.n_hold = 20
     g.buffer_mult = 2.0
     g.min_order_value = 1000.0
+    g.lot_size = 10  # 可转债二级市场最小交易单位是 10 张一手
     g.diagnostic_only = False
     g.target_weights = {}
+    g.candidate_prices = {}
     g.should_trade = False
     g.signal_date = None
     g.last_target = []
@@ -99,6 +101,9 @@ def prepare_targets(context):
     g.target_weights = dict((s, weight) for s in target)
     g.last_target = target
     g.should_trade = not g.diagnostic_only
+    # Signal-day close per security, used as a fallback to size lots when the live
+    # price is unavailable at execution time.
+    g.candidate_prices = dict(zip(candidates["security"], candidates["close"]))
 
     turnover = estimate_turnover(context, g.target_weights)
     log.info("TARGET_READY signal_date=%s target_count=%d planned_turnover=%.2f%% diagnostic_only=%s" %
@@ -377,22 +382,76 @@ def rebalance(context):
     total_value = context.portfolio.total_value
     targets = set(g.target_weights)
 
+    # Sell: anything held that is no longer a target. order_target(.,0) closes the
+    # full position regardless of lot rounding, so this side is safe.
     for security in list(context.portfolio.positions.keys()):
         if security not in targets and is_cb_security(security):
             cur_value = position_value(context, security)
             if cur_value >= g.min_order_value:
                 log.info("ORDER_SELL %s target=0 current_value=%.2f" % (security, cur_value))
-                order_target_value(security, 0)
+                order_target(security, 0)
 
+    # Buy: convertible bonds trade in lots of 10. order_target_value rounds to 100
+    # units and silently floors small orders to 0 ("调整为 0"), so size the lot
+    # ourselves from price and place an explicit share order.
     for security, weight in sorted(g.target_weights.items()):
         target_value = total_value * weight
         cur_value = position_value(context, security)
         if abs(target_value - cur_value) < g.min_order_value:
             continue
-        log.info("ORDER_BUY %s target_weight=%.2f%% target_value=%.2f current_value=%.2f" %
-                 (security, weight * 100, target_value, cur_value))
-        order_target_value(security, target_value)
+        if is_paused(security):
+            log.info("SKIP_PAUSED %s target_weight=%.2f%%" % (security, weight * 100))
+            continue
+        price = live_price(security)
+        if price is None or price <= 0:
+            log.warn("SKIP_NO_PRICE %s" % security)
+            continue
+        target_shares = _round_lot(target_value / price, g.lot_size)
+        if target_shares <= 0:
+            log.info("SKIP_TINY %s target_value=%.2f price=%.3f -> 0 lots" %
+                     (security, target_value, price))
+            continue
+        log.info("ORDER_BUY %s target_weight=%.2f%% target_value=%.2f price=%.3f shares=%d" %
+                 (security, weight * 100, target_value, price, target_shares))
+        order_target(security, target_shares)
     g.should_trade = False
+
+
+def _round_lot(shares, lot_size):
+    """Floor a desired share count to a whole number of lots."""
+    try:
+        lots = int(float(shares) // lot_size)
+    except Exception:  # noqa: BLE001
+        return 0
+    return max(0, lots) * lot_size
+
+
+def is_paused(security):
+    """True if the security is suspended on the execution day (skip ordering)."""
+    try:
+        cd = get_current_data()
+        info = cd[security]
+        return bool(getattr(info, "paused", False))
+    except Exception:  # noqa: BLE001 - if unknown, don't block the order
+        return False
+
+
+def live_price(security):
+    """Best-effort execution price: live snapshot first, signal-day close as fallback."""
+    try:
+        cd = get_current_data()
+        info = cd[security]
+        for attr in ("last_price", "day_open", "pre_close"):
+            val = getattr(info, attr, None)
+            if val is not None and float(val) > 0:
+                return float(val)
+    except Exception:  # noqa: BLE001
+        pass
+    val = g.candidate_prices.get(security)
+    try:
+        return float(val) if val is not None and float(val) > 0 else None
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def observe(context):
@@ -512,7 +571,13 @@ def estimate_turnover(context, target_weights):
 
 
 def position_value(context, security):
-    pos = context.portfolio.positions.get(security)
+    # JoinQuant's positions.get(missing_key) returns an empty Position AND logs a
+    # compat warning, flooding the log. Check membership first so we only touch
+    # keys that genuinely exist.
+    positions = context.portfolio.positions
+    if security not in positions:
+        return 0.0
+    pos = positions[security]
     if pos is None:
         return 0.0
     value = getattr(pos, "value", None)
