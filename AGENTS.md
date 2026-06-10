@@ -155,7 +155,54 @@ akshare      免费，先跑通全流程
 
 > 这一节是活的。每次开工读它确认接力点，收工按第 9 节回写。最近更新：2026-06-10。
 
-## 2026-06-10 最新接力点
+## 2026-06-10 回测引擎真实性加固接力点（最新）
+
+```text
+本轮目标：把回测引擎做成专门适配沪深可转债的统一真实引擎，所有绩效评估场景都走它，
+禁止任何模块绕过引擎自行算收益/净值。优先修真实性，不为好看放宽成交/费用/滑点/停牌约束。
+
+本轮已完成：
+  - 新增 src/backtest/trading_rules.py：CBTradingRules 可配置交易规则，分项费用
+    （佣金/经手费/监管费），可转债免印花税单列且默认 0，滑点、最小交易单位(10张/手)、
+    报价精度、涨跌幅、成交量约束、T+0 全部可配置并注明监管来源。
+  - 加固 src/backtest/engine.py（增量加参数，全部默认 None → 默认口径与历史完全一致）：
+    传 rules 时启用真实成交模型——滑点买高卖低、分项费用、min_lot 取整、成交量部分成交、
+    停牌/涨跌停不可成交并记原因；BacktestResult 新增 trades/cash_ledger/exec_log/risk_log/fees。
+  - 新增统一入口 src/backtest/runner.py：run_cb_backtest 门面 + summarize；
+    assert_supported 对分钟/盘口/T+0日内/转股套利/强赎回售时间线/评级时间线等
+    数据不支撑的模式显式 raise NotImplementedError，绝不静默用简化假设。
+  - 新增 src/backtest/portfolio.py：topn_weights/combine_weights，把多腿组合合成
+    逐日目标权重后走引擎执行一次。
+  - 修复 3 处绕过引擎的净值事后混合：
+    1) strategy/timing.py：新增 exposure_to_target_weight 走引擎；apply_overlay 标注废弃仅演示。
+    2) run_downward.py：双 sleeve 改为合并目标权重走 run_backtest（等权混合 CAGR 8.4/夏普0.72）。
+    3) run_drawdown_optimizations.py：双策略组合改为合并权重走引擎，删除 _blend_nav/_blend_turnover。
+    4) run_enhance.py：择时降仓改为 exposure_to_target_weight + 引擎执行。
+  - 扩展 src/backtest/metrics.py：新增盈亏比/平均持仓天数/交易次数/单笔均收益/最大单笔亏损/
+    手续费总额/滑点成本/成交率/未成交分类计数/beta/alpha（有 trades 数据才算，否则标 None 不伪造）。
+  - 测试 tests/test_backtest_engine.py：从 4 个扩到 23 个，覆盖 t+1 成交/T+0/分项费用免印花税/
+    滑点/容量部分成交/停牌/涨跌停/min_lot取整/可复现/双低公式/退市券进样本/统一入口/未支持模式报错。
+  - 新增 docs/engine_realism.md：诚实列清已建模 vs 未建模 vs 保守近似 vs 数据依赖。
+  - 更新 README 新增"统一回测引擎"章节。
+
+验证：
+  - 23 个单元测试全过。
+  - 主回测基线 N=20 周 10bp 默认口径 CAGR 11.29%/夏普0.82，与 06-10 数据口径一致，无回归。
+  - run_downward / run_enhance / run_drawdown_optimizations 三处改造端到端跑通。
+
+重要说明（诚实边界）：
+  - 项目无 AI/ML 模块（全仓库无 sklearn/torch/train/walk-forward），提示词第六节无对象，未凭空造。
+  - 数据只有日线+下修事件+最新快照；分钟/盘口/T+0日内/转股套利/强赎回售按公告日时间线
+    均无数据支撑，已改为显式报错+文档标注限制，不静默简化。
+  - 涨跌停约束需外部提供 limit_up/down_wide，数据层暂未生成该表，默认不约束（已在 engine_realism.md 标注）。
+
+下一步优先级（接 06-10 原接力点，仍有效）：
+  1. 聚宽侧（最高优先、只能用户操作）：复制 platforms/joinquant/baseline_buffer.py 短回测，贴回日志。
+  2. 数据侧若要让上面的限制变真实：补涨跌停价序列、按公告日的强赎/回售/评级事件时间线、逐日剩余规模。
+  3. 各 run_* 脚本可逐步改调 runner.run_cb_backtest 统一门面（当前已都走同一 run_backtest 引擎，门面是收敛对外口径）。
+```
+
+## 2026-06-10 数据更新接力点（供追溯）
 
 ```text
 本轮已完成：

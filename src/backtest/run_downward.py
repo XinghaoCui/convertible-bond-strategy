@@ -24,6 +24,7 @@ from src.backtest.benchmark import load_cbond_index  # noqa: E402
 from src.backtest.engine import run_backtest  # noqa: E402
 from src.backtest.loader import aligned_wides  # noqa: E402
 from src.backtest.metrics import compute_metrics  # noqa: E402
+from src.backtest.portfolio import combine_weights, topn_weights  # noqa: E402
 from src.config import DATA_DIR, REPORTS_DIR, ensure_dirs  # noqa: E402
 from src.strategy.downward import candidate_signal, event_study, load_events  # noqa: E402
 from src.strategy.filters import build_filter_masks, combine  # noqa: E402
@@ -75,19 +76,23 @@ def run() -> dict:
     nav_dw = r_dw.nav
 
     # 4) 基线双低（到期过滤）作对照
-    r_dl = run_backtest(make_score("raw").reindex(index=idx, columns=cols),
-                        open_w, close_w, eligible_wide=maturity, **BASE)
+    dl_signal = make_score("raw").reindex(index=idx, columns=cols)
+    r_dl = run_backtest(dl_signal, open_w, close_w, eligible_wide=maturity, **BASE)
     nav_dl = r_dl.nav
 
-    # 5) 双 sleeve 等权混合（双低 + 下修，按日收益各半）
-    rr = (0.5 * nav_dl.pct_change().fillna(0) + 0.5 * nav_dw.pct_change().fillna(0))
-    nav_blend = (1 + rr).cumprod()
-    nav_blend.iloc[0] = 1.0
+    # 5) 双 sleeve 等权混合：先把两腿合成一张逐日目标权重表，再走【同一回测引擎】执行一次，
+    #    而不是把两条净值的日收益事后混合（那会绕过引擎的成交/费用/现金口径）。
+    w_dl = topn_weights(dl_signal, maturity, n=BASE["n_hold"])
+    w_dw = topn_weights(cand, elig_dw, n=BASE["n_hold"])
+    w_blend = combine_weights([w_dl, w_dw], [0.5, 0.5])
+    r_blend = run_backtest(dl_signal, open_w, close_w, target_weight_wide=w_blend,
+                           freq=BASE["freq"], cost_bps=BASE["cost_bps"], n_hold=BASE["n_hold"])
+    nav_blend = r_blend.nav
 
     rows = [
         {"label": "基线 双低", **_metrics3(nav_dl, r_dl.turnover)},
         {"label": "下修预判（低转股价值+债底健康）", **_metrics3(nav_dw, r_dw.turnover)},
-        {"label": "双低 + 下修 等权混合", **_metrics3(nav_blend)},
+        {"label": "双低 + 下修 等权混合", **_metrics3(nav_blend, r_blend.turnover)},
     ]
     for r in rows:
         print(f"    {r['label']:30s} 全CAGR {r['full']['cagr_pct']:>6}% 夏普{r['full']['sharpe']:>5} | "

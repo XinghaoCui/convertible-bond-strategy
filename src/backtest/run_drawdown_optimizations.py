@@ -22,6 +22,7 @@ from src.backtest.benchmark import load_cbond_index  # noqa: E402
 from src.backtest.engine import run_backtest  # noqa: E402
 from src.backtest.loader import aligned_wides  # noqa: E402
 from src.backtest.metrics import TRADING_DAYS, compute_metrics  # noqa: E402
+from src.backtest.portfolio import combine_weights, topn_weights  # noqa: E402
 from src.config import DATA_DIR, REPORTS_DIR, ensure_dirs  # noqa: E402
 from src.strategy.filters import build_filter_masks, combine  # noqa: E402
 from src.strategy.signals import make_score  # noqa: E402
@@ -111,15 +112,18 @@ def run() -> dict:
         add(f"三层缓冲+{label}", "diversification", r20.nav, r50.nav, r20.turnover, r50.turnover,
             "扩大持仓数量，降低单券冲击。")
 
-    # 4) 双策略组合：主策略 + 三层缓冲。
+    # 4) 双策略组合：主策略 + 三层缓冲。合成一张逐日目标权重表后走【同一引擎】执行一次，
+    #    不再用两条净值的日收益事后混合（那会绕过引擎的真实成交/费用/现金口径）。
+    base_w = topn_weights(raw_score, maturity, n=20, buffer_mult=2.0)
     for w_layer in (0.50, 0.70):
-        nav20 = _blend_nav(base_navs["baseline20"].nav, layered20.nav, w_layer=w_layer)
-        nav50 = _blend_nav(base_navs["baseline50"].nav, layered50.nav, w_layer=w_layer)
-        turn20 = _blend_turnover(base_navs["baseline20"].turnover, layered20.turnover, w_layer)
-        turn50 = _blend_turnover(base_navs["baseline50"].turnover, layered50.turnover, w_layer)
+        w_combo = combine_weights([base_w, layered_w], [1.0 - w_layer, w_layer])
+        r20 = run_backtest(raw_score, open_w, close_w, n_hold=20, freq="W", cost_bps=20.0,
+                           eligible_wide=maturity, target_weight_wide=w_combo)
+        r50 = run_backtest(raw_score, open_w, close_w, n_hold=20, freq="W", cost_bps=50.0,
+                           eligible_wide=maturity, target_weight_wide=w_combo)
         add(f"双策略组合：主{int((1-w_layer)*100)}%+三层{int(w_layer*100)}%", "blend",
-            nav20, nav50, turn20, turn50,
-            "主策略和三层缓冲按日收益混合，检验路径分散。")
+            r20.nav, r50.nav, r20.turnover, r50.turnover,
+            "主策略和三层缓冲合并为同一组合权重，经统一引擎执行，检验路径分散。")
 
     # 5) 波动率目标仓位：策略自身波动升高时降仓。
     for target_vol, floor in ((0.14, 0.50), (0.16, 0.60), (0.18, 0.60)):
@@ -259,20 +263,6 @@ def _price_soft_cap(weights: pd.DataFrame, price: pd.DataFrame, tiers: tuple[tup
     out = out * mult
     s = out.sum(axis=1).replace(0, pd.NA)
     return out.div(s, axis=0).fillna(0.0)
-
-
-def _blend_nav(nav_base: pd.Series, nav_layered: pd.Series, w_layer: float) -> pd.Series:
-    rb = nav_base.pct_change().fillna(0.0)
-    rl = nav_layered.pct_change().fillna(0.0)
-    r = (1.0 - w_layer) * rb + w_layer * rl
-    out = (1.0 + r).cumprod()
-    out.iloc[0] = 1.0
-    return out
-
-
-def _blend_turnover(turn_base: pd.Series, turn_layered: pd.Series, w_layer: float) -> pd.Series:
-    idx = turn_base.index.union(turn_layered.index).sort_values()
-    return (1.0 - w_layer) * turn_base.reindex(idx).fillna(0.0) + w_layer * turn_layered.reindex(idx).fillna(0.0)
 
 
 def _apply_exposure(weights: pd.DataFrame, exposure: pd.Series) -> pd.DataFrame:

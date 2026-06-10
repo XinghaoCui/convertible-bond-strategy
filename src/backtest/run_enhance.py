@@ -24,10 +24,11 @@ from src.backtest.benchmark import load_cbond_index  # noqa: E402
 from src.backtest.engine import run_backtest  # noqa: E402
 from src.backtest.loader import aligned_wides  # noqa: E402
 from src.backtest.metrics import compute_metrics  # noqa: E402
+from src.backtest.portfolio import topn_weights  # noqa: E402
 from src.config import REPORTS_DIR, ensure_dirs  # noqa: E402
 from src.strategy.filters import build_filter_masks, combine  # noqa: E402
 from src.strategy.signals import make_score  # noqa: E402
-from src.strategy.timing import apply_overlay, exposure_from_trend  # noqa: E402
+from src.strategy.timing import exposure_from_trend, exposure_to_target_weight  # noqa: E402
 
 BASE = {"n_hold": 20, "freq": "W", "cost_bps": 20.0}
 IS_END = "2022-12-31"
@@ -69,16 +70,22 @@ def run() -> dict:
               f"IS 夏普{is_m['sharpe']:>5} | OOS CAGR {oos_m['cagr_pct']:>6}% 夏普{oos_m['sharpe']:>5}"
               .encode("ascii", "replace").decode())
 
-    # 择时降仓叠加：在基线双低净值上叠加中证转债趋势曝险
+    # 择时降仓：把中证转债趋势曝险转成逐日目标权重，经【统一引擎】执行，
+    # 降仓/回补作为真实交易计入成本，而不是对净值做无成本的事后缩放。
     timing_rows = []
     base_nav = navs["基线 双低"]
+    base_score = make_score("raw").reindex(index=close_w.index, columns=close_w.columns)
+    base_w = topn_weights(base_score, elig, n=BASE["n_hold"])
     if bench is not None:
         for ma, low in [(100, 0.5), (60, 0.5), (100, 0.0)]:
             exp = exposure_from_trend(bench, base_nav.index, ma_window=ma, low_exposure=low)
-            ov = apply_overlay(base_nav, exp)
+            w_timed = exposure_to_target_weight(base_w, exp)
+            r_ov = run_backtest(base_score, open_w, close_w, target_weight_wide=w_timed,
+                                n_hold=BASE["n_hold"], freq=BASE["freq"], cost_bps=BASE["cost_bps"])
+            ov = r_ov.nav
             label = f"基线 + 择时(MA{ma},降至{int(low * 100)}%)"
             timing_rows.append({"label": label,
-                                "full": compute_metrics(ov),
+                                "full": compute_metrics(ov, r_ov.turnover),
                                 "is": compute_metrics(ov.loc[:IS_END]),
                                 "oos": compute_metrics(ov.loc[OOS_START:])})
             navs[label] = ov

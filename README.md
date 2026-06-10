@@ -90,6 +90,20 @@ py -3.14 -B -m src.paper_trading.weekly_report
 py -3.14 -B -m unittest discover -s tests
 ```
 
+## 统一回测引擎
+
+所有涉及历史绩效评估的场景（策略评估、参数优化、批量/组合回测、报告生成）都通过同一个
+真实回测引擎产生结果，禁止任何模块用 close-to-close 收益率累乘替代真实回测。
+
+```text
+统一入口    src/backtest/runner.py::run_cb_backtest（门面）
+唯一引擎    src/backtest/engine.py::run_backtest
+交易规则    src/backtest/trading_rules.py::CBTradingRules（佣金/经手费/监管费/可转债免印花税/滑点/最小交易单位/涨跌幅/成交量约束/T+0，全部可配置）
+组合权重    src/backtest/portfolio.py（多腿/多 sleeve 合成逐日目标权重后走引擎执行一次）
+绩效汇总    src/backtest/metrics.py + runner.summarize
+真实性边界  docs/engine_realism.md（已建模 vs 未建模；数据不支撑的模式显式报错，不静默简化）
+```
+
 ## 当前状态
 
 最近更新：2026-06-09。

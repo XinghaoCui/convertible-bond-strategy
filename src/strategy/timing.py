@@ -1,7 +1,11 @@
-"""择时降仓叠加：用中证转债指数趋势决定整体曝险，砍回撤。
+"""择时降仓：用中证转债指数趋势决定整体曝险，砍回撤。
 
 机制：转债市场跌破均线时降低仓位（剩余放现金），削平系统性回撤，靠少亏 + 复利抬净值。
 无泄漏：第 t 日的曝险只用 ≤t-1 的基准信息（信号 shift 一日）。
+
+正确接入方式：把曝险转成逐日目标权重（exposure_to_target_weight），喂给统一回测引擎执行，
+让降仓/回补的真实成交、费用、现金口径都进引擎。apply_overlay 是旧的"事后净值缩放"，
+绕过引擎、不含降仓交易成本，已标注为仅供演示，不要再用于绩效评估。
 """
 from __future__ import annotations
 
@@ -17,8 +21,23 @@ def exposure_from_trend(bench_close: pd.Series, calendar: pd.DatetimeIndex,
     return raw.shift(1).reindex(calendar).fillna(1.0)
 
 
+def exposure_to_target_weight(base_weights: pd.DataFrame, exposure: pd.Series) -> pd.DataFrame:
+    """把择时曝险叠加到逐日目标权重上：曝险<1 的日子整体缩仓，剩余留现金。
+
+    返回的权重表交给 run_backtest 的 target_weight_wide，降仓与回补会作为真实交易
+    进入引擎（含成本、停牌处理），而不是事后对净值做无成本缩放。
+    """
+    exp = exposure.reindex(base_weights.index).ffill().fillna(1.0).clip(lower=0.0, upper=1.0)
+    return base_weights.mul(exp, axis=0).fillna(0.0)
+
+
 def apply_overlay(nav: pd.Series, exposure: pd.Series) -> pd.Series:
-    """把曝险序列叠加到策略净值上（降仓部分按现金 0 收益处理）。"""
+    """[已废弃，仅供演示] 把曝险序列事后缩放到策略净值上。
+
+    警告：这是绕过回测引擎的净值缩放，降仓/回补不计交易成本，会高估择时收益。
+    评估择时策略请改用 exposure_to_target_weight + run_backtest。本函数保留只为兼容
+    历史图表脚本，不应再用于任何绩效结论。
+    """
     r = nav.pct_change().fillna(0.0)
     exp = exposure.reindex(nav.index).fillna(1.0)
     overlaid = exp * r

@@ -72,8 +72,91 @@ def _excess(nav: pd.Series, bench: pd.Series) -> dict:
     n_years = max((common[-1] - common[0]).days / 365.25, 1e-9)
     strat_cagr = nav_c.iloc[-1] ** (1 / n_years) - 1
     bench_cagr = b_c.iloc[-1] ** (1 / n_years) - 1
+    # 简单 beta/alpha：策略日收益对基准日收益回归
+    rs = nav_c.pct_change().dropna()
+    rb = b_c.pct_change().reindex(rs.index).dropna()
+    common_r = rs.index.intersection(rb.index)
+    beta = alpha_ann = None
+    if len(common_r) > 30 and rb.loc[common_r].var() > 0:
+        cov = np.cov(rs.loc[common_r], rb.loc[common_r])[0, 1]
+        beta = float(cov / rb.loc[common_r].var())
+        alpha_daily = float(rs.loc[common_r].mean() - beta * rb.loc[common_r].mean())
+        alpha_ann = round(alpha_daily * TRADING_DAYS * 100, 2)
     return {
         "benchmark_cagr_pct": round(bench_cagr * 100, 2),
         "excess_cagr_pct": round((strat_cagr - bench_cagr) * 100, 2),
         "benchmark_total_pct": round((b_c.iloc[-1] - 1) * 100, 2),
+        "beta": round(beta, 3) if beta is not None else None,
+        "alpha_ann_pct": alpha_ann,
     }
+
+
+def trade_metrics(result) -> dict:
+    """从回测结果的成交流水与执行日志算成交层面的绩效与执行质量。
+
+    需要 result 带 trades / exec_log（即回测时传了 CBTradingRules）。没有这些数据时
+    相应字段返回 None，并标注 note，绝不用估计值冒充真实成交统计。
+    """
+    trades = getattr(result, "trades", None) or []
+    exec_log = getattr(result, "exec_log", None) or []
+    if not trades:
+        return {
+            "note": "本次回测未启用真实成交模型（未传 CBTradingRules），无逐笔成交流水，"
+                    "成交层面指标不可得。需要时用 rules=DEFAULT_CB_RULES 重跑。",
+            "n_trades": 0,
+            "fill_rate_pct": None,
+            "total_fee": None,
+            "total_slippage_cost": None,
+        }
+    fees = [t["fee"] for t in trades]
+    slips = [t["slippage_cost"] for t in trades]
+    # 按券配对买卖，估单笔已实现盈亏（FIFO 近似：同券买卖现金流净额）
+    pnl_by_bond: dict[str, float] = {}
+    hold_open: dict[str, list] = {}
+    realized = []
+    for t in sorted(trades, key=lambda x: x["date"]):
+        b = t["bond"]
+        if t["side"] == "buy":
+            hold_open.setdefault(b, []).append(t)
+        else:  # sell：与该券累计买入比，算这笔卖出相对均价的盈亏
+            lots = hold_open.get(b, [])
+            if lots:
+                buy_val = sum(x["exec_price"] * x["shares"] for x in lots)
+                buy_sh = sum(x["shares"] for x in lots)
+                avg_cost = buy_val / buy_sh if buy_sh else t["exec_price"]
+                pnl = (t["exec_price"] - avg_cost) * abs(t["shares"])
+                realized.append(pnl)
+                pnl_by_bond[b] = pnl_by_bond.get(b, 0.0) + pnl
+                hold_open[b] = []
+    realized = pd.Series(realized, dtype=float)
+    wins = realized[realized > 0]
+    losses = realized[realized < 0]
+    reasons: dict[str, int] = {}
+    for e in exec_log:
+        reasons[e["reason"]] = reasons.get(e["reason"], 0) + 1
+    n_failed = sum(v for k, v in reasons.items() if k != "volume_cap_partial_fill")
+    attempted = len(trades) + n_failed
+    return {
+        "n_trades": len(trades),
+        "n_realized_round_trips": int(len(realized)),
+        "win_rate_pct": round(float((realized > 0).mean()) * 100, 2) if len(realized) else None,
+        "profit_loss_ratio": round(float(wins.mean() / abs(losses.mean())), 2)
+        if len(wins) and len(losses) and losses.mean() != 0 else None,
+        "avg_trade_pnl": round(float(realized.mean()), 6) if len(realized) else None,
+        "max_single_loss": round(float(realized.min()), 6) if len(realized) else None,
+        "total_fee": round(float(sum(fees)), 6),
+        "total_slippage_cost": round(float(sum(slips)), 6),
+        "fill_rate_pct": round(len(trades) / attempted * 100, 2) if attempted else None,
+        "n_failed_fills": int(n_failed),
+        "n_partial_fills": int(reasons.get("volume_cap_partial_fill", 0)),
+        "unfilled_reasons": reasons,
+    }
+
+
+def avg_holding_days(result) -> float | None:
+    """平均持仓天数：用调仓段长度的简单近似（相邻调仓日间隔的均值）。"""
+    rebs = getattr(result, "rebalances", None) or []
+    if len(rebs) < 2:
+        return None
+    gaps = [(rebs[i + 1] - rebs[i]).days for i in range(len(rebs) - 1)]
+    return round(float(np.mean(gaps)), 1) if gaps else None

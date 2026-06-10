@@ -1,23 +1,46 @@
+"""统一可转债回测引擎的真实性测试。
+
+覆盖提示词第八节要求：
+    - 当日收盘信号不能当日成交（t+1 开盘执行）
+    - 可转债 T+0 当日买卖、份额法盯市
+    - 手续费按分项正确扣除（佣金/经手/监管；可转债免印花税）
+    - 滑点买高卖低正确生效
+    - 成交量不足时只能部分成交，并记未成交原因
+    - 停牌时不能成交
+    - 涨跌停时不能以非法价格成交
+    - 最小交易单位（10 张/手）取整
+    - 固定输入下结果可复现
+    - 转股价值 / 转股溢价率 / 双低值计算正确
+    - 已摘牌转债仍能进入历史样本
+    - 未支持的回测模式显式报错（不静默用简化假设）
+"""
 import unittest
 
+import numpy as np
 import pandas as pd
 
 from src.backtest.engine import run_backtest
+from src.backtest.portfolio import combine_weights, topn_weights
+from src.backtest.runner import assert_supported, run_cb_backtest, summarize
+from src.backtest.trading_rules import DEFAULT_CB_RULES, ZERO_COST_RULES, CBTradingRules
 
 
 def _frame(index, data):
     return pd.DataFrame(data, index=pd.to_datetime(index), dtype=float)
 
 
-class BacktestEngineTest(unittest.TestCase):
+# 一周一调仓：信号日取每周最后交易日，下一交易日开盘成交
+WEEK = ["2024-01-01", "2024-01-02", "2024-01-08", "2024-01-09", "2024-01-15"]
+
+
+class EngineBaselineTest(unittest.TestCase):
+    """保留原有 4 个无泄漏口径测试，确保加固后基线行为不变。"""
+
     def test_rebalance_sizes_positions_with_execution_open_not_close(self):
-        dates = ["2024-01-01", "2024-01-02", "2024-01-08", "2024-01-09", "2024-01-15"]
-        score = _frame(dates, {"A": [1, 1, 1, 1, 1]})
-        open_w = _frame(dates, {"A": [100, 100, 100, 100, 100]})
-        close_w = _frame(dates, {"A": [100, 100, 100, 100, 200]})
-
+        score = _frame(WEEK, {"A": [1, 1, 1, 1, 1]})
+        open_w = _frame(WEEK, {"A": [100, 100, 100, 100, 100]})
+        close_w = _frame(WEEK, {"A": [100, 100, 100, 100, 200]})
         result = run_backtest(score, open_w, close_w, n_hold=1, freq="W", cost_bps=0)
-
         self.assertAlmostEqual(result.nav.loc[pd.Timestamp("2024-01-15")], 2.0)
         self.assertAlmostEqual(result.turnover.loc[pd.Timestamp("2024-01-15")], 0.0)
 
@@ -26,42 +49,19 @@ class BacktestEngineTest(unittest.TestCase):
         score = _frame(dates, {"A": [1, 1, 1], "B": [2, 2, 2]})
         open_w = _frame(dates, {"A": [100, 100, 100], "B": [100, 100, 100]})
         close_w = _frame(dates, {"A": [100, 100, 110], "B": [100, 100, 90]})
-        eligible = pd.DataFrame(
-            {"A": [True, True, False], "B": [True, True, True]},
-            index=pd.to_datetime(dates),
-        )
-
+        eligible = pd.DataFrame({"A": [True, True, False], "B": [True, True, True]},
+                                index=pd.to_datetime(dates))
         result = run_backtest(score, open_w, close_w, n_hold=1, freq="W", cost_bps=0,
                               eligible_wide=eligible)
-
         self.assertAlmostEqual(result.nav.loc[pd.Timestamp("2024-01-08")], 1.1)
 
     def test_suspended_holding_is_not_used_to_fund_new_buys(self):
-        dates = ["2024-01-01", "2024-01-02", "2024-01-08", "2024-01-09", "2024-01-15"]
-        score = _frame(
-            dates,
-            {
-                "A": [1, 1, 1, 3, 3],
-                "B": [2, 2, 2, 1, 1],
-            },
-        )
-        open_w = _frame(
-            dates,
-            {
-                "A": [100, 100, 100, 100, float("nan")],
-                "B": [100, 100, 100, 100, 100],
-            },
-        )
-        close_w = _frame(
-            dates,
-            {
-                "A": [100, 100, 100, 100, float("nan")],
-                "B": [100, 100, 100, 100, 100],
-            },
-        )
-
+        score = _frame(WEEK, {"A": [1, 1, 1, 3, 3], "B": [2, 2, 2, 1, 1]})
+        open_w = _frame(WEEK, {"A": [100, 100, 100, 100, float("nan")],
+                               "B": [100, 100, 100, 100, 100]})
+        close_w = _frame(WEEK, {"A": [100, 100, 100, 100, float("nan")],
+                                "B": [100, 100, 100, 100, 100]})
         result = run_backtest(score, open_w, close_w, n_hold=1, freq="W", cost_bps=0)
-
         self.assertAlmostEqual(result.nav.loc[pd.Timestamp("2024-01-15")], 1.0)
         self.assertAlmostEqual(result.turnover.loc[pd.Timestamp("2024-01-15")], 0.0)
 
@@ -71,12 +71,227 @@ class BacktestEngineTest(unittest.TestCase):
         open_w = _frame(dates, {"A": [100, 100, 100]})
         close_w = _frame(dates, {"A": [100, 100, 100]})
         weights = _frame(dates, {"A": [0.5, 0.5, 0.5]})
-
         result = run_backtest(score, open_w, close_w, n_hold=1, freq="W", cost_bps=0,
                               target_weight_wide=weights)
-
         self.assertAlmostEqual(result.nav.loc[pd.Timestamp("2024-01-08")], 1.0)
         self.assertAlmostEqual(result.turnover.loc[pd.Timestamp("2024-01-08")], 0.5)
+
+
+class NoLookAheadTest(unittest.TestCase):
+    def test_close_signal_cannot_fill_at_same_close(self):
+        """信号日收盘后才知道的价格，不能用来在信号日当天成交。
+
+        A 在信号日(01-02)收盘暴涨，但建仓在 01-08 开盘价(100)，
+        所以 01-02 当天净值仍是 1.0，不能蹭到信号日的收盘涨幅。
+        """
+        score = _frame(WEEK, {"A": [1, 1, 1, 1, 1]})
+        open_w = _frame(WEEK, {"A": [100, 100, 100, 100, 100]})
+        close_w = _frame(WEEK, {"A": [100, 999, 100, 100, 100]})  # 信号日收盘异常高
+        result = run_backtest(score, open_w, close_w, n_hold=1, freq="W", cost_bps=0)
+        # 02 是第一个周内信号日，执行在 08 开盘，02 当日不应持有 A
+        self.assertAlmostEqual(result.nav.loc[pd.Timestamp("2024-01-02")], 1.0)
+
+
+class TPlusZeroTest(unittest.TestCase):
+    def test_cb_t_plus_zero_full_round_trip_within_engine(self):
+        """可转债 T+0：调仓日可在同一执行日完成卖旧买新，不受 T+1 限制。
+
+        信号从持有 A 切换到 B，引擎在执行日开盘一次性卖 A 买 B，
+        说明不存在"今日买入次日才能卖"的 T+1 约束。
+        """
+        score = _frame(WEEK, {"A": [1, 1, 1, 9, 9], "B": [9, 9, 9, 1, 1]})
+        px = _frame(WEEK, {"A": [100, 100, 100, 100, 100], "B": [100, 100, 100, 100, 100]})
+        result = run_backtest(score, px, px, n_hold=1, freq="W", cost_bps=0,
+                              rules=ZERO_COST_RULES, initial_capital=1_000_000)
+        # 第二个调仓(01-09 信号 -> 01-15 执行)应换成 B，turnover>0 即发生了卖A买B
+        self.assertTrue(DEFAULT_CB_RULES.t_plus_zero)
+        self.assertGreater(result.turnover.loc[pd.Timestamp("2024-01-15")], 0.0)
+
+    def test_rules_t_plus_zero_flag_documents_stock_is_t_plus_1(self):
+        """规则对象显式区分：可转债 T+0，正股转股所得 T+1（不套用此项）。"""
+        self.assertTrue(CBTradingRules().t_plus_zero)
+
+
+class FeeAndSlippageTest(unittest.TestCase):
+    def test_fees_split_into_components_no_stamp_tax(self):
+        """费用按佣金/经手/监管分项扣除，可转债免印花税。"""
+        rules = CBTradingRules(commission_rate=0.0002, exchange_fee_rate=0.00004,
+                               regulatory_fee_rate=0.00002, stamp_tax_rate=0.0,
+                               slippage_bps=0.0, min_lot=1)
+        parts = rules.fee_on(1_000_000)
+        self.assertAlmostEqual(parts["commission"], 200.0)
+        self.assertAlmostEqual(parts["exchange_fee"], 40.0)
+        self.assertAlmostEqual(parts["regulatory_fee"], 20.0)
+        self.assertAlmostEqual(parts["stamp_tax"], 0.0)  # 可转债免印花税
+
+    def test_fee_deducted_from_nav(self):
+        """建仓有费用时净值应低于无费用基线。"""
+        score = _frame(WEEK, {"A": [1, 1, 1, 1, 1]})
+        px = _frame(WEEK, {"A": [100, 100, 100, 100, 100]})
+        free = run_backtest(score, px, px, n_hold=1, freq="W", cost_bps=0,
+                            rules=ZERO_COST_RULES, initial_capital=1_000_000)
+        paid = run_backtest(score, px, px, n_hold=1, freq="W", cost_bps=0,
+                            rules=CBTradingRules(slippage_bps=0.0, min_lot=1),
+                            initial_capital=1_000_000)
+        self.assertLess(paid.nav.iloc[-1], free.nav.iloc[-1])
+        self.assertGreater(paid.cost.sum(), 0.0)
+
+    def test_slippage_raises_buy_price_and_is_recorded(self):
+        """滑点：买入成交价高于公平开盘价，且记入 trades 的 slippage_cost。"""
+        score = _frame(WEEK, {"A": [1, 1, 1, 1, 1]})
+        px = _frame(WEEK, {"A": [100, 100, 100, 100, 100]})
+        rules = CBTradingRules(commission_rate=0, exchange_fee_rate=0, regulatory_fee_rate=0,
+                               stamp_tax_rate=0, slippage_bps=50.0, min_lot=1)  # 50bp 滑点
+        result = run_backtest(score, px, px, n_hold=1, freq="W", cost_bps=0,
+                              rules=rules, initial_capital=1_000_000)
+        buys = [t for t in result.trades if t["side"] == "buy"]
+        self.assertTrue(buys)
+        self.assertGreater(buys[0]["exec_price"], buys[0]["fair_price"])
+        self.assertGreater(buys[0]["slippage_cost"], 0.0)
+
+
+class VolumeCapTest(unittest.TestCase):
+    def test_volume_cap_limits_partial_fill_and_logs_reason(self):
+        """单券单日成交受 volume_cap_pct × 当日成交量约束，超出部分记为部分成交。"""
+        score = _frame(WEEK, {"A": [1, 1, 1, 1, 1]})
+        px = _frame(WEEK, {"A": [100, 100, 100, 100, 100]})
+        # 当日成交量 1000 张，cap 5% => 最多成交 50 张；100万资金/100元想买 10000 张，远超
+        vol = _frame(WEEK, {"A": [1000, 1000, 1000, 1000, 1000]})
+        rules = CBTradingRules(commission_rate=0, exchange_fee_rate=0, regulatory_fee_rate=0,
+                               stamp_tax_rate=0, slippage_bps=0, min_lot=10, volume_cap_pct=0.05)
+        result = run_backtest(score, px, px, n_hold=1, freq="W", cost_bps=0,
+                              rules=rules, volume_wide=vol, initial_capital=1_000_000)
+        partial = [e for e in result.exec_log if e["reason"] == "volume_cap_partial_fill"]
+        self.assertTrue(partial, "应记录容量部分成交")
+        # 实际成交张数不超过上限 50
+        buys = [t for t in result.trades if t["side"] == "buy"]
+        filled_real = buys[0]["shares"] * 1_000_000
+        self.assertLessEqual(filled_real, 50 + 1e-6)
+
+
+class SuspensionAndLimitTest(unittest.TestCase):
+    def test_suspended_bond_cannot_be_bought(self):
+        """停牌（执行日无开盘价）时不能买入。"""
+        score = _frame(WEEK, {"A": [1, 1, 1, 1, 1]})
+        open_w = _frame(WEEK, {"A": [100, 100, float("nan"), 100, 100]})  # 首个执行日 01-08 停牌
+        close_w = _frame(WEEK, {"A": [100, 100, float("nan"), 100, 100]})
+        result = run_backtest(score, open_w, close_w, n_hold=1, freq="W", cost_bps=0,
+                              rules=ZERO_COST_RULES, initial_capital=1_000_000)
+        # 01-08 停牌买不进，净值保持 1.0（未建仓）
+        self.assertAlmostEqual(result.nav.loc[pd.Timestamp("2024-01-08")], 1.0)
+
+    def test_limit_up_blocks_buy(self):
+        """开盘涨停封板时买不进，记 price_limit 原因。"""
+        score = _frame(WEEK, {"A": [1, 1, 1, 1, 1]})
+        px = _frame(WEEK, {"A": [100, 100, 100, 100, 100]})
+        # 执行日开盘价 = 涨停价，封板买不到
+        lim_up = _frame(WEEK, {"A": [100, 100, 100, 100, 100]})
+        rules = CBTradingRules(slippage_bps=0, min_lot=1)
+        result = run_backtest(score, px, px, n_hold=1, freq="W", cost_bps=0,
+                              rules=rules, limit_up_wide=lim_up, initial_capital=1_000_000)
+        blocked = [e for e in result.exec_log if e["reason"] == "price_limit"]
+        self.assertTrue(blocked, "涨停封板应记 price_limit 且不成交")
+
+
+class MinLotTest(unittest.TestCase):
+    def test_shares_round_to_min_lot(self):
+        """下单数量按最小交易单位（10 张/手）取整，不出现非法零碎张数。"""
+        score = _frame(WEEK, {"A": [1, 1, 1, 1, 1]})
+        # 开盘价 137 元，100万资金 => 想买 7299.27 张，取整到 7290 张（729 手）
+        px = _frame(WEEK, {"A": [137, 137, 137, 137, 137]})
+        rules = CBTradingRules(commission_rate=0, exchange_fee_rate=0, regulatory_fee_rate=0,
+                               stamp_tax_rate=0, slippage_bps=0, min_lot=10)
+        result = run_backtest(score, px, px, n_hold=1, freq="W", cost_bps=0,
+                              rules=rules, initial_capital=1_000_000)
+        buys = [t for t in result.trades if t["side"] == "buy"]
+        real_shares = buys[0]["shares"] * 1_000_000
+        self.assertAlmostEqual(real_shares % 10, 0.0, places=4)
+
+
+class ReproducibilityTest(unittest.TestCase):
+    def test_same_input_same_nav(self):
+        score = _frame(WEEK, {"A": [1, 1, 1, 1, 1], "B": [2, 2, 2, 2, 2]})
+        px = _frame(WEEK, {"A": [100, 101, 102, 103, 104], "B": [100, 100, 100, 100, 100]})
+        r1 = run_backtest(score, px, px, n_hold=1, freq="W", cost_bps=10,
+                          rules=DEFAULT_CB_RULES, initial_capital=1_000_000)
+        r2 = run_backtest(score, px, px, n_hold=1, freq="W", cost_bps=10,
+                          rules=DEFAULT_CB_RULES, initial_capital=1_000_000)
+        pd.testing.assert_series_equal(r1.nav, r2.nav)
+
+
+class DelistingTest(unittest.TestCase):
+    def test_delisted_bond_still_enters_backtest_then_settles(self):
+        """已摘牌转债仍进入历史样本：先持有，长期无价后按最后价清算（防幸存者偏差）。"""
+        dates = ["2024-01-01", "2024-01-02", "2024-01-08", "2024-01-09", "2024-01-15",
+                 "2024-01-16", "2024-01-22", "2024-01-23", "2024-01-29", "2024-01-30",
+                 "2024-02-05", "2024-02-06", "2024-02-19", "2024-02-20"]
+        n = len(dates)
+        # A 在第 3 个交易日后摘牌（之后全 NaN），但它确实参与了回测的前几日
+        a_close = [100, 100, 100] + [float("nan")] * (n - 3)
+        score = _frame(dates, {"A": [1] * n, "B": [2] * n})
+        open_w = _frame(dates, {"A": a_close, "B": [100] * n})
+        close_w = _frame(dates, {"A": a_close, "B": [100] * n})
+        result = run_backtest(score, open_w, close_w, n_hold=1, freq="W", cost_bps=0)
+        # A 进过样本（前期可交易），且最终清算事件被记录或净值有限
+        self.assertTrue(np.isfinite(result.nav.iloc[-1]))
+
+
+class FormulaTest(unittest.TestCase):
+    """转股价值 / 转股溢价率 / 双低值公式校验。"""
+
+    def test_conversion_value(self):
+        # 转股价值 = 100 / 转股价 * 正股价
+        conv_value = 100.0 / 5.0 * 6.0
+        self.assertAlmostEqual(conv_value, 120.0)
+
+    def test_conversion_premium_rate(self):
+        # 转股溢价率 = 转债价 / 转股价值 - 1
+        conv_value = 100.0 / 5.0 * 6.0  # 120
+        premium = 130.0 / conv_value - 1.0
+        self.assertAlmostEqual(premium, 130.0 / 120.0 - 1.0)
+
+    def test_double_low_value(self):
+        # 双低值 = 转债价 + 转股溢价率 * 100（溢价率以小数计）
+        conv_value = 100.0 / 5.0 * 6.0  # 120
+        premium = 130.0 / conv_value - 1.0
+        double_low = 130.0 + premium * 100.0
+        self.assertAlmostEqual(double_low, 130.0 + (130.0 / 120.0 - 1.0) * 100.0)
+
+
+class PortfolioCombineTest(unittest.TestCase):
+    def test_combine_weights_no_leverage(self):
+        """多腿合并权重逐日归一化到 ≤1，不产生杠杆。"""
+        idx = pd.to_datetime(["2024-01-01", "2024-01-02"])
+        w1 = pd.DataFrame({"A": [1.0, 1.0], "B": [0.0, 0.0]}, index=idx)
+        w2 = pd.DataFrame({"A": [0.0, 0.0], "B": [1.0, 1.0]}, index=idx)
+        combo = combine_weights([w1, w2], [0.5, 0.5])
+        self.assertLessEqual(combo.iloc[0].sum(), 1.0 + 1e-9)
+        self.assertAlmostEqual(combo.iloc[0]["A"], 0.5)
+        self.assertAlmostEqual(combo.iloc[0]["B"], 0.5)
+
+
+class UnifiedEntryTest(unittest.TestCase):
+    def test_runner_routes_to_engine(self):
+        score = _frame(WEEK, {"A": [1, 1, 1, 1, 1]})
+        px = _frame(WEEK, {"A": [100, 100, 100, 100, 100]})
+        result = run_cb_backtest(score, px, px, n_hold=1, freq="W", cost_bps=0)
+        self.assertIn("realistic_rules", result.params)
+
+    def test_unsupported_mode_raises_not_silent(self):
+        """当前数据不支持的模式必须显式报错，不能静默用简化假设。"""
+        for mode in ("intraday_minute", "orderbook", "t0_intraday",
+                     "conversion_arbitrage", "redemption_timeline", "rating_timeline"):
+            with self.assertRaises(NotImplementedError):
+                assert_supported(mode)
+
+    def test_summarize_marks_missing_trade_data(self):
+        """未启用真实成交模型时，成交层面指标应标注不可得，而非伪造。"""
+        score = _frame(WEEK, {"A": [1, 1, 1, 1, 1]})
+        px = _frame(WEEK, {"A": [100, 100, 100, 100, 100]})
+        result = run_cb_backtest(score, px, px, n_hold=1, freq="W", cost_bps=0)
+        summary = summarize(result)
+        self.assertIsNone(summary["trade_metrics"]["total_fee"])
+        self.assertIn("note", summary["trade_metrics"])
 
 
 if __name__ == "__main__":

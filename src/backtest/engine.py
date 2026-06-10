@@ -9,9 +9,21 @@
     调仓之间份额不变（买入持有，权重自然漂移），每日收盘算净值。
     停牌（当日无价）则保持持有不动；退市（长期无价）在调仓日按最后价清算。
 
-已知简化（v1 基线，阶段 3 再收紧）：
-    - 退市清算用最后有效收盘价，未建模退市当日的极端滑点
-    - 仅做最小静态过滤（价格为正、有双低分、次日有开盘价），风控过滤留到阶段 3
+真实成交模型（传入 rules 时启用，默认 None 时行为与历史基线完全一致）：
+    - 交易费用按 CBTradingRules 分项计（佣金/经手费/监管费；可转债免印花税）。
+    - 滑点：买入价上抬、卖出价下压 slippage_bps，作为真实现金漏损反映到净值。
+    - 成交量约束：传入 volume_wide 且配 volume_cap_pct 时，单券单日成交张数受限，
+      超出部分按部分成交处理，未成交原因记入 exec_log。
+    - 最小交易单位：传入 initial_capital 时按 min_lot（10 张/手）取整，不出现非法零碎数量。
+    - 停牌 / 涨跌停：当日无开盘价（停牌）或开盘触及涨跌停时，该券当日不可成交，记 exec_log。
+    交易规则全部来自 src/backtest/trading_rules.py，不在本文件硬编码永久规则。
+
+已知简化（详见 docs/engine_realism.md）：
+    - 只有日线，无分钟/tick/盘口，撮合按 t+1 开盘价 + 滑点近似，不做盘口队列。
+    - 退市清算用最后有效收盘价；若提供 last_trade_date 等信息则在 risk_log 标注，
+      未提供时按 STALE_DAYS 启发式清算并视为已知局限，不假装精确。
+    - 强赎/回售/转股套利的按公告日时间线、T+0 日内多次回转：当前数据不支持，
+      统一入口 runner.assert_supported 会显式报错，不静默用简化假设。
 """
 from __future__ import annotations
 
@@ -21,6 +33,7 @@ import numpy as np
 import pandas as pd
 
 from src.backtest.calendar import next_trading_day, rebalance_dates
+from src.backtest.trading_rules import CBTradingRules
 
 STALE_DAYS = 10  # 持仓超过这么多交易日没有新价，视为退市，调仓日清算
 
@@ -33,6 +46,12 @@ class BacktestResult:
     cost: pd.Series                     # 每个调仓日的交易成本 / 调仓前组合净值
     rebalances: list = field(default_factory=list)
     params: dict = field(default_factory=dict)
+    # ---- 真实成交模型产物（传 rules 时填充，否则为空，不影响 nav 口径）----
+    trades: list = field(default_factory=list)       # 成交流水：date/bond/side/shares/price/fee/slippage
+    cash_ledger: pd.Series = field(default_factory=lambda: pd.Series(dtype=float))  # 每个执行日收盘现金
+    exec_log: list = field(default_factory=list)     # 未成交/部分成交原因（停牌/涨跌停/容量）
+    risk_log: list = field(default_factory=list)     # 强赎临近、持有到最后交易日等风险告警
+    fees: pd.Series = field(default_factory=lambda: pd.Series(dtype=float))  # 每个执行日费用（含滑点）
 
 
 def run_backtest(
@@ -48,6 +67,12 @@ def run_backtest(
     buffer_mult: float = 1.0,
     cost_bps_wide: pd.DataFrame | None = None,
     target_weight_wide: pd.DataFrame | None = None,
+    rules: CBTradingRules | None = None,
+    volume_wide: pd.DataFrame | None = None,
+    limit_up_wide: pd.DataFrame | None = None,
+    limit_down_wide: pd.DataFrame | None = None,
+    initial_capital: float | None = None,
+    last_trade_date: dict | pd.Series | None = None,
 ) -> BacktestResult:
     """跑一次回测。三张 wide 表均为 date(index) × bond_code(columns)。
 
@@ -56,6 +81,11 @@ def run_backtest(
 
     target_weight_wide 传入时按逐券目标权重交易。若单日权重和小于 1，剩余部分保留现金；
     若权重和大于 1，则归一化到 100% 仓位，避免误传参数造成杠杆。
+
+    rules（CBTradingRules）传入时启用真实成交模型：分项费用、滑点、最小交易单位、
+    成交量约束、停牌/涨跌停不可成交。不传时退化为历史基线口径（cost_bps / cost_bps_wide），
+    保证既有脚本结果不变。volume_wide 为日成交量（张），limit_up/down_wide 为当日涨跌停价，
+    initial_capital 为初始资金（启用 min_lot 与成交量约束所必需）。
     """
     calendar = close_wide.index
     if start:
@@ -77,6 +107,12 @@ def run_backtest(
     if target_weight_wide is not None:
         target_weights = target_weight_wide.reindex(index=calendar, columns=close_wide.columns)
 
+    # 真实成交模型的可选输入，统一对齐到回测坐标
+    vol_w = volume_wide.reindex(index=calendar, columns=close_wide.columns) if volume_wide is not None else None
+    lim_up_w = limit_up_wide.reindex(index=calendar, columns=close_wide.columns) if limit_up_wide is not None else None
+    lim_dn_w = limit_down_wide.reindex(index=calendar, columns=close_wide.columns) if limit_down_wide is not None else None
+    ltd = _normalize_last_trade_date(last_trade_date)
+
     # 每只券最后一个有真实收盘价的日期，用于退市判断
     last_valid = raw_close.apply(lambda c: c.last_valid_index())
 
@@ -94,24 +130,30 @@ def run_backtest(
 
     nav_idx, nav_val = [], []
     hold_counts, turnovers, costs, rebs = {}, {}, {}, []
+    trades, exec_log, risk_log = [], [], []
+    cash_ledger, fee_ledger = {}, {}
 
     exec_set = set(exec_days)
     pos_to_day = {d: i for i, d in enumerate(calendar)}
 
-    # 分段：相邻调仓执行日之间份额不变，净值向量化计算
-    seg_bounds = exec_days + [calendar[-1] + pd.Timedelta(days=1)]
-    di = 0
     for d in calendar:
         if d in exec_set:
             sd = exec_map[d]
-            cash, shares, n_sel, turn, cost_pct = _rebalance(
+            ctx = _ExecContext(
+                rules=rules, vol_w=vol_w, lim_up_w=lim_up_w, lim_dn_w=lim_dn_w,
+                initial_capital=initial_capital, last_trade_date=ltd,
+                trades=trades, exec_log=exec_log, risk_log=risk_log,
+            )
+            cash, shares, n_sel, turn, cost_pct, fee_abs = _rebalance(
                 d, sd, shares, cash, open_px, close_ff, prev_close_ff, raw_close,
                 score, last_valid, n_hold, cost_rate, eligible_wide, calendar, pos_to_day,
-                buffer_mult, cost_rate_wide, target_weights,
+                buffer_mult, cost_rate_wide, target_weights, ctx,
             )
             hold_counts[d] = n_sel
             turnovers[d] = turn
             costs[d] = cost_pct
+            cash_ledger[d] = cash
+            fee_ledger[d] = fee_abs
             rebs.append(d)
         # 当日收盘净值
         px = close_ff.loc[d]
@@ -130,13 +172,44 @@ def run_backtest(
                 "buffer_mult": buffer_mult,
                 "dynamic_cost": cost_bps_wide is not None,
                 "custom_weights": target_weight_wide is not None,
+                "realistic_rules": rules is not None,
+                "volume_cap": rules.volume_cap_pct if rules is not None else None,
+                "initial_capital": initial_capital,
                 "start": str(nav.index[0].date()), "end": str(nav.index[-1].date())},
+        trades=trades,
+        cash_ledger=pd.Series(cash_ledger).sort_index(),
+        exec_log=exec_log,
+        risk_log=risk_log,
+        fees=pd.Series(fee_ledger).sort_index(),
     )
+
+
+@dataclass
+class _ExecContext:
+    """真实成交模型的逐次调仓上下文，集中传递可选输入与日志容器。"""
+    rules: CBTradingRules | None
+    vol_w: pd.DataFrame | None
+    lim_up_w: pd.DataFrame | None
+    lim_dn_w: pd.DataFrame | None
+    initial_capital: float | None
+    last_trade_date: dict
+    trades: list
+    exec_log: list
+    risk_log: list
+
+
+def _normalize_last_trade_date(ltd) -> dict:
+    if ltd is None:
+        return {}
+    if isinstance(ltd, pd.Series):
+        return {str(k): pd.Timestamp(v) for k, v in ltd.dropna().items()}
+    return {str(k): pd.Timestamp(v) for k, v in ltd.items() if v is not None}
 
 
 def _rebalance(d, sd, shares, cash, open_px, close_ff, prev_close_ff, raw_close, score,
                last_valid, n_hold, cost_rate, eligible_wide, calendar, pos_to_day,
-               buffer_mult=1.0, cost_rate_wide=None, target_weight_wide=None):
+               buffer_mult=1.0, cost_rate_wide=None, target_weight_wide=None,
+               ctx: _ExecContext | None = None):
     """在执行日 d 的开盘，把组合调成等权 top N（信号取自 sd 收盘）。"""
     o = open_px.loc[d]
     sc = score.loc[sd]
@@ -149,6 +222,10 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, prev_close_ff, raw_close,
         if lv is None or pos_to_day.get(lv, -1) < pos_d - STALE_DAYS:
             cash += float(shares[b] * close_ff.loc[d, b])
             shares[b] = 0.0
+            if ctx is not None:
+                ctx.risk_log.append({"date": str(d.date()), "bond": str(b),
+                                     "event": "delisting_settled",
+                                     "note": "长期无新价，按最后收盘价清算"})
 
     # 候选：次日有开盘价、有双低分、价格为正，再叠加可选的静态过滤
     tradable = o[o.notna() & (o > 0)].index
@@ -201,6 +278,9 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, prev_close_ff, raw_close,
     else:
         tgt_each = 0.0
 
+    rules = ctx.rules if ctx is not None else None
+    slip = (rules.slippage_bps / 1e4) if rules is not None else 0.0
+
     traded_value = 0.0
     cost = 0.0
     union = set(map(str, target)) | {b for b in shares[shares != 0].index if b in tradable_set}
@@ -208,7 +288,6 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, prev_close_ff, raw_close,
         op = o.get(b)
         if op is None or not np.isfinite(op) or op <= 0:
             continue  # 停牌：无法成交，保持持有
-        cur_val = shares[b] * op
         if target_weights is not None:
             weight_sum = sum(target_weights.values())
             scale = 1.0
@@ -219,21 +298,129 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, prev_close_ff, raw_close,
             tgt_val = port_val * float(target_weights.get(str(b), 0.0)) * scale
         else:
             tgt_val = tgt_each if b in set(map(str, target)) else 0.0
-        trade = tgt_val - cur_val
-        traded_value += abs(trade)
-        rate = cost_rate
-        if cost_rate_wide is not None:
-            dyn = cost_rate_wide.loc[d].get(b)
-            if dyn is not None and np.isfinite(dyn):
-                rate = float(dyn)
-        cost += abs(trade) * rate
-        cash -= trade
-        shares[b] = tgt_val / op
 
-    cash -= cost
+        cur_val = shares[b] * op
+        delta_value = tgt_val - cur_val          # 想交易的市值（按公平开盘价，含正负方向）
+        delta_shares = delta_value / op          # 想交易的份额（份额法坐标）
+
+        # --- 涨跌停 / 临停：开盘触及涨跌停则该方向不可成交 ---
+        if rules is not None and _blocked_by_limit(b, d, delta_shares, op, ctx):
+            ctx.exec_log.append({"date": str(d.date()), "bond": str(b),
+                                 "reason": "price_limit",
+                                 "intended_shares": float(delta_shares)})
+            continue
+
+        # --- 成交量约束：限制单券单日可成交份额，超出部分留作未成交 ---
+        if rules is not None:
+            delta_shares, capped = _apply_volume_cap(b, d, delta_shares, ctx)
+            if capped is not None:
+                ctx.exec_log.append({"date": str(d.date()), "bond": str(b),
+                                     "reason": "volume_cap_partial_fill",
+                                     "intended_shares": float(capped["intended"]),
+                                     "filled_shares": float(capped["filled"])})
+
+        # --- 最小交易单位：按 min_lot 取整（需要初始资金把份额换算成真实张数）---
+        if rules is not None:
+            delta_shares = _round_to_lot(delta_shares, op, rules, ctx.initial_capital)
+
+        if delta_shares == 0.0:
+            continue
+
+        # --- 滑点：买入抬价、卖出压价，作为真实现金漏损 ---
+        side = "buy" if delta_shares > 0 else "sell"
+        exec_px = op * (1 + slip) if side == "buy" else op * (1 - slip)
+        cash_flow = -delta_shares * exec_px       # 买入现金流出（负），卖出流入（正）
+        gross = abs(delta_shares) * op            # 公平成交额，用于计费
+        slip_cost = abs(delta_shares) * abs(exec_px - op)
+
+        # --- 费用：有 rules 用分项，否则退回历史固定/动态 bp 口径 ---
+        if rules is not None:
+            fee_parts = rules.fee_on(gross)
+            fee = sum(fee_parts.values())
+        else:
+            rate = cost_rate
+            if cost_rate_wide is not None:
+                dyn = cost_rate_wide.loc[d].get(b)
+                if dyn is not None and np.isfinite(dyn):
+                    rate = float(dyn)
+            fee = gross * rate
+
+        traded_value += gross
+        cost += fee + slip_cost
+        cash += cash_flow - fee
+        shares[b] = shares[b] + delta_shares
+
+        if ctx is not None and rules is not None:
+            ctx.trades.append({
+                "date": str(d.date()), "bond": str(b), "side": side,
+                "shares": float(delta_shares), "fair_price": float(op),
+                "exec_price": float(exec_px), "fee": float(fee),
+                "slippage_cost": float(slip_cost), "gross_value": float(gross),
+            })
+
+    # 强赎临近 / 持有到最后交易日告警（需提供 last_trade_date）
+    if ctx is not None and ctx.last_trade_date:
+        _flag_last_trade_risk(d, shares, ctx)
+
     turn = traded_value / port_val if port_val > 0 else 0.0
     cost_pct = cost / port_val if port_val > 0 else 0.0
-    return cash, shares, len(target), turn, cost_pct
+    return cash, shares, len(target), turn, cost_pct, cost
+
+
+def _blocked_by_limit(b, d, delta_shares, op, ctx: _ExecContext) -> bool:
+    """开盘价触及涨跌停时，对应方向不可成交：涨停封板买不到，跌停封板卖不掉。"""
+    if delta_shares > 0 and ctx.lim_up_w is not None:
+        up = ctx.lim_up_w.loc[d].get(b)
+        if up is not None and np.isfinite(up) and op >= up - 1e-9:
+            return True
+    if delta_shares < 0 and ctx.lim_dn_w is not None:
+        dn = ctx.lim_dn_w.loc[d].get(b)
+        if dn is not None and np.isfinite(dn) and op <= dn + 1e-9:
+            return True
+    return False
+
+
+def _apply_volume_cap(b, d, delta_shares, ctx: _ExecContext):
+    """限制单券单日成交份额 ≤ volume_cap_pct × 当日成交量。返回(实际份额, 部分成交信息或None)。"""
+    rules = ctx.rules
+    if rules is None or rules.volume_cap_pct is None or ctx.vol_w is None:
+        return delta_shares, None
+    if ctx.initial_capital is None:
+        return delta_shares, None  # 无初始资金无法把份额换算成真实张数，跳过该约束
+    vol = ctx.vol_w.loc[d].get(b)
+    if vol is None or not np.isfinite(vol) or vol <= 0:
+        return delta_shares, None
+    intended = delta_shares
+    intended_real = abs(delta_shares) * ctx.initial_capital   # 真实张数
+    cap_real = rules.volume_cap_pct * float(vol)              # 当日可成交张数上限
+    if intended_real <= cap_real:
+        return delta_shares, None
+    filled = np.sign(delta_shares) * cap_real / ctx.initial_capital
+    return filled, {"intended": intended, "filled": filled}
+
+
+def _round_to_lot(delta_shares, op, rules: CBTradingRules, initial_capital) -> float:
+    """按最小交易单位取整（向零取整，避免超买）。需要初始资金把份额换算成真实张数。"""
+    if rules.min_lot <= 1 or initial_capital is None:
+        return delta_shares
+    real = delta_shares * initial_capital                    # 真实张数（带符号）
+    lots = np.trunc(abs(real) / rules.min_lot)
+    real_adj = np.sign(real) * lots * rules.min_lot
+    return real_adj / initial_capital
+
+
+def _flag_last_trade_risk(d, shares, ctx: _ExecContext, warn_days: int = 10):
+    """持仓临近最后交易日时记录风险告警，避免持有到摘牌被动清算。"""
+    for b in shares[shares != 0].index:
+        ltd = ctx.last_trade_date.get(str(b))
+        if ltd is None:
+            continue
+        gap = (ltd - d).days
+        if 0 <= gap <= warn_days:
+            ctx.risk_log.append({"date": str(d.date()), "bond": str(b),
+                                 "event": "near_last_trade_date",
+                                 "last_trade_date": str(ltd.date()),
+                                 "days_left": int(gap)})
 
 
 def _pre_trade_prices(d, shares, open_px, prev_close_ff, close_ff) -> pd.Series:
