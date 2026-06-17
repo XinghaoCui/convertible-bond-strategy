@@ -116,7 +116,23 @@ def _choose_date(score: pd.DataFrame, close: pd.DataFrame, date: str | None) -> 
             raise ValueError(f"指定日期不在面板中：{date}")
         return d
     ok = score.notna().any(axis=1) & close.notna().any(axis=1)
-    return pd.Timestamp(score.index[ok][-1])
+    valid = score.index[ok]
+    if len(valid) == 0:
+        raise ValueError("面板中没有任何有效信号日")
+    # 横截面覆盖度护栏：个别新券或滞后券会让某交易日只有极少数券有数据
+    # （例如新券上市头几天独占面板），直接选这种稀疏日会清掉整组持仓换成
+    # 一两只券，产生假信号。要求信号日的有效券数不低于近期常态的 60%，
+    # 否则回退到最近一个覆盖完整的交易日。
+    counts = score.loc[valid].notna().sum(axis=1)
+    recent_norm = counts.tail(20).median()
+    threshold = recent_norm * 0.6 if pd.notna(recent_norm) else 0
+    full = counts.index[counts >= threshold]
+    chosen = full[-1] if len(full) else valid[-1]
+    if chosen != valid[-1]:
+        skipped = [str(d.date()) for d in valid[valid > chosen]]
+        print(f"[paper] 跳过覆盖不足的交易日 {skipped}（券数远低于近期常态），"
+              f"信号日回退到 {chosen.date()}")
+    return pd.Timestamp(chosen)
 
 
 def _latest_panel(signal_date: pd.Timestamp) -> pd.DataFrame:
