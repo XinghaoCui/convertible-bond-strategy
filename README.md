@@ -84,6 +84,10 @@ py -3.14 -B -m src.backtest.run_priority_optimizations
 py -3.14 -B -m src.backtest.run_drawdown_optimizations
 py -3.14 -B -m src.backtest.run_robustness
 py -3.14 -B -m src.backtest.run_practical_optimizations
+py -3.14 -B -m src.backtest.run_diagnosis              # 组合分散前提诊断（两腿相关性/分年归因）
+py -3.14 -B -m src.backtest.run_signal_lab             # 信号腿实验室（单腿表现+相关性矩阵）
+py -3.14 -B -m src.backtest.run_portfolio_combo        # 多腿组合验证（风险平价）
+py -3.14 -B -m src.backtest.run_rp_robustness          # RP_three 稳健性检验
 py -3.14 -B -m src.reports.build_charts
 py -3.14 -B -m src.paper_trading.run_daily --assume-paper-filled --update-positions
 py -3.14 -B -m src.paper_trading.weekly_report
@@ -257,6 +261,21 @@ layered_vol18_floor70 OOS：CAGR 11.88%，回撤 -17.90%，夏普 0.85
    聚宽对可转债报"开仓数量必须是100的整数倍"、疑似按股票撮合，正用 SECINFO 诊断标的识别情况。
 ```
 
+### 多腿组合策略 RP_three（2026-06-29 新增候选）
+
+针对"双低夏普已近天花板"的瓶颈，转向组合层研究，跑出一个经 OOS 与稳健性验证、全面优于双低的候选：
+
+```text
+RP_three = 风险平价(low_premium 进攻腿 + cb_lowvol 防守腿 + debt_floor 价值腿)
+  全样本夏普 0.82（双低 0.66），OOS 夏普 1.21（双低 0.71），OOS 回撤 -12.6%（双低 -15.3%）
+  50bp 成本下 OOS 仍有 1.06（双低 0.59），成本韧性更强
+  参数(N/buffer)与配比(±30%扰动 std 0.011)均不敏感
+```
+
+诚实边界：IS 段夏普仅 0.58、2018-2022 滚动窗口偏弱，OOS 优势部分受益于 2023+ 低溢价/低波 regime。
+因此作为与双低【并行】的候选进纸面盘，不无条件替换主策略。完整研究路径见 `docs/multi_leg_research.md`，
+策略代码 `src/strategy/multi_leg.py`。
+
 ## 图表
 
 ![第二层重点优化收益回撤散点](docs/assets/priority_risk_return_2026-06-09.png)
@@ -309,6 +328,7 @@ docs/priority_optimizations.md    第二层重点优化
 docs/drawdown_optimizations.md    收益/回撤优化
 docs/robustness.md                参数稳健性
 docs/practical_optimizations.md   实盘前执行可行性
+docs/multi_leg_research.md        多腿组合研究（RP_three：从双低瓶颈到风险平价组合）
 docs/charts.md                    图表索引
 docs/paper_trading.md             模拟盘环境
 docs/superpowers/specs/2026-06-24-strategy-dashboard-design.md  可视化仪表盘设计

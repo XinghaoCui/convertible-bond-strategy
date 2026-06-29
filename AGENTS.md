@@ -117,6 +117,9 @@ akshare      免费，先跑通全流程
 阶段 2  基线回测              已完成（无泄漏引擎 + 基线 + 参数扫描 + 基准对比）
 阶段 3  风险过滤器            已完成（逐个评估，发现多数过滤无效，仅到期+缓冲带有用）
 阶段 4  增强策略              已完成（小盘/zscore/择时均未通过样本外验证，基线稳健难超越）
+阶段 4C 多腿组合（2026-06-29）已完成（诊断→信号腿实验室→组合验证→稳健性，跑出 RP_three
+        风险平价组合：OOS 夏普 1.21 vs 双低 0.71、回撤 -12.6% vs -15.3%、50bp 韧性更好，
+        参数/配比均不敏感；作为与双低并行候选，因 IS 偏弱/regime 依赖不无条件替换）
 阶段 5  模拟盘与实盘准备      进行中（已完成执行成本压力测试、纸面信号、复盘闭环、每日入口、周报入口和聚宽外部模拟盘脚本；下一步在聚宽创建模拟交易并记录执行表现）
 ```
 
@@ -155,7 +158,47 @@ akshare      免费，先跑通全流程
 
 > 这一节是活的。每次开工读它确认接力点，收工按第 9 节回写。最近更新：2026-06-29。
 
-## 2026-06-29 仪表盘白屏 bug 修复 + 优化对比刷新到最新数据接力点（最新）
+## 2026-06-29 多腿组合策略 RP_three 研究接力点（最新）
+
+```text
+背景：用户指出双低策略表现不好（夏普低、回撤高），要求"所有方向都试、最严谨贴近实战"。
+转向组合层研究，四步走（脚本均可一行复现，全走真实引擎、IS≤2022/OOS≥2023、20/50bp）：
+
+  1. run_diagnosis 诊断：验证"组合分散"前提。
+     - 双低 vs 债底相关性 0.91（偏高）→ 两腿吃同一 beta，分散增量有限，原 A 方向降级。
+     - 意外：债底防御腿(低 bond_price/bond_floor)单因子 OOS 夏普 0.92 > 双低 0.69。
+  2. run_signal_lab 信号腿实验室：8 条腿单测 + 相关性矩阵。
+     - low_premium 纯低溢价 OOS 夏普 1.13 最强但回撤 -31.5%（进攻腿）。
+     - cb_lowvol 转债低波 OOS 回撤仅 -6.8%、夏普 0.99（防守腿）。
+     - 关键：low_premium 与 cb_lowvol 相关性 0.71，进攻+防守互补，才是真分散机会。
+  3. run_portfolio_combo 组合验证：topn_weights+combine_weights 合成逐日目标权重走引擎一次
+     （守铁律不做净值事后混合）；风险平价配比用 IS 段波动倒数估、固定全程，OOS 真样本外。
+     - RP_three = 风险平价(low_premium+cb_lowvol+debt_floor)：全样本 0.82/OOS 1.21/回撤-12.6%，
+       50bp OOS 1.06，全面优于双低(0.66/0.71/-15.3%/0.59)。加动量腿反而变差，剔除。
+  4. run_rp_robustness 稳健性：16 个 N×buffer 组合 OOS 夏普全 [1.0,1.23]；±30% 配比扰动
+     OOS 夏普 std 仅 0.011；分年几乎每年不输双低；滚动 3 年窗口近年走强(2024-26: 1.43)。
+
+成果沉淀（不只研究脚本）：
+  - src/strategy/multi_leg.py：RP_three 正式策略模块（leg_signals/risk_parity_coeffs/
+    build_rp_three_weights），含完整研究注释和诚实边界。
+  - tests/test_multi_leg.py：5 个单测（风险平价配比/IS无前视/权重合法）。全套 40→45 全过。
+  - docs/multi_leg_research.md：完整研究记录（对外）。
+  - 4 个研究脚本 run_diagnosis/run_signal_lab/run_portfolio_combo/run_rp_robustness。
+
+诚实边界（必须随策略一起讲，不许藏）：
+  - IS 段夏普仅 0.58、2018-2022 滚动窗口偏弱(0.2~0.6)，OOS 高夏普部分吃 2023+ 低溢价/低波 regime。
+  - 作为与双低【并行】的候选进纸面盘，不无条件替换主策略。
+  - low_premium 单腿回撤 -31%，组合靠 cb_lowvol 防守压回撤；若低波因子失效，回撤控制会退化。
+
+下一步优先级：
+  1. 把 RP_three 接进纸面盘（generate_signals 增加该策略），与 baseline_buffer/
+     layered_vol18_floor70 并行跟踪真实信号与执行。
+  2. 仪表盘加 RP_three 净值/回撤对比（dashboard collect_optimizations 可纳入）。
+  3. 聚宽侧 SECINFO 诊断（见下一条接力点，只能用户操作）。
+  4. 若继续研究：cb_lowvol 防守腿的稳健性（不同波动窗口）、low_premium 回撤的尾部风险刻画。
+```
+
+## 2026-06-29 仪表盘白屏 bug 修复 + 优化对比刷新到最新数据接力点
 
 ```text
 本轮处理 06-24 收尾留下的两个待办（见下方 06-24 接力点的"下一步优先级 0"），均已修复并验证。
@@ -917,6 +960,10 @@ python -m src.backtest.run_priority_optimizations # 第二层重点优化实验
 python -m src.backtest.run_drawdown_optimizations # 第三层收益/回撤优化实验
 python -m src.backtest.run_robustness # MA降仓/波动目标参数稳健性检查
 python -m src.backtest.run_practical_optimizations # 实盘前执行可行性统一实验
+python -m src.backtest.run_diagnosis # 组合分散前提诊断（两腿相关性/分年归因）
+python -m src.backtest.run_signal_lab # 信号腿实验室（8 条腿单测 + 相关性矩阵）
+python -m src.backtest.run_portfolio_combo # 多腿组合验证（风险平价 RP_three）
+python -m src.backtest.run_rp_robustness # RP_three 稳健性检验（参数/配比/分年/滚动）
 python -m src.reports.build_charts # 生成 docs/assets 下的可提交图表
 python -m src.paper_trading.generate_signals --strategy baseline_buffer # 模拟盘主策略信号
 python -m src.paper_trading.generate_signals --strategy layered_vol18_floor70 # 模拟盘回撤控制候选信号
