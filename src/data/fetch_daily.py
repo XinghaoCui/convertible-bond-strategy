@@ -84,7 +84,7 @@ def _fetch_loop(kind, codes, fetcher, refresh, fresh_floor):
     return ok, skipped, failed
 
 
-def _source_freshness_floor(targets: pd.DataFrame, probe_n: int = 8) -> tuple[str, bool]:
+def _source_freshness_floor(targets: pd.DataFrame, probe_n: int = 12) -> tuple[str, bool]:
     """增量新鲜度下限：探测数据源真实最新交易日，本地没到这天的才重抓。
 
     旧逻辑用固定的"今天-7天"做下限：一旦数据源滞后几天，本地最后日期会持续
@@ -92,10 +92,19 @@ def _source_freshness_floor(targets: pd.DataFrame, probe_n: int = 8) -> tuple[st
     改为探测若干只活跃券，取它们日线的最大日期当下限——既保留增量续传省时，
     又能在数据源出新数据时自动补齐。探测全失败再回退到旧的 7 天窗口。
 
+    探测券必须按成交额挑，不能按双低分挑（2026-06-24 的教训）：双低分最低的券
+    高度集中在退市/强赎/停牌/低流动性区，这些券数据源给的"最新日期"本就偏旧
+    （可能停在几个月前），用它们探测会把 floor 错误地拽到很旧的日期，导致所有
+    活跃券被误判"已够新"而跳过真实新数据。按成交额降序挑最活跃的券，它们的
+    日线几乎一定更新到数据源真实最新交易日。
+
     返回 (floor, probed)：probed=True 表示 floor 来自探测成功（即真实全市场
     最新交易日，可用作裁剪上限）；probed=False 表示回退窗口，不可当真实最新日。
     """
-    codes = targets["bond_code"].dropna().astype(str).head(probe_n).tolist()
+    probe_df = targets.copy()
+    if "amount" in probe_df.columns and probe_df["amount"].notna().any():
+        probe_df = probe_df.sort_values("amount", ascending=False, na_position="last")
+    codes = probe_df["bond_code"].dropna().astype(str).head(probe_n).tolist()
     latest: pd.Timestamp | None = None
     for code in codes:
         try:

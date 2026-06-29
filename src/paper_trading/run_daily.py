@@ -135,6 +135,39 @@ def _plot_daily(rows: list[dict], out_dir: Path) -> dict[str, Path]:
     return charts
 
 
+def _pnl_summary(rows: list[dict]) -> str:
+    """P&L 摘要（纸面盯市估算，非真实成交）：各策略最近持仓区间收益 + 累计盯市净值。
+
+    用 src.paper_trading.pnl 的纯函数；数据不足时优雅退化为说明文字，不抛错。
+    """
+    try:
+        from src.paper_trading import pnl
+    except ImportError:
+        return ""
+    lines = ["## P&L (paper mark-to-market, not real fills)"]
+    any_row = False
+    for r in rows:
+        strat = r["strategy"]
+        periods = pnl.holding_period_pnl(strat)
+        nav_res = pnl.paper_nav(strat)
+        parts = []
+        if periods:
+            last = periods[-1]
+            parts.append(f'最近区间 {last["start"]}→{last["end"]} 组合收益 '
+                         f'{last["portfolio_return_pct"]:.2f}%')
+        if nav_res is not None and len(nav_res["nav"]):
+            nav = nav_res["nav"]
+            cum = (nav.iloc[-1] / nav.iloc[0] - 1.0) * 100
+            parts.append(f'累计盯市净值 {nav.iloc[-1] / nav.iloc[0]:.4f}（{cum:+.2f}%）')
+        if parts:
+            any_row = True
+            lines.append(f"- **{strat}**：" + "，".join(parts))
+    if not any_row:
+        lines.append("- 暂无足够数据计算（需至少两个信号日）。")
+    lines.append("")
+    return "\n".join(lines)
+
+
 def _render_summary(rows: list[dict], charts: dict[str, Path], skip_review: bool,
                     assume_paper_filled: bool, update_positions: bool) -> str:
     df = pd.DataFrame(rows)
@@ -154,6 +187,8 @@ def _render_summary(rows: list[dict], charts: dict[str, Path], skip_review: bool
     lines.append("## 策略汇总")
     lines.append(display.to_markdown(index=False))
     lines.append("")
+
+    lines.append(_pnl_summary(rows))
 
     lines.append("## 输出文件")
     for r in rows:

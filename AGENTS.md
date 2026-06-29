@@ -153,9 +153,133 @@ akshare      免费，先跑通全流程
 
 ## 7. 当前状态
 
-> 这一节是活的。每次开工读它确认接力点，收工按第 9 节回写。最近更新：2026-06-17。
+> 这一节是活的。每次开工读它确认接力点，收工按第 9 节回写。最近更新：2026-06-29。
 
-## 2026-06-17 信号日覆盖度护栏 + 新券稀疏日假信号修复接力点（最新）
+## 2026-06-29 仪表盘白屏 bug 修复 + 优化对比刷新到最新数据接力点（最新）
+
+```text
+本轮处理 06-24 收尾留下的两个待办（见下方 06-24 接力点的"下一步优先级 0"），均已修复并验证。
+
+待办 a（仪表盘白屏 bug）已修：
+  根因：dashboard.py 的 run() 用字符串切片 js.find("<script") 抽 plotly.js 内嵌库，
+    to_html(include_plotlyjs=True) 产出多段 script，切片只截到第一段（约 170KB），
+    截不全约 3.5MB 的库本体 → 浏览器里 Plotly 未定义 → 白屏。
+  修法：抽出纯函数 embed_plotlyjs(body)，改用官方 plotly.offline.get_plotlyjs() 取完整库源码
+    整段嵌入 <head>，不再做脆弱字符串切片。本机 plotly 6.8.0，pio 无 get_plotlyjs，
+    用 plotly.offline.get_plotlyjs() 替代。
+  验证（这次按教训真渲染，不只 grep 字符串）：
+    - 重新生成的 HTML 从 306KB 涨到约 5.15MB（库本体真嵌进去了）。
+    - 库本体特征齐全：plotly.js v / Plotly.register / mapbox（这些只有完整库才有，调用文本里没有）。
+    - 用 Edge headless（--headless=new --screenshot）真渲染并读图实测：净值/回撤/分年/散点/
+      Paper NAV/Holding-Period P&L/持仓权重全部画出，不再白屏。
+      注意 file:// URL 要用 Windows 路径 C:/... 且空格编码成 %20，否则 Edge 报"未找到文件"白屏。
+    - 新增回归测试 tests/test_dashboard.py::TestEmbedPlotlyjs：锁"库本体 >1MB + 含 Plotly.register
+      + 注入在 </head> 前"，防止再退回脆弱切片。
+
+待办 b（仪表盘策略不是最新版）已修：
+  原因：散点图读 reports/drawdown_optimizations_*.json，最新只到 06-10。
+  修法：重跑 py -3.14 -B -m src.backtest.run_drawdown_optimizations，
+    产出 drawdown_optimizations_2026-06-29.json（数据截至 06-24，运行于 06-29，20 个变体）。
+    collect_optimizations 走 sorted(glob)[-1] 自动读到这份最新 JSON，散点图已是最新。
+  注：JSON 文件名用的是运行日期（06-29），不是数据日期（06-24），目前靠"最新文件即最新数据"约定，
+    暂未在文件名或图里显式标数据日期；若以后跨日重跑易混淆，可让 collect_optimizations 标注数据日期。
+
+本轮已完成：
+  - src/reports/dashboard.py：新增 embed_plotlyjs() 纯函数，run() 改调它；删除字符串切片逻辑。
+  - tests/test_dashboard.py：8→9，新增 TestEmbedPlotlyjs 回归测试。全套单测 39→40 全过。
+  - 重跑 run_drawdown_optimizations 出 06-29 JSON；重新生成 reports/dashboard_2026-06-29.html。
+
+下一步优先级（接 06-24，待办 a/b 已清，剩下的仍有效）：
+  0'. 【策略本身待改进（用户反馈）】夏普偏低、回撤偏高，仍未动。
+     - 战略判断不变：单一双低信号夏普近天花板，下次研究方向是组合层正交分散
+       （双低 + 低相关腿如偏债 carry/YTM、下修 sleeve）或更强回撤控制，而非继续抠单信号。
+     - 纪律：一次只动一个变量，先看样本外。
+  1. 聚宽侧（最高优先、只能用户操作）：复制 platforms/joinquant/baseline_buffer.py 短回测，贴回日志。
+  2. 数据侧：例行 py -3.14 -B -m src.data.fetch_daily，再 build_panel / build_double_low /
+     coverage_audit / run_daily（探测偏差已修，增量自动跟到真实最新日）。
+  3. 可视化：积累 2~4 周真实纸面成交后，给仪表盘补换手/滑点趋势图（spec ⑥⑦）。
+  4. 各 run_* 脚本可逐步改调 runner.run_cb_backtest 统一门面。
+```
+
+## 2026-06-24 探测偏差 bug 修复 + 数据推进到 06-24 + 可视化仪表盘接力点
+
+```text
+本轮两件大事：(1) 揪出并修掉 fetch_daily 探测样本偏差 bug，把数据真正推进到 06-24；
+(2) 新增 Plotly 交互式可视化仪表盘。
+
+【重要纠错】本轮先得出一个错误结论，后被用户质疑推翻，记录全过程以儆效尤：
+  错误结论：曾判断"数据源最新交易日仍停在 06-09，06-12 后全是新券领先尾日，护栏拦截属正常"，
+    并据此写了 4 份文档（已全部修正）。
+  推翻经过：用户质疑"探测只基于 8 只券，若那 8 只恰是落后券，结论就错"。直接联网核查证实：
+    数据源真实最新交易日是 2026-06-24，主流活跃券（128136/113627/123151/111017）全有 06-24 数据。
+  根因（与 06-10 同类、但姿势不同）：fetch_daily._source_freshness_floor 探测的是
+    "双低分最低的前 8 只券"。双低分最低 = 低价低溢价，高度集中在退市/强赎/停牌/低流动性区
+    （128044 停 2024-08、113575 停 2026-04、127033 停 2025-09、404xxx 无法映射），
+    这些券数据源给的"最新日期"本就偏旧，把 floor 钉死在 06-09 → 所有活跃券被误判"已够新"
+    → 06-10~06-24 真实数据根本没去抓 → 本地横截面每天看似只有 1 只新券，实为"我们没抓"。
+  教训升级：06-17 写"先看横截面券数"还不够，因为横截面稀疏本身就是 fetch bug 的产物（循环论证）。
+    真正的护栏是"探测新鲜度必须用成交额最高的活跃券，绝不能用双低分排序的券"。
+
+本轮已完成：
+  - 修 src/data/fetch_daily.py：_source_freshness_floor 改为按 amount（成交额）降序挑探测券，
+    probe_n 8→12，并注释记录 06-24 教训。修复后 fetch 探测到真实最新日 2026-06-24。
+  - 全量重抓：转债成功 328 / 跳过 1 / 失败 8，正股成功 331 / 失败 3（失败均为已知退市券/无历史新券）。
+  - 重建 build_panel / build_double_low / coverage_audit，数据全部推进到 2026-06-24。
+  - 推进纸面盘到 06-24（run_daily --assume-paper-filled --update-positions）：
+    baseline_buffer 7买/7卖/13持有，计划换手 70%，目标仓位 100%（缓冲带生效，真实信号非假信号）；
+    layered_vol18_floor70 7买/12卖，计划换手 137%，目标仓位 93%。
+  - 新增可视化仪表盘（设计/计划见 docs/superpowers/specs|plans/2026-06-24-*）：
+    * src/reports/dashboard.py：一条命令 py -3.14 -B -m src.reports.dashboard
+      生成 reports/dashboard_<日期>.html（Plotly 交互式单页，离线自包含，可悬停/缩放/开关曲线）。
+    * src/reports/fonts.py：系统中文字体探测注册，供 build_charts 等旧脚本复用。
+    * 8 张图：净值曲线、回撤水位、分年收益、策略风险收益散点、两套策略持仓权重，
+      以及纸面盘 P&L 两图（Paper NAV 盯市净值 + Holding-Period P&L 分区间盈亏，英文标签）。
+    * 数据流：回测实时调 runner.run_cb_backtest 拿净值，优化读 JSON 缓存，模拟盘读 data/paper csv。
+    * 任一数据缺失显示"暂无数据"占位不崩。
+    * build_charts.py 已调 fonts.setup_chinese_font() 并把关键英文标题改中文。
+  - 新增纸面盘盈亏（P&L）：src/paper_trading/pnl.py，盈亏逻辑独立于展示、纯函数可测。
+    * 口径A holding_period_pnl：相邻信号日区间组合收益 + 每只券贡献排名（买入持有）。
+    * 口径B paper_nav：纸面权重喂 runner.run_cb_backtest 连续盯市出净值（走引擎，不自己累乘）。
+    * 展示：仪表盘 Paper NAV + Holding-Period P&L 两图；run_daily 日报新增 P&L 摘要行。
+    * 诚实边界：纸面盘无真实成交（计划价成交/滑点恒0），P&L 为盯市估算，标注 paper mark-to-market, not real fills。
+    * 当前数字（06-09→06-24 区间，盯市）：baseline_buffer -3.03%，layered_vol18_floor70 -0.60%，累计盯市净值 -0.34%。
+  - tests/test_dashboard.py 8 个 + tests/test_pnl.py 5 个；全套单测 26→39 全过。
+
+数据口径（2026-06-24 审计，真实）：
+  - 全域快照 1019 只，当前可交易 337 只。
+  - 转债日线 334 只 / 274001 行，最新 2026-06-24（距今 0 自然日），信号日当天 307 只券有数据。
+  - 正股日线 336 只 / 580206 行，最新 2026-06-24。
+  - 历史双低面板 323 只 / 263299 行，2018-09-04 ~ 2026-06-24，主口径溢价率/债底 98.46%、双低分 100%。
+  - 覆盖率：转债日线 329/337（97.63%），正股 334/337（99.11%），双低面板 323/337（95.85%）。
+  - 06-09~06-24 每个交易日横截面 307~317 只券，已恢复正常（不再是稀疏 1 只）。
+
+下一步优先级：
+  0. 【本轮新发现的两个待办，下次开工先处理】→ 均已于 2026-06-29 修复，见本节顶部最新接力点。
+     a. 仪表盘显示 bug（用户实测打开 HTML 白屏无图）：【已修 2026-06-29】
+        - 根因已查实：run() 里用字符串切片 js.find("<script") 抽取 plotly.js 内嵌库，
+          没把完整库本体截进 HTML（最大单个 script 仅 170KB，而 plotly.js 库本体约 3.5MB）。
+          浏览器调用 Plotly.newPlot 时 Plotly 对象不存在 → 白屏。
+        - 我之前的校验 'Plotly' in html 是假阳性（匹配到 Plotly.newPlot 文本，非库本体），
+          没真正验证图能渲染——验证不到位，教训。
+        - 修法方向：改用 pio.to_html(..., include_plotlyjs="cdn") 或 "inline" 的官方机制，
+          或把 plotly.js 完整文件读出来整段嵌入，别用脆弱的字符串切片。修完必须在浏览器实测看到图，
+          不能只 grep 字符串。
+        b. 仪表盘策略不是最新版：优化对比散点读的是 reports/drawdown_optimizations_2026-06-10.json
+          （06-10 旧 JSON，该优化实验这轮没重跑）。修法：重跑 run_drawdown_optimizations 出 06-24 新 JSON，
+          或让 collect_optimizations 明确标注数据日期、避免误读为最新。【已修 2026-06-29：重跑出 06-29 JSON】
+  0'. 【策略本身待改进（用户反馈）】当前策略夏普偏低、回撤偏高。
+     - 现状基线（裸双低 N=20 周 10bp）夏普约 0.82、回撤约 -20%；主策略 baseline_buffer 动态滑点夏普约 0.64。
+     - 战略判断（见本文件末"战略判断"节）：单一双低信号夏普已近天花板，靠信号微调难再提升。
+       下次研究方向应是组合层正交分散（双低 + 低相关腿）或更强的回撤控制，而非继续抠单信号。
+     - 注意纪律：一次只动一个变量，先看样本外，别追样本内漂亮曲线。
+  1. 聚宽侧（最高优先、只能用户操作）：复制 platforms/joinquant/baseline_buffer.py 短回测，贴回日志。
+  2. 数据侧：以后每日 py -3.14 -B -m src.data.fetch_daily（探测偏差已修，增量会自动跟到真实最新日），
+     再 build_panel / build_double_low / coverage_audit / run_daily。
+  3. 可视化：积累 2~4 周真实纸面成交后，给仪表盘补换手/滑点趋势图（spec ⑥⑦，本轮先留占位）。
+  4. 各 run_* 脚本可逐步改调 runner.run_cb_backtest 统一门面。
+```
+
+## 2026-06-17 信号日覆盖度护栏 + 新券稀疏日假信号修复接力点
 
 ```text
 本轮起因：例行增量更新数据后，纸面盘信号日从 06-09 跳到 06-16，两套策略都

@@ -1,0 +1,344 @@
+"""可转债策略可视化仪表盘：一条命令生成自包含 Plotly 单页 HTML。
+
+用法（仓库根）：
+    py -3.14 -B -m src.reports.dashboard
+产出 reports/dashboard_<日期>.html，双击用浏览器打开。
+
+设计见 docs/superpowers/specs/2026-06-24-strategy-dashboard-design.md。
+任一数据源缺失只降级该区块为"暂无数据"占位，不让整页崩。
+
+数据流（只读不重算原则）：
+    回测净值/回撤/分年   实时调 runner.run_cb_backtest（主策略 baseline_buffer）
+    多策略风险收益对比   读 reports/drawdown_optimizations_*.json 缓存
+    模拟盘持仓           读 data/paper/<信号日>/<策略>/orders.csv
+"""
+from __future__ import annotations
+
+import datetime as dt
+import glob
+import json
+import os
+
+import pandas as pd
+import plotly.graph_objects as go
+import plotly.io as pio
+
+from src.config import DATA_DIR, REPORTS_DIR, ensure_dirs
+
+_PLACEHOLDER = '<div class="placeholder">暂无数据：{reason}</div>'
+_PAPER_STRATEGIES = ["baseline_buffer", "layered_vol18_floor70"]
+
+
+# ---------------------------------------------------------------------------
+# 采集层：三类数据分而治之
+# ---------------------------------------------------------------------------
+
+def collect_backtest() -> dict | None:
+    """实时跑主策略 baseline_buffer（双低+到期过滤+缓冲带x2），返回净值/基准/指标。
+
+    净值序列在引擎里算出，老脚本画完图即丢弃、JSON 里没有；这里直接调引擎门面
+    拿 result.nav，自然得到净值曲线数据，且不污染既有脚本。面板缺失返回 None。
+    """
+    try:
+        from src.backtest.benchmark import load_cbond_index
+        from src.backtest.loader import aligned_wides
+        from src.backtest.metrics import compute_metrics
+        from src.backtest.runner import run_cb_backtest
+        from src.strategy.filters import build_filter_masks, combine
+        from src.strategy.signals import make_score
+
+        score, open_w, close_w = aligned_wides()
+    except (FileNotFoundError, ImportError):
+        return None
+    raw = make_score("raw").reindex(index=score.index, columns=score.columns)
+    eligible = combine(build_filter_masks(raw), ["maturity"])
+    result = run_cb_backtest(raw, open_w, close_w, n_hold=20, freq="W",
+                             cost_bps=10.0, eligible_wide=eligible, buffer_mult=2.0)
+    bench = load_cbond_index()
+    metrics = compute_metrics(result.nav, result.turnover, bench)
+    bench_aligned = None
+    if bench is not None:
+        bench_aligned = bench.reindex(result.nav.index).ffill().dropna()
+    return {"nav": result.nav, "benchmark": bench_aligned, "metrics": metrics}
+
+
+def collect_optimizations() -> list | None:
+    """读最新一份 drawdown_optimizations JSON，提取各变体收益/回撤/夏普。无则 None。"""
+    paths = sorted(glob.glob(str(REPORTS_DIR / "drawdown_optimizations_*.json")))
+    if not paths:
+        return None
+    try:
+        data = json.loads(open(paths[-1], encoding="utf-8").read())
+    except (OSError, json.JSONDecodeError):
+        return None
+    out = []
+    for v in data.get("variants", []):
+        m = v.get("cost_20", {}).get("full")
+        if not m:
+            continue
+        out.append({"label": v.get("label", "?"),
+                    "cagr": float(m["cagr_pct"]),
+                    "mdd": abs(float(m["max_drawdown_pct"])),
+                    "sharpe": float(m["sharpe"])})
+    return out or None
+
+
+def collect_paper() -> dict:
+    """读最新信号日各策略的持仓权重，并附 P&L（口径 A 区间盈亏 + 口径 B 盯市净值）。
+
+    无产物返回空 dict（不抛错）。P&L 用 src.paper_trading.pnl 的纯函数计算。
+    """
+    paper_dir = DATA_DIR / "paper"
+    if not paper_dir.exists():
+        return {}
+    day_dirs = sorted(d for d in glob.glob(str(paper_dir / "2*")) if os.path.isdir(d))
+    if not day_dirs:
+        return {}
+    latest = day_dirs[-1]
+    signal_date = os.path.basename(latest)
+    out: dict = {"signal_date": signal_date, "holdings": {}, "nav": {}, "periods": {}}
+    try:
+        from src.paper_trading import pnl
+    except ImportError:
+        pnl = None
+    for strat in _PAPER_STRATEGIES:
+        orders = os.path.join(latest, strat, "orders.csv")
+        if not os.path.exists(orders):
+            continue
+        try:
+            df = pd.read_csv(orders, dtype={"bond_code": str})
+        except OSError:
+            continue
+        if "target_weight" not in df.columns:
+            continue
+        held = df[pd.to_numeric(df["target_weight"], errors="coerce") > 0].copy()
+        if len(held):
+            held = held.sort_values("target_weight", ascending=False)
+            keep = [c for c in ["bond_code", "bond_name", "target_weight"] if c in held.columns]
+            out["holdings"][strat] = held[keep]
+        if pnl is not None:
+            nav_res = pnl.paper_nav(strat)
+            if nav_res is not None:
+                out["nav"][strat] = nav_res["nav"]
+            periods = pnl.holding_period_pnl(strat)
+            if periods:
+                out["periods"][strat] = periods
+    return out if out["holdings"] else {}
+
+
+# ---------------------------------------------------------------------------
+# 绘图层：每类数据 → 一个 Plotly Figure（全中文标签）
+# ---------------------------------------------------------------------------
+
+def _nav_figure(nav: pd.Series, benchmark: pd.Series | None) -> go.Figure:
+    fig = go.Figure()
+    base = nav / nav.iloc[0]
+    fig.add_trace(go.Scatter(x=base.index, y=base.values, name="双低主策略", mode="lines"))
+    if benchmark is not None and len(benchmark):
+        b = benchmark / benchmark.iloc[0]
+        fig.add_trace(go.Scatter(x=b.index, y=b.values, name="中证转债指数", mode="lines"))
+    fig.update_layout(title="净值曲线（起点=1.0）", xaxis_title="日期",
+                      yaxis_title="净值", hovermode="x unified")
+    return fig
+
+
+def _drawdown_figure(nav: pd.Series) -> go.Figure:
+    base = nav / nav.iloc[0]
+    dd = (base / base.cummax() - 1.0) * 100
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=dd.index, y=dd.values, name="回撤", fill="tozeroy",
+                             line=dict(color="#dc2626")))
+    fig.update_layout(title="回撤水位图", xaxis_title="日期", yaxis_title="回撤 %")
+    return fig
+
+
+def _year_figure(by_year_pct: dict) -> go.Figure:
+    years = list(by_year_pct.keys())
+    vals = [float(by_year_pct[y]) for y in years]
+    fig = go.Figure(go.Bar(x=years, y=vals, marker_color="#2563eb"))
+    fig.update_layout(title="分年收益", xaxis_title="年份", yaxis_title="收益 %")
+    return fig
+
+
+def _scatter_figure(variants: list) -> go.Figure:
+    fig = go.Figure(go.Scatter(
+        x=[v["mdd"] for v in variants],
+        y=[v["cagr"] for v in variants],
+        mode="markers+text",
+        text=[v["label"] for v in variants],
+        textposition="top center",
+        marker=dict(size=12, color=[v["sharpe"] for v in variants],
+                    colorscale="Viridis", showscale=True, colorbar=dict(title="夏普")),
+        hovertemplate="%{text}<br>回撤 %{x:.1f}%<br>CAGR %{y:.1f}%<extra></extra>",
+    ))
+    fig.update_layout(title="策略风险收益对比（20bp）",
+                      xaxis_title="最大回撤 %（越低越好）",
+                      yaxis_title="CAGR %（越高越好）")
+    return fig
+
+
+def _holdings_figure(strat: str, held: pd.DataFrame) -> go.Figure:
+    name_col = held["bond_name"].fillna("").astype(str) if "bond_name" in held.columns else ""
+    labels = held["bond_code"].astype(str) + " " + name_col
+    fig = go.Figure(go.Bar(
+        x=labels, y=pd.to_numeric(held["target_weight"], errors="coerce") * 100,
+        marker_color="#16a34a",
+        hovertemplate="%{x}<br>权重 %{y:.2f}%<extra></extra>"))
+    fig.update_layout(title=f"{strat} 持仓权重", xaxis_title="转债", yaxis_title="权重 %")
+    return fig
+
+
+def _paper_nav_figure(nav_by_strat: dict) -> go.Figure:
+    """口径 B：纸面盯市净值曲线（英文标签，per 用户偏好）。"""
+    fig = go.Figure()
+    for strat, nav in nav_by_strat.items():
+        base = nav / nav.iloc[0]
+        fig.add_trace(go.Scatter(x=base.index, y=base.values, name=strat, mode="lines"))
+    fig.update_layout(title="Paper NAV (mark-to-market, not real fills)",
+                      xaxis_title="Date", yaxis_title="NAV (start=1.0)",
+                      hovermode="x unified")
+    return fig
+
+
+def _period_pnl_figure(periods_by_strat: dict) -> go.Figure:
+    """口径 A：分持仓区间组合收益柱状（英文标签）。"""
+    fig = go.Figure()
+    for strat, periods in periods_by_strat.items():
+        labels = [f'{p["start"]}→{p["end"]}' for p in periods]
+        vals = [p["portfolio_return_pct"] for p in periods]
+        fig.add_trace(go.Bar(name=strat, x=labels, y=vals,
+                             hovertemplate="%{x}<br>%{y:.2f}%<extra></extra>"))
+    fig.update_layout(title="Holding-Period P&L (paper mark-to-market)",
+                      xaxis_title="Holding period", yaxis_title="Return %",
+                      barmode="group")
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# 区块拼装层：数据缺失返回占位，不让整页崩
+# ---------------------------------------------------------------------------
+
+def _placeholder(reason: str) -> str:
+    return _PLACEHOLDER.format(reason=reason)
+
+
+def _fig_div(fig: go.Figure) -> str:
+    return pio.to_html(fig, include_plotlyjs=False, full_html=False)
+
+
+def _backtest_section_html(backtest: dict | None) -> str:
+    if not backtest:
+        return _placeholder("回测数据不可用（引擎未跑通或面板缺失）")
+    m = backtest["metrics"]
+    cards = (f'<div class="cards">CAGR {m.get("cagr_pct")}% ｜ '
+             f'最大回撤 {m.get("max_drawdown_pct")}% ｜ 夏普 {m.get("sharpe")} ｜ '
+             f'年化换手 {m.get("annual_turnover_pct")}%</div>')
+    divs = [
+        _fig_div(_nav_figure(backtest["nav"], backtest.get("benchmark"))),
+        _fig_div(_drawdown_figure(backtest["nav"])),
+        _fig_div(_year_figure(m.get("by_year_pct", {}))),
+    ]
+    return cards + "\n".join(divs)
+
+
+def _optimization_section_html(optimization: list | None) -> str:
+    if not optimization:
+        return _placeholder("优化对比数据不可用（reports 下无 *_optimizations_*.json）")
+    return _fig_div(_scatter_figure(optimization))
+
+
+def _paper_section_html(paper: dict | None) -> str:
+    if not paper:
+        return _placeholder("模拟盘数据不可用（data/paper 下无信号产物）")
+    parts = [f'<div class="cards">最新信号日：{paper.get("signal_date", "?")} '
+             f'｜ P&L 为纸面盯市估算，非真实成交（paper mark-to-market, not real fills）</div>']
+    nav_by_strat = paper.get("nav", {})
+    if nav_by_strat:
+        parts.append(_fig_div(_paper_nav_figure(nav_by_strat)))
+    periods_by_strat = paper.get("periods", {})
+    if periods_by_strat:
+        parts.append(_fig_div(_period_pnl_figure(periods_by_strat)))
+    for strat, held in paper.get("holdings", {}).items():
+        parts.append(_fig_div(_holdings_figure(strat, held)))
+    return "\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# 单页组装与入口
+# ---------------------------------------------------------------------------
+
+_PAGE_TEMPLATE = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>可转债策略仪表盘</title>
+<style>
+ body {{ font-family: "Microsoft YaHei", SimHei, sans-serif; margin: 24px; background:#fafafa; color:#222; }}
+ h1 {{ font-size: 22px; }}
+ h2 {{ font-size: 17px; border-left: 4px solid #2563eb; padding-left: 8px; margin-top: 28px; }}
+ .meta {{ color:#666; font-size: 13px; margin-bottom: 16px; }}
+ .cards {{ background:#eef2ff; padding:10px 14px; border-radius:6px; margin:8px 0; font-size:14px; }}
+ .placeholder {{ color:#999; padding: 24px; background:#f0f0f0; border-radius:6px; }}
+</style>
+</head>
+<body>
+<h1>可转债策略仪表盘</h1>
+<div class="meta">数据截至 {data_date} ｜ 生成于 {today}</div>
+<h2>回测：净值、回撤与分年收益</h2>
+{backtest}
+<h2>策略风险收益对比</h2>
+{optimization}
+<h2>模拟盘：持仓</h2>
+{paper}
+</body>
+</html>"""
+
+
+def assemble_html(backtest: dict | None, optimization: list | None,
+                  paper: dict | None, data_date: str) -> str:
+    today = dt.date.today().isoformat()
+    return _PAGE_TEMPLATE.format(
+        data_date=data_date,
+        today=today,
+        backtest=_backtest_section_html(backtest),
+        optimization=_optimization_section_html(optimization),
+        paper=_paper_section_html(paper),
+    )
+
+
+def embed_plotlyjs(body: str) -> str:
+    """把 plotly.js 完整库本体整段内嵌到 <head>，使整页离线自包含。
+
+    用官方 plotly.offline.get_plotlyjs() 取完整库源码整段嵌入；不要用字符串切片抽 <script>——
+    to_html(include_plotlyjs=True) 会产出多段 script，切片只截到第一段（约 170KB），
+    截不全约 3.5MB 的库本体，浏览器里 Plotly 对象不存在直接白屏（2026-06-24 踩过）。
+    """
+    from plotly.offline import get_plotlyjs
+
+    plotlyjs = get_plotlyjs()
+    return body.replace(
+        "</head>",
+        f'<script type="text/javascript">{plotlyjs}</script>\n</head>',
+        1,
+    )
+
+
+def run() -> str:
+    """生成仪表盘 HTML，返回文件路径。"""
+    ensure_dirs()
+    backtest = collect_backtest()
+    optimization = collect_optimizations()
+    paper = collect_paper()
+    data_date = "未知"
+    if backtest and len(backtest["nav"]):
+        data_date = str(backtest["nav"].index.max().date())
+    body = embed_plotlyjs(assemble_html(backtest, optimization, paper, data_date))
+    today = dt.date.today().isoformat()
+    path = REPORTS_DIR / f"dashboard_{today}.html"
+    path.write_text(body, encoding="utf-8")
+    print(f"[dashboard] 已生成：{path}")
+    return str(path)
+
+
+if __name__ == "__main__":
+    run()

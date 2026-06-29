@@ -1,0 +1,95 @@
+"""仪表盘可测核心的单元测试：字体回退、数据缺失降级、HTML 组装。
+
+绘图本身（Plotly figure 的视觉）不在单测覆盖范围；这里锁定的是"数据缺失不崩"
+"HTML 含预期区块""字体探测失败能回退"这些可断言的契约。
+"""
+from __future__ import annotations
+
+import unittest
+
+import pandas as pd
+
+from src.reports import dashboard, fonts
+
+
+class TestFonts(unittest.TestCase):
+    def test_find_returns_name_or_none(self):
+        # 不假设具体字体（不同机器不同），只要求返回 str 或 None，绝不抛错
+        result = fonts.find_chinese_font()
+        self.assertTrue(result is None or isinstance(result, str))
+
+    def test_setup_does_not_raise(self):
+        # 注册字体不应抛错，返回选中字体名或 None
+        result = fonts.setup_chinese_font()
+        self.assertTrue(result is None or isinstance(result, str))
+
+
+class TestSectionMissingData(unittest.TestCase):
+    """每个区块在数据缺失时应返回占位 HTML，而不是抛错。"""
+
+    def test_backtest_section_handles_none(self):
+        html = dashboard._backtest_section_html(None)
+        self.assertIn("暂无数据", html)
+
+    def test_paper_section_handles_empty(self):
+        html = dashboard._paper_section_html({})
+        self.assertIn("暂无数据", html)
+
+    def test_optimization_section_handles_none(self):
+        html = dashboard._optimization_section_html(None)
+        self.assertIn("暂无数据", html)
+
+
+class TestAssembleHtml(unittest.TestCase):
+    def test_assemble_contains_expected_blocks(self):
+        # 即使三类数据全空，也要生成结构完整、含中文区块标题的 HTML
+        html = dashboard.assemble_html(
+            backtest=None, optimization=None, paper={}, data_date="2026-06-24"
+        )
+        self.assertIn("可转债策略", html)
+        self.assertIn("净值", html)
+        self.assertIn("模拟盘", html)
+        self.assertIn("2026-06-24", html)
+        # 自包含：内嵌 plotly.js，不依赖外网
+        self.assertIn("<html", html.lower())
+
+    def test_assemble_is_string(self):
+        html = dashboard.assemble_html(
+            backtest=None, optimization=None, paper={}, data_date="2026-06-24"
+        )
+        self.assertIsInstance(html, str)
+        self.assertGreater(len(html), 0)
+
+
+class TestNavFigure(unittest.TestCase):
+    def test_nav_figure_from_series(self):
+        # 给一段净值序列，应能产出一个 plotly Figure（有 data trace）
+        idx = pd.date_range("2024-01-01", periods=10, freq="D")
+        nav = pd.Series(range(100, 110), index=idx, dtype=float)
+        fig = dashboard._nav_figure(nav, benchmark=None)
+        self.assertGreaterEqual(len(fig.data), 1)
+
+
+class TestEmbedPlotlyjs(unittest.TestCase):
+    """锁住"plotly.js 库本体必须完整嵌入"契约（2026-06-24 白屏 bug 回归防护）。
+
+    旧实现用 js.find("<script") 字符串切片抽库，只截到第一段约 170KB，
+    截不全约 3.5MB 的库本体，浏览器里 Plotly 未定义直接白屏。这里断言库本体特征
+    都在，不是只匹配到调用文本 Plotly.newPlot（那是当时假阳性的来源）。
+    """
+
+    def test_library_body_fully_embedded(self):
+        body = "<html><head></head><body></body></html>"
+        out = dashboard.embed_plotlyjs(body)
+        # 1. 体量：完整库本体 > 1MB，切片版只有约 170KB
+        self.assertGreater(len(out), 1_000_000)
+        # 2. 库本体独有的内部标识，调用文本里不会出现
+        self.assertIn("Plotly.register", out)
+        self.assertIn("plotly.js v", out)
+        # 3. 确实注入到 <head> 内（在 </head> 之前）
+        self.assertIn("</head>", out)
+        self.assertLess(out.index("Plotly.register"), out.index("</head>"))
+
+
+if __name__ == "__main__":
+    unittest.main()
