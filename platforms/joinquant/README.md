@@ -146,8 +146,10 @@ py -3.14 -B -m src.paper_trading.weekly_report
 1. 聚宽版第一版没有完全复刻本地的到期>=1年过滤。
 2. 聚宽可转债数据口径可能与东财/集思录不同，双低排名会有差异。
 3. 聚宽模拟撮合不是券商真实盘口，仍不是实盘。
-4. 聚宽脚本按等权目标下单，还没有加入整数手、最小交易单位和手工撤单复盘。
+4. 可转债走独立 bond 子账户（set_subportfolios，本金全在 bond 账户），按 10 张一手取整下单；
+   尚未加入手工撤单复盘。
 5. 50bp滑点是保守近似，不是逐券动态滑点。
+6. 默认 bond 子账户 pindex=1；若平台版本不支持会回退单账户（pindex=0）并打 warn。
 ```
 
 ## 判断是否继续用聚宽
@@ -232,4 +234,33 @@ final_candidates>20 但没有 ORDER_BUY：交易函数、交易时间或模拟�
 
 下一步：复制 baseline_buffer.py 重测 2026-05-01~06-05，确认 09:35 出现 ORDER_BUY、
   14:55 OBSERVE 的 cb_positions > 0、账户不再全现金。
+```
+
+## 2026-06-29 续：去掉假停牌后又撞到"被当股票撮合"
+
+```text
+进展：去掉 is_paused 硬跳过后，ORDER_BUY 真的发出来了。但每只券紧接着连撞两条：
+  "开仓数量必须是100的整数倍，调整为 0" → 下单数量被砍成 0
+  "下单失败，证券(xxx)今日停牌: StockOrder..." → 0 股空单被拒（个别报"未上市或已退市"）
+  结果还是全现金。
+
+根因（StockOrder 类名是铁证）：聚宽默认是股票账户，可转债打到股票账户会被当股票撮合——
+  要求 100 股整数倍（可转债真实是 10 张一手）、误报 StockOrder 停牌。我们按 10 张算出的
+  40/50 张被股票规则砍成 0。而且 10万÷20只=每只5000元，连 100 张一手（约1.2万）都买不起，
+  就算改 100 整数倍也照样取整成 0——这本身就说明"被当股票"了，不是仓位问题。
+  停牌依旧是假的：akshare 已证实这些券当天巨量成交。
+
+修复（聚宽官方机制）：initialize 用 set_subportfolios 配两个子账户
+  [SubPortfolioConfig(cash=0, type='stock'), SubPortfolioConfig(cash=本金, type='bond')]，
+  本金全给 bond 账户（本策略只交易可转债）。新增 bond_account(context) 辅助统一取 bond 子账户，
+  下单 order_target(..., pindex=g.bond_pindex)，持仓/估值/换手/observe 全部改读 bond 子账户。
+  债券账户按 10 张一手撮合，不再要求 100 整数倍。配置失败时回退单账户（pindex=0）并打 warn，
+  不静默全现金。
+
+诚实边界：这是聚宽平台脚本，本地只做了语法检查，无法运行 set_subportfolios/order_target。
+  能否真建仓必须在聚宽端实测——这步只能用户做。
+
+下一步：复制最新 baseline_buffer.py 重测 2026-05-01~06-05，确认日志出现
+  SUBPORTFOLIOS stock=0 bond=100000、ORDER_BUY 后无"100整数倍/停牌"报错、
+  14:55 OBSERVE 的 cb_positions 接近 20、账户不再全现金。
 ```

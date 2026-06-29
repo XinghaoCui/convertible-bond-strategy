@@ -31,6 +31,24 @@ def initialize(context):
     safe_set_option("avoid_future_data", True)
     safe_set_option("use_real_price", True)
 
+    # 聚宽默认是股票账户，可转债打到股票账户会被当股票撮合（要求 100 整数倍、误报 StockOrder
+    # "今日停牌"），实测 20 只目标券全被砍成 0 股拒单。必须显式配一个 type='bond' 的债券子账户，
+    # 下单/估值都走它（pindex=BOND_PINDEX），债券账户才按 10 张一手撮合。本金全给 bond 账户，
+    # 因为本策略只交易可转债、不碰股票。
+    g.bond_pindex = 1
+    try:
+        starting_cash = context.portfolio.starting_cash
+        set_subportfolios([
+            SubPortfolioConfig(cash=0, type="stock"),
+            SubPortfolioConfig(cash=starting_cash, type="bond"),
+        ])
+        log.info("SUBPORTFOLIOS stock=0 bond=%.2f pindex=%d" % (starting_cash, g.bond_pindex))
+    except Exception as exc:
+        # 万一平台版本不支持 bond 子账户，退回单账户（pindex=0），至少不在 initialize 崩；
+        # 此时下单仍可能撞 100 整数倍问题，靠日志暴露而不是静默全现金。
+        g.bond_pindex = 0
+        log.warn("set_subportfolios skipped, fallback to single account: %s" % exc)
+
     try:
         set_benchmark("000832.XSHG")
     except Exception as exc:
@@ -62,6 +80,21 @@ def safe_set_option(name, value):
         set_option(name, value)
     except Exception as exc:
         log.warn("set_option %s skipped: %s" % (name, exc))
+
+
+def bond_account(context):
+    """返回交易可转债用的账户：优先 bond 子账户，配置失败时回退到主组合。
+
+    下单/持仓/估值都从这里取，保证和 g.bond_pindex 指向同一个账户。
+    """
+    pindex = getattr(g, "bond_pindex", 0)
+    try:
+        subs = getattr(context, "subportfolios", None)
+        if subs is not None and len(subs) > pindex:
+            return subs[pindex]
+    except Exception:  # noqa: BLE001
+        pass
+    return context.portfolio
 
 
 def prepare_targets(context):
@@ -379,21 +412,23 @@ def normalize_price_frame(px, batch):
 def rebalance(context):
     if not g.should_trade or not g.target_weights:
         return
-    total_value = context.portfolio.total_value
+    account = bond_account(context)
+    pindex = getattr(g, "bond_pindex", 0)
+    total_value = account.total_value
     targets = set(g.target_weights)
 
     # Sell: anything held that is no longer a target. order_target(.,0) closes the
     # full position regardless of lot rounding, so this side is safe.
-    for security in list(context.portfolio.positions.keys()):
+    for security in list(account.positions.keys()):
         if security not in targets and is_cb_security(security):
             cur_value = position_value(context, security)
             if cur_value >= g.min_order_value:
                 log.info("ORDER_SELL %s target=0 current_value=%.2f" % (security, cur_value))
-                order_target(security, 0)
+                order_target(security, 0, pindex=pindex)
 
     # Buy: convertible bonds trade in lots of 10. order_target_value rounds to 100
     # units and silently floors small orders to 0 ("调整为 0"), so size the lot
-    # ourselves from price and place an explicit share order.
+    # ourselves from price and place an explicit share order on the bond sub-account.
     for security, weight in sorted(g.target_weights.items()):
         target_value = total_value * weight
         cur_value = position_value(context, security)
@@ -417,7 +452,7 @@ def rebalance(context):
             continue
         log.info("ORDER_BUY %s target_weight=%.2f%% target_value=%.2f price=%.3f shares=%d" %
                  (security, weight * 100, target_value, price, target_shares))
-        order_target(security, target_shares)
+        order_target(security, target_shares, pindex=pindex)
     g.should_trade = False
 
 
@@ -463,9 +498,10 @@ def live_price(security):
 
 
 def observe(context):
-    total_value = context.portfolio.total_value
+    account = bond_account(context)
+    total_value = account.total_value
     positions = []
-    for security, pos in context.portfolio.positions.items():
+    for security, pos in account.positions.items():
         if not is_cb_security(security):
             continue
         value = position_value(context, security)
@@ -479,14 +515,15 @@ def observe(context):
         })
     positions = sorted(positions, key=lambda x: x["weight_pct"], reverse=True)
     log.info("OBSERVE total_value=%.2f cash=%.2f cb_positions=%d positions=%s" %
-             (context.portfolio.total_value, context.portfolio.available_cash,
+             (account.total_value, account.available_cash,
               len(positions), positions[:30]))
-    record(cb_count=len(positions), cash_pct=context.portfolio.available_cash / total_value if total_value else 0.0)
+    record(cb_count=len(positions), cash_pct=account.available_cash / total_value if total_value else 0.0)
 
 
 def after_trading_end(context):
+    account = bond_account(context)
     log.info("END total_value=%.2f cash=%.2f last_target_count=%d" %
-             (context.portfolio.total_value, context.portfolio.available_cash, len(g.last_target)))
+             (account.total_value, account.available_cash, len(g.last_target)))
 
 
 def clean_number_series(s):
@@ -559,17 +596,18 @@ def is_weekly_rebalance_day(today, signal_date):
 
 def current_cb_positions(context):
     out = set()
-    for security, pos in context.portfolio.positions.items():
+    for security, pos in bond_account(context).positions.items():
         if is_cb_security(security) and getattr(pos, "total_amount", 0) > 0:
             out.add(security)
     return out
 
 
 def estimate_turnover(context, target_weights):
-    total_value = context.portfolio.total_value
+    account = bond_account(context)
+    total_value = account.total_value
     if total_value <= 0:
         return 0.0
-    securities = set(target_weights) | set(context.portfolio.positions.keys())
+    securities = set(target_weights) | set(account.positions.keys())
     turnover = 0.0
     for security in securities:
         if not is_cb_security(security):
@@ -582,7 +620,7 @@ def position_value(context, security):
     # JoinQuant's positions.get(missing_key) returns an empty Position AND logs a
     # compat warning, flooding the log. Check membership first so we only touch
     # keys that genuinely exist.
-    positions = context.portfolio.positions
+    positions = bond_account(context).positions
     if security not in positions:
         return 0.0
     pos = positions[security]
