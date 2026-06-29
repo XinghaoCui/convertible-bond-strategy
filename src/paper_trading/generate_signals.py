@@ -4,6 +4,7 @@
     python -m src.paper_trading.generate_signals --strategy baseline_buffer
     python -m src.paper_trading.generate_signals --strategy layered_ma60
     python -m src.paper_trading.generate_signals --strategy layered_vol18_floor70
+    python -m src.paper_trading.generate_signals --strategy rp_three
     python -m src.paper_trading.generate_signals --strategy baseline_buffer --fresh-start
 
 当前只输出纸面信号，不连接券商、不真实下单。
@@ -77,6 +78,27 @@ def run(strategy: str = "baseline_buffer", capital: float = 100_000.0, date: str
         target = target * exposure
         cash_weight = max(0.0, 1.0 - float(target.sum()))
         strategy_note = "三层组合 + 层内缓冲 + 波动目标18%/底仓70%，当前优化后回撤控制候选。"
+    elif strategy == "rp_three":
+        from src.strategy.multi_leg import (RP_THREE_DEFAULT_COEFFS, build_rp_three_weights,
+                                            leg_signals)
+        legs = leg_signals(raw_score.index, raw_score.columns, close_wide)
+        # RP_three 的 low_premium/debt_floor 腿依赖 premium_em_pct/bond_floor 字段，
+        # 这两个字段来自东财价值序列、更新滞后于价格面板约半个月（实测 06-05 起归零）。
+        # 若沿用基于 double_low 覆盖度选出的 signal_date（价格充足但 premium 近乎全空），
+        # 两条腿会塌缩到极少数券、产生单券超配假信号（实测 06-24 单券权重 64%）。
+        # 故 RP_three 改用一道字段覆盖度护栏，回退到 premium/floor 也充足覆盖的最近交易日。
+        rp_date = _rp_three_signal_date(legs["low_premium"], signal_date)
+        if rp_date != signal_date:
+            print(f"[paper] rp_three 依赖的 premium/floor 字段在 {signal_date.date()} 覆盖不足，"
+                  f"信号日回退到 {rp_date.date()}")
+            signal_date = rp_date
+            panel = _latest_panel(signal_date)
+        weights = build_rp_three_weights(legs, eligible, coeffs=list(RP_THREE_DEFAULT_COEFFS),
+                                         n_hold=20, buffer_mult=2.0)
+        target = _target_from_weights(weights, signal_date)
+        cash_weight = max(0.0, 1.0 - float(target.sum()))
+        strategy_note = ("风险平价(low_premium 进攻 + cb_lowvol 防守 + debt_floor 价值)，"
+                         "2026-06-29 组合候选，OOS 优于双低但 IS 偏弱/有 regime 依赖，与双低并行跟踪。")
     else:
         raise ValueError(f"未知策略：{strategy}")
 
@@ -133,6 +155,22 @@ def _choose_date(score: pd.DataFrame, close: pd.DataFrame, date: str | None) -> 
         print(f"[paper] 跳过覆盖不足的交易日 {skipped}（券数远低于近期常态），"
               f"信号日回退到 {chosen.date()}")
     return pd.Timestamp(chosen)
+
+
+def _rp_three_signal_date(premium_wide: pd.DataFrame, prefer: pd.Timestamp) -> pd.Timestamp:
+    """RP_three 专属信号日：要求 premium/floor 字段覆盖充足的最近交易日（不晚于 prefer）。
+
+    premium_em_pct/bond_floor 来自东财价值序列、更新滞后于价格面板，最新尾部常近乎全空。
+    用 ≤prefer 范围内、覆盖度达近期常态 60% 的最近交易日，避免两条腿塌缩成个别券。
+    """
+    cov = premium_wide.notna().sum(axis=1)
+    cov = cov[cov.index <= prefer]
+    if len(cov) == 0:
+        return prefer
+    recent_norm = cov[cov > 0].tail(40).median()
+    threshold = recent_norm * 0.6 if pd.notna(recent_norm) and recent_norm > 0 else 1
+    good = cov.index[cov >= threshold]
+    return pd.Timestamp(good[-1]) if len(good) else prefer
 
 
 def _latest_panel(signal_date: pd.Timestamp) -> pd.DataFrame:
@@ -349,7 +387,7 @@ def _write_summary(path: Path, strategy: str, note: str, signal_date: pd.Timesta
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--strategy", default="baseline_buffer",
-                        choices=["baseline_buffer", "layered_ma60", "layered_vol18_floor70"])
+                        choices=["baseline_buffer", "layered_ma60", "layered_vol18_floor70", "rp_three"])
     parser.add_argument("--capital", default=100_000.0, type=float)
     parser.add_argument("--date", default=None)
     parser.add_argument("--fresh-start", action="store_true",

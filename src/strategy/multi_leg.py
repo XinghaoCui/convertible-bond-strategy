@@ -26,6 +26,11 @@ from src.strategy.signals import _panel, _wide
 RP_THREE_LEGS = ("low_premium", "cb_lowvol", "debt_floor")
 IS_END = "2022-12-30"
 
+# 固化的风险平价配比（来自 run_portfolio_combo 实测的 IS 段波动倒数，按 RP_THREE_LEGS 顺序）。
+# 稳健性已证明配比极不敏感（±30% 扰动 OOS 夏普 std 仅 0.011，等权亦可），故纸面盘等
+# 在线场景直接用此固定配比，无需每次重跑各腿回测估配比。研究/回测仍可用 risk_parity_coeffs 现算。
+RP_THREE_DEFAULT_COEFFS = (0.289, 0.354, 0.357)
+
 
 def leg_signals(index: pd.Index, columns: pd.Index, close_wide: pd.DataFrame) -> dict:
     """构造候选信号腿（date×bond_code，越小越优），对齐到给定 index/columns。
@@ -65,7 +70,7 @@ def risk_parity_coeffs(leg_navs: dict, names=RP_THREE_LEGS) -> list:
 def build_rp_three_weights(
     leg_sigs: dict,
     eligible_wide: pd.DataFrame | None,
-    leg_navs: dict,
+    leg_navs: dict | None = None,
     *,
     n_hold: int = 20,
     buffer_mult: float = 2.0,
@@ -74,10 +79,13 @@ def build_rp_three_weights(
     """构造 RP_three 逐日目标权重表（喂引擎执行一次，不做净值事后混合）。
 
     leg_sigs   : leg_signals() 的输出
-    leg_navs   : 各腿单独净值（用于估风险平价配比；可由 caller 预先跑出）
-    coeffs     : 显式配比（按 RP_THREE_LEGS 顺序）；None 则用风险平价
+    leg_navs   : 各腿单独净值（仅在 coeffs=None 时用于估风险平价配比）；
+                 在线/纸面盘可省略并传 coeffs=RP_THREE_DEFAULT_COEFFS。
+    coeffs     : 显式配比（按 RP_THREE_LEGS 顺序）；None 则用 leg_navs 现算风险平价
     """
     if coeffs is None:
+        if leg_navs is None:
+            raise ValueError("coeffs=None 时必须提供 leg_navs 以估算风险平价配比")
         coeffs = risk_parity_coeffs(leg_navs, RP_THREE_LEGS)
     weights = [topn_weights(leg_sigs[name], eligible_wide, n_hold, buffer_mult)
                for name in RP_THREE_LEGS]

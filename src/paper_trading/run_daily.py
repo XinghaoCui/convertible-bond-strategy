@@ -22,7 +22,7 @@ from src.config import REPORTS_DIR, ensure_dirs
 from src.paper_trading import generate_signals, review_daily
 from src.paper_trading.generate_signals import PAPER_DIR
 
-DEFAULT_STRATEGIES = ("baseline_buffer", "layered_vol18_floor70")
+DEFAULT_STRATEGIES = ("baseline_buffer", "layered_vol18_floor70", "rp_three")
 
 
 def run(strategies: list[str] | None = None, capital: float = 100_000.0,
