@@ -144,6 +144,8 @@ py -3.14 -B -m unittest discover -s tests
 交互    悬停看数值、框选缩放、图例点击开关曲线
 数据流  回测实时调 runner.run_cb_backtest，优化读 reports JSON 缓存，模拟盘读 data/paper csv
 降级    任一数据缺失显示"暂无数据"占位，不让整页崩
+自包含  embed_plotlyjs() 用官方 plotly.offline.get_plotlyjs() 把完整库本体整段内嵌 <head>，
+        断网也能打开（不依赖 CDN）；TestEmbedPlotlyjs 锁住库本体完整嵌入，防止退回脆弱字符串切片
 字体    src/reports/fonts.py 注册系统中文字体，build_charts 的 matplotlib 图也已中文化
 ```
 
