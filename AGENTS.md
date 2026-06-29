@@ -195,6 +195,13 @@ akshare      免费，先跑通全流程
        （双低 + 低相关腿如偏债 carry/YTM、下修 sleeve）或更强回撤控制，而非继续抠单信号。
      - 纪律：一次只动一个变量，先看样本外。
   1. 聚宽侧（最高优先、只能用户操作）：复制 platforms/joinquant/baseline_buffer.py 短回测，贴回日志。
+     【2026-06-29 进展】候选池已跑通（final_candidates=310/target_count=20，TOP10/TARGET 正确），
+       但 09:35 下单时 20 只目标券全被 SKIP_PAUSED 假停牌拦截、仍全现金。
+       根因：is_paused 用聚宽回测的 get_current_data().paused，可转债该字段不可靠、系统性误报停牌
+       （akshare 核验 2026-05-06 这些券成交量数百万至千万张、根本没停牌）。
+       已修：rebalance 移除 is_paused 硬跳过、降级为仅记 PAUSED_FLAG 日志，真停牌由下游
+       SKIP_NO_PRICE/SKIP_TINY 兜底。下次让用户重测 2026-05-01~06-05，确认出现 ORDER_BUY、
+       OBSERVE 的 cb_positions > 0、账户不再全现金。
   2. 数据侧：例行 py -3.14 -B -m src.data.fetch_daily，再 build_panel / build_double_low /
      coverage_audit / run_daily（探测偏差已修，增量自动跟到真实最新日）。
   3. 可视化：积累 2~4 周真实纸面成交后，给仪表盘补换手/滑点趋势图（spec ⑥⑦）。

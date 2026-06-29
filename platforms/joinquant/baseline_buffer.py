@@ -399,9 +399,13 @@ def rebalance(context):
         cur_value = position_value(context, security)
         if abs(target_value - cur_value) < g.min_order_value:
             continue
+        # 不再用 get_current_data().paused 硬跳过：聚宽回测里可转债的 paused 字段不可靠，
+        # 会对正常交易的活跃券系统性误报停牌（实测 2026-05-06 三房/闻泰/旺能/新港等 20 只
+        # 目标券全被误判 paused=True，但 akshare 行情显示当天成交量数百万至千万张、根本没停牌），
+        # 一旦硬跳过会导致整组目标券被拦、账户一直全现金。真停牌的券由下游两道真护栏兜底：
+        # 拿不到价 -> SKIP_NO_PRICE，下单量不足一手 -> SKIP_TINY；order_target 对真停牌券本就不会成交。
         if is_paused(security):
-            log.info("SKIP_PAUSED %s target_weight=%.2f%%" % (security, weight * 100))
-            continue
+            log.info("PAUSED_FLAG %s（聚宽 paused 标记，仅记录不跳过）" % security)
         price = live_price(security)
         if price is None or price <= 0:
             log.warn("SKIP_NO_PRICE %s" % security)
@@ -427,7 +431,11 @@ def _round_lot(shares, lot_size):
 
 
 def is_paused(security):
-    """True if the security is suspended on the execution day (skip ordering)."""
+    """读取聚宽 paused 标记，仅供诊断记录用，不再用于硬跳过下单。
+
+    聚宽回测里可转债的 paused 字段不可靠（对正常交易券系统性误报 True），所以
+    rebalance 里只 log 不拦单，真停牌由 live_price/_round_lot/order_target 兜底。
+    """
     try:
         cd = get_current_data()
         info = cd[security]

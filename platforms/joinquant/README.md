@@ -209,5 +209,27 @@ close_notna=0（旧症状）：get_price 对可转债返回全 nan，已改用 b
 PRICE_TABLE 未出现：候选价格表名都不匹配，把 BOND_TABLES 那行发回来确认真实表名。
 PRICE_TABLE 出现但 close_notna=0：表对列不对，把 BOND_TABLE price_like_columns 发回来。
 raw_merge_rows=0：转股表 security 与价格表 security 对不上。
-final_candidates>20 但没有 ORDER_BUY：交易函数、交易时间或模拟盘权限问题。
+final_candidates>20 但没有 ORDER_BUY：交易函数、交易时间或模拟盘权限问题；
+  也可能是被 SKIP_PAUSED 全拦（2026-06-29 已修，见下）。
+```
+
+## 2026-06-29 候选池跑通后撞到假停牌全拦
+
+```text
+进展：候选池终于跑通——日志出现 final_candidates=310、target_count=20、TOP10/TARGET 都正确。
+  困扰多轮的 close 全 nan / merged_candidates=0 已解决。
+
+新症状：09:35 下单时 20 只目标券全部 SKIP_PAUSED（判为停牌）被跳过，账户仍全现金。
+
+根因：rebalance 用 is_paused()（即 get_current_data()[security].paused）做下单前停牌护栏。
+  聚宽回测里可转债的 paused 字段不可靠，会对正常交易券系统性误报 True。
+  源头核验（akshare 真实行情）：2026-05-06 三房110092/闻泰110081/旺能128141/新港111013
+  全部正常交易，成交量 200万~1845万张，根本没停牌。20 只一天全停牌本就不可能。
+
+修复：移除 rebalance 里的 is_paused 硬跳过，降级为只打 PAUSED_FLAG 日志不拦单。
+  真停牌的券由下游两道真护栏兜底：拿不到价 -> SKIP_NO_PRICE，下单量不足一手 -> SKIP_TINY，
+  且 order_target 对真停牌券本就不会成交。is_paused 函数保留但仅供诊断。
+
+下一步：复制 baseline_buffer.py 重测 2026-05-01~06-05，确认 09:35 出现 ORDER_BUY、
+  14:55 OBSERVE 的 cb_positions > 0、账户不再全现金。
 ```
