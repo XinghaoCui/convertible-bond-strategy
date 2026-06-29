@@ -253,7 +253,8 @@ layered_vol18_floor70 OOS：CAGR 11.88%，回撤 -17.90%，夏普 0.85
 2. 主策略低换手、规则简单，适合做模拟盘主线。
 3. layered_vol18_floor70 风险收益更好，但规则更复杂，需要观察真实换手和滑点。
 4. 动态滑点只是成交额 proxy，不能替代真实成交记录。
-5. 聚宽外部模拟盘仍处平台字段兼容和建仓验证阶段。
+5. 聚宽外部模拟盘候选池已跑通（final_candidates=310/target_count=20），当前卡在下单环节：
+   聚宽对可转债报"开仓数量必须是100的整数倍"、疑似按股票撮合，正用 SECINFO 诊断标的识别情况。
 ```
 
 ## 图表
@@ -294,7 +295,7 @@ platforms/joinquant/baseline_buffer_v5.py    历史调试版
 platforms/joinquant/README.md                聚宽接入说明
 ```
 
-聚宽当前只用于验证云端定时、可转债候选池、订单和持仓观察，不替代本地研究结果。现在只维护 `platforms/joinquant/baseline_buffer.py` 一个主脚本；v3/v4/v5 只作为历史调试记录。下一步是在聚宽短回测中确认 `CONVERT_TABLE`、`CANDIDATE_BUILD final_candidates > 20`、`TARGET_READY target_count=20` 和 09:35 `ORDER_BUY` 日志。
+聚宽当前只用于验证云端定时、可转债候选池、订单和持仓观察，不替代本地研究结果。现在只维护 `platforms/joinquant/baseline_buffer.py` 一个主脚本；v3/v4/v5 只作为历史调试记录。候选池已跑通（`CONVERT_TABLE`、`CANDIDATE_BUILD final_candidates=310`、`TARGET_READY target_count=20`、`ORDER_BUY` 都已出现）；当前卡在下单：聚宽对可转债报“开仓数量必须是100的整数倍”、疑似按股票撮合，已在 `prepare_targets` 加 `SECINFO`（`get_security_info`）诊断标的 type 和交易单位，待用户聚宽端实测后对症修下单取整。详细排错链见 `platforms/joinquant/README.md`。
 
 ## 文档索引
 

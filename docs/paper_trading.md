@@ -104,6 +104,21 @@ v5 已完成：
 5. 只有 merged_candidates > 20 后，再检查 09:35 的 ORDER 日志。
 ```
 
+### 2026-06-29 聚宽排错进展
+
+候选池已跑通（`final_candidates=310`、`target_count=20`、`TOP10/TARGET` 正确）。之后逐层剥出下单环节的问题：
+
+```text
+1. 20 只目标券全被 SKIP_PAUSED 假停牌拦截 → 已修：is_paused 降级为仅记日志不跳过
+   （聚宽回测可转债 paused 字段不可靠，akshare 核验当天全部巨量成交、根本没停牌）。
+2. 去掉假停牌后 ORDER_BUY 发出来了，但撞"开仓数量必须是100的整数倍→0" + StockOrder 停牌。
+3. 弯路：曾改用 set_subportfolios(type='bond')，但 'bond' 不是聚宽合法 type，抛异常回退、白改。
+   已核实可转债在聚宽用默认 'stock' 账户，无需子账户，已回退。
+4. 当前卡点：可转债被报"100 整数倍"（真实是 10 张一手），疑似被识别成股票。
+   改为先诊断不猜：prepare_targets 加 SECINFO 日志打印 get_security_info（type/交易单位），
+   待用户聚宽端实测后对症修下单取整。详见 platforms/joinquant/README.md。
+```
+
 ## 运行命令
 
 在仓库根目录运行：
