@@ -202,14 +202,15 @@ akshare      免费，先跑通全流程
        已修：rebalance 移除 is_paused 硬跳过、降级为仅记 PAUSED_FLAG 日志，真停牌由下游
        SKIP_NO_PRICE/SKIP_TINY 兜底。
      【2026-06-29 续】去掉假停牌后 ORDER_BUY 发出来了，但每只券撞"开仓数量必须是100的整数倍→0"
-       + StockOrder"今日停牌"，仍全现金。根因：聚宽默认股票账户，可转债被当股票撮合（要 100 整数倍、
-       误报 StockOrder 停牌），10万÷20只每只5000元连一手都买不起也照样取整成0。
-       已修：initialize 用 set_subportfolios 配 [stock cash=0, bond cash=本金] 双子账户，
-       新增 bond_account() 辅助，下单 order_target(..., pindex=bond)，持仓/估值/换手/observe
-       全改读 bond 子账户，债券账户按 10 张一手撮合。配置失败回退单账户并 warn。
-       诚实边界：聚宽脚本本地只过了语法检查，能否真建仓必须用户在聚宽端实测。
-       下次让用户重测，确认日志出现 SUBPORTFOLIOS stock=0 bond=100000、ORDER_BUY 后无
-       "100整数倍/停牌"报错、OBSERVE 的 cb_positions 接近 20、账户不再全现金。
+       + StockOrder"今日停牌"，仍全现金。疑似聚宽把可转债识别成股票（要 100 整数倍，可转债实为 10 张一手）。
+       走过一个弯路：曾改用 set_subportfolios 配 type='bond' 子账户——但 'bond' 不是聚宽合法 type
+       （合法只有 stock/stock_margin/index_futures/futures/open_fund/bond_fund/mmf），set_subportfolios
+       抛空异常回退单账户、白改。已核实：可转债在聚宽就用默认 'stock' 账户（pindex=0），无需配子账户，
+       SubPortfolioConfig 已回退。
+       当前策略：先诊断不猜。prepare_targets 加 SECINFO 日志，对前 3 只目标券打印 get_security_info
+       （type/最小交易单位），看聚宽这个环境到底把可转债识别成什么、单位是 10 张还是 100 股。
+       下次让用户重测 2026-05-01~06-05，把 SECINFO 行贴回来，据此判断是代码格式/type 识别/下单取整问题。
+       诚实边界：聚宽脚本本地只过语法检查，必须用户在聚宽端实测。
   2. 数据侧：例行 py -3.14 -B -m src.data.fetch_daily，再 build_panel / build_double_low /
      coverage_audit / run_daily（探测偏差已修，增量自动跟到真实最新日）。
   3. 可视化：积累 2~4 周真实纸面成交后，给仪表盘补换手/滑点趋势图（spec ⑥⑦）。

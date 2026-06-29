@@ -31,23 +31,11 @@ def initialize(context):
     safe_set_option("avoid_future_data", True)
     safe_set_option("use_real_price", True)
 
-    # 聚宽默认是股票账户，可转债打到股票账户会被当股票撮合（要求 100 整数倍、误报 StockOrder
-    # "今日停牌"），实测 20 只目标券全被砍成 0 股拒单。必须显式配一个 type='bond' 的债券子账户，
-    # 下单/估值都走它（pindex=BOND_PINDEX），债券账户才按 10 张一手撮合。本金全给 bond 账户，
-    # 因为本策略只交易可转债、不碰股票。
-    g.bond_pindex = 1
-    try:
-        starting_cash = context.portfolio.starting_cash
-        set_subportfolios([
-            SubPortfolioConfig(cash=0, type="stock"),
-            SubPortfolioConfig(cash=starting_cash, type="bond"),
-        ])
-        log.info("SUBPORTFOLIOS stock=0 bond=%.2f pindex=%d" % (starting_cash, g.bond_pindex))
-    except Exception as exc:
-        # 万一平台版本不支持 bond 子账户，退回单账户（pindex=0），至少不在 initialize 崩；
-        # 此时下单仍可能撞 100 整数倍问题，靠日志暴露而不是静默全现金。
-        g.bond_pindex = 0
-        log.warn("set_subportfolios skipped, fallback to single account: %s" % exc)
+    # 可转债在聚宽里走 'stock' 类型账户（它和股票一样在交易所挂牌、走股票子账户结算，
+    # 没有单独的可转债 type；之前误用 type='bond' 会让 set_subportfolios 抛异常回退）。
+    # 默认主组合（pindex=0）就是 stock 账户，可转债直接打到主组合即可，无需额外配子账户。
+    # 可转债最小交易单位是 10 张一手（g.lot_size=10），不是股票的 100 股。
+    g.bond_pindex = 0
 
     try:
         set_benchmark("000832.XSHG")
@@ -144,7 +132,34 @@ def prepare_targets(context):
     log.info("TOP10 %s" %
              candidates[["security", "name", "close", "premium_rate", "double_low"]].head(10).to_dict("records"))
     log.info("TARGET %s" % target)
+    dump_security_info_once(target[:3])
     record(target_count=len(target), planned_turnover=turnover)
+
+
+def dump_security_info_once(securities):
+    """One-time introspection: print get_security_info for the first few targets.
+
+    诊断"开仓数量必须是100的整数倍 + StockOrder 停牌"：聚宽似乎把可转债当股票撮合。
+    打印 type（应为 'convertible_bond'）和交易单位，确认聚宽这个环境到底把它识别成什么，
+    以及最小下单单位是 10 张还是 100 股。一次性打印，不刷屏。
+    """
+    if getattr(g, "_secinfo_dumped", False):
+        return
+    g._secinfo_dumped = True
+    for security in securities:
+        try:
+            info = get_security_info(security)
+            fields = {}
+            for attr in ("type", "name", "start_date", "end_date"):
+                fields[attr] = getattr(info, attr, None)
+            # 不同版本交易单位属性名可能不同，多探几个
+            for attr in ("min_volume", "lot", "trade_unit", "round_lot"):
+                val = getattr(info, attr, None)
+                if val is not None:
+                    fields[attr] = val
+            log.info("SECINFO %s -> %s" % (security, fields))
+        except Exception as exc:  # noqa: BLE001
+            log.warn("SECINFO %s failed: %s" % (security, exc))
 
 
 def dump_bond_tables_once():

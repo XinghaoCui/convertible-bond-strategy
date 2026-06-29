@@ -146,10 +146,10 @@ py -3.14 -B -m src.paper_trading.weekly_report
 1. 聚宽版第一版没有完全复刻本地的到期>=1年过滤。
 2. 聚宽可转债数据口径可能与东财/集思录不同，双低排名会有差异。
 3. 聚宽模拟撮合不是券商真实盘口，仍不是实盘。
-4. 可转债走独立 bond 子账户（set_subportfolios，本金全在 bond 账户），按 10 张一手取整下单；
-   尚未加入手工撤单复盘。
+4. 可转债走默认 stock 账户（pindex=0）下单，按 10 张一手取整；尚未加入手工撤单复盘。
+   注：聚宽合法 SubPortfolioConfig type 无 'bond'，可转债本就用 stock 账户。
 5. 50bp滑点是保守近似，不是逐券动态滑点。
-6. 默认 bond 子账户 pindex=1；若平台版本不支持会回退单账户（pindex=0）并打 warn。
+6. 当前卡点：聚宽对可转债下单报"100 整数倍"，疑似被识别成股票，正用 SECINFO 诊断中（见下）。
 ```
 
 ## 判断是否继续用聚宽
@@ -250,17 +250,27 @@ final_candidates>20 但没有 ORDER_BUY：交易函数、交易时间或模拟�
   就算改 100 整数倍也照样取整成 0——这本身就说明"被当股票"了，不是仓位问题。
   停牌依旧是假的：akshare 已证实这些券当天巨量成交。
 
-修复（聚宽官方机制）：initialize 用 set_subportfolios 配两个子账户
-  [SubPortfolioConfig(cash=0, type='stock'), SubPortfolioConfig(cash=本金, type='bond')]，
-  本金全给 bond 账户（本策略只交易可转债）。新增 bond_account(context) 辅助统一取 bond 子账户，
-  下单 order_target(..., pindex=g.bond_pindex)，持仓/估值/换手/observe 全部改读 bond 子账户。
-  债券账户按 10 张一手撮合，不再要求 100 整数倍。配置失败时回退单账户（pindex=0）并打 warn，
-  不静默全现金。
+修复尝试（已证伪，保留记录）：initialize 用 set_subportfolios 配
+  [SubPortfolioConfig(cash=0, type='stock'), SubPortfolioConfig(cash=本金, type='bond')]。
+  ——这一版错了：'bond' 不是聚宽合法的 SubPortfolioConfig type，set_subportfolios 抛空异常、
+  回退单账户，日志只剩一行 "set_subportfolios skipped, fallback to single account:"（异常消息为空），
+  问题原样还在。教训：又一次凭综合来源（非官方原文）下结论，没核实 type 合法值就改。
 
-诚实边界：这是聚宽平台脚本，本地只做了语法检查，无法运行 set_subportfolios/order_target。
-  能否真建仓必须在聚宽端实测——这步只能用户做。
+正解（已核实 type 合法值）：可转债在聚宽里就用 'stock' 类型账户——它和股票一样在交易所挂牌、
+  走股票子账户结算，没有单独的可转债/bond type。合法 type 只有 stock / stock_margin /
+  index_futures / futures / open_fund / bond_fund / mmf 等，bond_fund 是债券基金不是可转债。
+  所以根本不需要配子账户，默认主组合（pindex=0）就是 stock 账户。已回退掉 SubPortfolioConfig，
+  g.bond_pindex=0，下单/估值走主组合。
 
-下一步：复制最新 baseline_buffer.py 重测 2026-05-01~06-05，确认日志出现
-  SUBPORTFOLIOS stock=0 bond=100000、ORDER_BUY 后无"100整数倍/停牌"报错、
-  14:55 OBSERVE 的 cb_positions 接近 20、账户不再全现金。
+仍待查的真问题：可转债在 stock 账户里为何被要求"100 整数倍"而非 10 张一手？
+  真实规则：沪深可转债最小交易单位都是 10 张（每张面值100元，10张=一手），不是 100。
+  聚宽报 100 整数倍 + StockOrder，高度怀疑是把这些券识别成了股票而非可转债。
+  下一步先诊断不猜：prepare_targets 里对前 3 只目标券打印 get_security_info（SECINFO 日志），
+  看聚宽这个环境把它们的 type 识别成什么、最小交易单位是多少，再决定下单怎么改。
+
+诚实边界：聚宽平台脚本本地只过语法检查，跑不了 get_security_info/order_target，必须用户在聚宽端实测。
+
+下一步：复制最新 baseline_buffer.py 重测 2026-05-01~06-05，把 SECINFO 那几行日志贴回来：
+  SECINFO 110092.XSHG -> {'type': ..., 'min_volume'/'lot': ...}
+  据此判断是代码格式问题、type 识别问题，还是下单函数取整问题。
 ```
