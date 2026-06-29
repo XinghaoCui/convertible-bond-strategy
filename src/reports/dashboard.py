@@ -34,10 +34,11 @@ _PAPER_STRATEGIES = ["baseline_buffer", "layered_vol18_floor70"]
 # ---------------------------------------------------------------------------
 
 def collect_backtest() -> dict | None:
-    """实时跑主策略 baseline_buffer（双低+到期过滤+缓冲带x2），返回净值/基准/指标。
+    """实时跑主策略 baseline_buffer 与组合候选 RP_three，返回净值/基准/指标，供曲线对比。
 
     净值序列在引擎里算出，老脚本画完图即丢弃、JSON 里没有；这里直接调引擎门面
     拿 result.nav，自然得到净值曲线数据，且不污染既有脚本。面板缺失返回 None。
+    RP_three 失败（如字段缺失）不影响主策略展示，单独降级为 None。
     """
     try:
         from src.backtest.benchmark import load_cbond_index
@@ -59,7 +60,37 @@ def collect_backtest() -> dict | None:
     bench_aligned = None
     if bench is not None:
         bench_aligned = bench.reindex(result.nav.index).ffill().dropna()
-    return {"nav": result.nav, "benchmark": bench_aligned, "metrics": metrics}
+    out = {"nav": result.nav, "benchmark": bench_aligned, "metrics": metrics}
+
+    # 叠加组合候选 RP_three 净值（同口径 10bp），用于和双低主策略对比曲线。
+    rp = _collect_rp_three(score, open_w, close_w)
+    if rp is not None:
+        out["rp_three_nav"] = rp["nav"]
+        out["rp_three_metrics"] = rp["metrics"]
+    return out
+
+
+def _collect_rp_three(score, open_w, close_w) -> dict | None:
+    """RP_three 组合净值（风险平价 low_premium+cb_lowvol+debt_floor，固定配比）。失败返回 None。"""
+    try:
+        from src.backtest.metrics import compute_metrics
+        from src.backtest.runner import run_cb_backtest
+        from src.strategy.filters import build_filter_masks, combine
+        from src.strategy.multi_leg import (RP_THREE_DEFAULT_COEFFS, build_rp_three_weights,
+                                            leg_signals)
+        from src.strategy.signals import make_score
+
+        raw = make_score("raw").reindex(index=score.index, columns=score.columns)
+        eligible = combine(build_filter_masks(raw), ["maturity"])
+        legs = leg_signals(score.index, score.columns, close_w)
+        weights = build_rp_three_weights(legs, eligible, coeffs=list(RP_THREE_DEFAULT_COEFFS),
+                                         n_hold=20, buffer_mult=2.0)
+        result = run_cb_backtest(weights, open_w, close_w, n_hold=20, freq="W",
+                                 cost_bps=10.0, target_weight_wide=weights)
+        return {"nav": result.nav, "metrics": compute_metrics(result.nav, result.turnover)}
+    except Exception:  # noqa: BLE001 - 组合候选失败不应拖垮整个仪表盘
+        return None
+
 
 
 def collect_optimizations() -> list | None:
@@ -130,10 +161,14 @@ def collect_paper() -> dict:
 # 绘图层：每类数据 → 一个 Plotly Figure（全中文标签）
 # ---------------------------------------------------------------------------
 
-def _nav_figure(nav: pd.Series, benchmark: pd.Series | None) -> go.Figure:
+def _nav_figure(nav: pd.Series, benchmark: pd.Series | None,
+                rp_nav: pd.Series | None = None) -> go.Figure:
     fig = go.Figure()
     base = nav / nav.iloc[0]
     fig.add_trace(go.Scatter(x=base.index, y=base.values, name="双低主策略", mode="lines"))
+    if rp_nav is not None and len(rp_nav):
+        r = rp_nav / rp_nav.iloc[0]
+        fig.add_trace(go.Scatter(x=r.index, y=r.values, name="RP_three 组合候选", mode="lines"))
     if benchmark is not None and len(benchmark):
         b = benchmark / benchmark.iloc[0]
         fig.add_trace(go.Scatter(x=b.index, y=b.values, name="中证转债指数", mode="lines"))
@@ -142,13 +177,19 @@ def _nav_figure(nav: pd.Series, benchmark: pd.Series | None) -> go.Figure:
     return fig
 
 
-def _drawdown_figure(nav: pd.Series) -> go.Figure:
+def _drawdown_figure(nav: pd.Series, rp_nav: pd.Series | None = None) -> go.Figure:
+    fig = go.Figure()
     base = nav / nav.iloc[0]
     dd = (base / base.cummax() - 1.0) * 100
-    fig = go.Figure()
-    fig.add_trace(go.Scatter(x=dd.index, y=dd.values, name="回撤", fill="tozeroy",
+    fig.add_trace(go.Scatter(x=dd.index, y=dd.values, name="双低主策略", fill="tozeroy",
                              line=dict(color="#dc2626")))
-    fig.update_layout(title="回撤水位图", xaxis_title="日期", yaxis_title="回撤 %")
+    if rp_nav is not None and len(rp_nav):
+        r = rp_nav / rp_nav.iloc[0]
+        rdd = (r / r.cummax() - 1.0) * 100
+        fig.add_trace(go.Scatter(x=rdd.index, y=rdd.values, name="RP_three 组合候选",
+                                 line=dict(color="#2563eb")))
+    fig.update_layout(title="回撤水位图", xaxis_title="日期", yaxis_title="回撤 %",
+                      hovermode="x unified")
     return fig
 
 
@@ -230,12 +271,18 @@ def _backtest_section_html(backtest: dict | None) -> str:
     if not backtest:
         return _placeholder("回测数据不可用（引擎未跑通或面板缺失）")
     m = backtest["metrics"]
-    cards = (f'<div class="cards">CAGR {m.get("cagr_pct")}% ｜ '
+    cards = (f'<div class="cards">双低主策略：CAGR {m.get("cagr_pct")}% ｜ '
              f'最大回撤 {m.get("max_drawdown_pct")}% ｜ 夏普 {m.get("sharpe")} ｜ '
              f'年化换手 {m.get("annual_turnover_pct")}%</div>')
+    rp_nav = backtest.get("rp_three_nav")
+    rpm = backtest.get("rp_three_metrics")
+    if rpm is not None:
+        cards += (f'<div class="cards">RP_three 组合候选：CAGR {rpm.get("cagr_pct")}% ｜ '
+                  f'最大回撤 {rpm.get("max_drawdown_pct")}% ｜ 夏普 {rpm.get("sharpe")} '
+                  f'（与双低并行跟踪，详见 docs/multi_leg_research.md）</div>')
     divs = [
-        _fig_div(_nav_figure(backtest["nav"], backtest.get("benchmark"))),
-        _fig_div(_drawdown_figure(backtest["nav"])),
+        _fig_div(_nav_figure(backtest["nav"], backtest.get("benchmark"), rp_nav)),
+        _fig_div(_drawdown_figure(backtest["nav"], rp_nav)),
         _fig_div(_year_figure(m.get("by_year_pct", {}))),
     ]
     return cards + "\n".join(divs)

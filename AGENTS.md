@@ -192,8 +192,11 @@ akshare      免费，先跑通全流程
 
 下一步优先级：
   1. 把 RP_three 接进纸面盘（generate_signals 增加该策略），与 baseline_buffer/
-     layered_vol18_floor70 并行跟踪真实信号与执行。
+     layered_vol18_floor70 并行跟踪真实信号与执行。【已完成 2026-06-29：rp_three 已接入
+     generate_signals/run_daily，并修掉 premium/floor 字段滞后导致的单券超配假信号】
   2. 仪表盘加 RP_three 净值/回撤对比（dashboard collect_optimizations 可纳入）。
+     【已完成 2026-06-29：dashboard collect_backtest 现叠加 RP_three 净值，净值曲线+回撤水位
+     图均双策略对比，浏览器实测渲染通过】
   3. 聚宽侧 SECINFO 诊断（见下一条接力点，只能用户操作）。
   4. 若继续研究：cb_lowvol 防守腿的稳健性（不同波动窗口）、low_premium 回撤的尾部风险刻画。
 ```

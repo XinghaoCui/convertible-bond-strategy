@@ -144,7 +144,7 @@ py -3.14 -B -m unittest discover -s tests
 ```text
 入口    py -3.14 -B -m src.reports.dashboard
 产物    reports/dashboard_<日期>.html（Plotly 交互式单页，双击浏览器打开，离线自包含）
-内容    净值曲线 / 回撤水位 / 分年收益 / 策略风险收益散点 / 两套策略持仓权重 / 纸面盘 P&L，全中文标签（P&L 图用英文）
+内容    净值曲线（双低主策略 + RP_three 组合候选 + 中证转债指数）/ 回撤水位（双低 vs RP_three 叠加）/ 分年收益 / 策略风险收益散点 / 两套策略持仓权重 / 纸面盘 P&L，全中文标签（P&L 图用英文）
 交互    悬停看数值、框选缩放、图例点击开关曲线
 数据流  回测实时调 runner.run_cb_backtest，优化读 reports JSON 缓存，模拟盘读 data/paper csv
 降级    任一数据缺失显示"暂无数据"占位，不让整页崩
