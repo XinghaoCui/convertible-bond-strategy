@@ -83,6 +83,34 @@ def _market_vol(close_w, eligible):
     return eq_ret.rolling(VOL_WIN, min_periods=VOL_WIN // 2).std() * np.sqrt(244)
 
 
+def current_regime_snapshot(prem_median, prem_baseline, mkt_vol, factor_mom):
+    """当前 regime 灯色快照（纯函数，供研究脚本与纸面盘日报共用）。
+
+    绿灯 = 中位溢价率 < 近 1 年滚动基线（相对便宜）且 因子动量 > 0（低溢价因子在赚钱）；
+    其余为红灯。取"最新一个基线可判定（非 NaN）的交易日"，基线不足 1 年的末尾日会优雅回退，
+    不抛错（无未来函数：只看已发生的最新可判定日）。
+
+    返回 dict：date / prem_median / prem_baseline / mkt_vol_ann_pct / factor_mom_pct / light。
+    数据不足以判定时返回 None。
+    """
+    valid = prem_baseline.dropna().index.intersection(prem_median.dropna().index)
+    valid = valid.intersection(factor_mom.dropna().index)
+    if len(valid) == 0:
+        return None
+    last = valid.max()
+    cheap = float(prem_median.loc[last]) < float(prem_baseline.loc[last])
+    factor_up = float(factor_mom.loc[last]) > 0
+    vol = mkt_vol.loc[last] if last in mkt_vol.index else np.nan
+    return {
+        "date": str(last.date()),
+        "prem_median": round(float(prem_median.loc[last]), 2),
+        "prem_baseline": round(float(prem_baseline.loc[last]), 2),
+        "mkt_vol_ann_pct": round(float(vol) * 100, 2) if pd.notna(vol) else None,
+        "factor_mom_pct": round(float(factor_mom.loc[last]) * 100, 2),
+        "light": "绿灯" if (cheap and factor_up) else "红灯",
+    }
+
+
 def main():
     ensure_dirs()
     score, open_w, close_w = aligned_wides()
@@ -144,16 +172,8 @@ def main():
         }
     out["regime_compare"] = cmp
 
-    # --- 当前灯色快照（最新交易日）---
-    last = score.index[-1]
-    out["current"] = {
-        "date": str(last.date()),
-        "prem_median": round(float(prem_median.loc[last]), 2) if last in prem_median.index else None,
-        "prem_baseline": round(float(prem_baseline.loc[last]), 2) if last in prem_baseline.index and pd.notna(prem_baseline.loc[last]) else None,
-        "mkt_vol_ann_pct": round(float(mkt_vol.loc[last]) * 100, 2) if last in mkt_vol.index and pd.notna(mkt_vol.loc[last]) else None,
-        "factor_mom_pct": round(float(factor_mom.loc[last]) * 100, 2) if last in factor_mom.index and pd.notna(factor_mom.loc[last]) else None,
-        "light": "绿灯" if bool(green.loc[last]) else "红灯",
-    }
+    # --- 当前灯色快照（最新可判定交易日，复用纸面盘共用的纯函数）---
+    out["current"] = current_regime_snapshot(prem_median, prem_baseline, mkt_vol, factor_mom)
 
     # --- 分年灯色占比（看 regime 是不是集中在近几年）---
     yearly = {}

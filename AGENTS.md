@@ -230,6 +230,13 @@ akshare      免费，先跑通全流程
        另修一处 GBK 控制台打印 ↔ 字符报错(改 ASCII)。报告 reports/regime_monitor.md/.json，45 单测全过。
        讲解补进 15 号文档"再进一步：给行情风格做一盏信号灯"一节。
        RP_three 三条诚实边界至此全部有量化支撑（窗口稳健性/尾部风险/regime 监控）。】
+     【regime 信号灯接进纸面盘日报已完成 2026-06-30（TDD）：从 run_regime_monitor 抽出纯函数
+       current_regime_snapshot()（带"基线不足1年优雅回退"，比原 inline 更稳健，研究脚本 main 改调它）；
+       run_daily 新增 _render_regime_section() + _regime_snapshot_safe()（任何异常退化为 None 不阻断日报），
+       日报"策略汇总"表前现有"## Regime 信号灯"小节：当前灯色+三指标+顺/逆风解读。
+       新增 tests/test_regime_monitor.py(5) + test_daily_regime_section.py(3)，全套单测 45→53 全过。
+       端到端实跑 run_daily 确认小节真实出现（2026-06-24 红灯/逆风）。
+       仪表盘侧 regime 面板未做（用户选了只接日报）。】
 ```
 
 ## 2026-06-29 仪表盘白屏 bug 修复 + 优化对比刷新到最新数据接力点

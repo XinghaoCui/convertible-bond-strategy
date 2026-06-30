@@ -67,6 +67,62 @@ def run(strategies: list[str] | None = None, capital: float = 100_000.0,
     return {"summary": summary_path, "report": report_path, **charts}
 
 
+def _render_regime_section(snapshot: dict | None) -> str:
+    """把 regime 灯色快照渲染成日报小节（纯函数）。snapshot=None 时优雅退化。
+
+    用 RP_three 的研究结论给一句解读：红灯=逆风（但 RP_three 在逆风对双低优势反增），
+    绿灯=顺风。让并行跟踪时一眼看出当前是哪种行情。
+    """
+    lines = ["## Regime 信号灯（RP_three 行情温度）"]
+    if not snapshot:
+        lines.append("- 数据不足以判定当前 regime（需溢价率基线满 1 年）。")
+        lines.append("")
+        return "\n".join(lines)
+    if snapshot["light"] == "绿灯":
+        verdict = ("顺风：市场偏便宜且低溢价因子在赚钱，RP_three 的偏好行情。"
+                   "顺风期它与双低差距相对小，仍以并行跟踪为主。")
+    else:
+        verdict = ("逆风：市场偏贵或低溢价因子退潮。但历史上 RP_three 在逆风里对双低的相对优势"
+                   "反而更大（防守腿更扛跌），逆风更要看它能否如期托住回撤。")
+    lines.append(f"- **{snapshot['date']}：{snapshot['light']}**")
+    lines.append(f"- 中位溢价率 {snapshot['prem_median']}（绿灯需 < 近 1 年基线 {snapshot['prem_baseline']}）；"
+                 f"市场波动(年化) {snapshot['mkt_vol_ann_pct']}%；因子动量 {snapshot['factor_mom_pct']}%")
+    lines.append(f"- 解读：{verdict}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _regime_snapshot_safe() -> dict | None:
+    """取当前 regime 快照；任何数据/计算问题都优雅退化为 None，绝不阻断日报。"""
+    try:
+        import numpy as np
+
+        from src.backtest.loader import aligned_wides
+        from src.backtest.run_regime_monitor import (MOM_WIN, PREM_BASELINE_WIN,
+                                                      current_regime_snapshot, _legs, _market_vol)
+        from src.backtest.portfolio import topn_weights
+        from src.backtest.runner import run_cb_backtest
+        from src.strategy.filters import build_filter_masks, combine
+        from src.strategy.signals import _panel, _wide
+
+        score, open_w, close_w = aligned_wides()
+        legs, prem = _legs(score, close_w)
+        eligible = combine(build_filter_masks(legs["double_low"]), ["maturity"])
+        prem_median = prem.where(eligible).median(axis=1)
+        prem_baseline = prem_median.rolling(PREM_BASELINE_WIN, min_periods=120).median()
+        mkt_vol = _market_vol(close_w, eligible)
+
+        def _nav(name):
+            w = topn_weights(legs[name], eligible, 20, 2.0)
+            return run_cb_backtest(w, open_w, close_w, n_hold=20, freq="W",
+                                   cost_bps=20.0, target_weight_wide=w).nav
+        rel = (_nav("low_premium") / _nav("double_low")).reindex(score.index).ffill()
+        factor_mom = rel / rel.shift(MOM_WIN) - 1.0
+        return current_regime_snapshot(prem_median, prem_baseline, mkt_vol, factor_mom)
+    except Exception:
+        return None
+
+
 def _strategy_row(strategy: str, signal_date: str, signal_paths: dict[str, Path],
                   review_paths: dict[str, Path]) -> dict:
     orders = pd.read_csv(signal_paths["orders"], dtype={"bond_code": str})
@@ -183,6 +239,8 @@ def _render_summary(rows: list[dict], charts: dict[str, Path], skip_review: bool
     lines.append(f"是否跳过日终复盘：{'是' if skip_review else '否'}")
     lines.append(f"成交口径：{'纸面按计划价成交' if assume_paper_filled else '读取 data/paper/trades.csv'}")
     lines.append(f"是否更新总持仓：{'是' if update_positions else '否'}\n")
+
+    lines.append(_render_regime_section(_regime_snapshot_safe()))
 
     lines.append("## 策略汇总")
     lines.append(display.to_markdown(index=False))
