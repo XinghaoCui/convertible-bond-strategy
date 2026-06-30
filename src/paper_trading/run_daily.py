@@ -28,7 +28,7 @@ DEFAULT_STRATEGIES = ("baseline_buffer", "layered_vol18_floor70", "rp_three")
 def run(strategies: list[str] | None = None, capital: float = 100_000.0,
         date: str | None = None, fresh_start: bool = False,
         skip_review: bool = False, assume_paper_filled: bool = False,
-        update_positions: bool = False) -> dict[str, Path]:
+        update_positions: bool = False, build_dashboard: bool = True) -> dict[str, Path]:
     ensure_dirs()
     PAPER_DIR.mkdir(parents=True, exist_ok=True)
     strategies = strategies or list(DEFAULT_STRATEGIES)
@@ -64,7 +64,11 @@ def run(strategies: list[str] | None = None, capital: float = 100_000.0,
     report_path.write_text(summary, encoding="utf-8")
     print(f"[paper_daily] summary: {summary_path}")
     print(f"[paper_daily] report: {report_path}")
-    return {"summary": summary_path, "report": report_path, **charts}
+    dashboard_path = _maybe_build_dashboard(enabled=build_dashboard)
+    result = {"summary": summary_path, "report": report_path, **charts}
+    if dashboard_path:
+        result["dashboard"] = Path(dashboard_path)
+    return result
 
 
 def _render_regime_section(snapshot: dict | None) -> str:
@@ -120,6 +124,22 @@ def _regime_snapshot_safe() -> dict | None:
         factor_mom = rel / rel.shift(MOM_WIN) - 1.0
         return current_regime_snapshot(prem_median, prem_baseline, mkt_vol, factor_mom)
     except Exception:
+        return None
+
+
+def _maybe_build_dashboard(enabled: bool = True) -> str | None:
+    """日报跑完后顺手重建仪表盘，让它跟上最新数据。
+
+    enabled=False 时跳过。dashboard 生成失败不向上传播——日报此时已写好，
+    仪表盘只是附加产物，失败只降级警告，绝不拖垮每日流程。返回 HTML 路径或 None。
+    """
+    if not enabled:
+        return None
+    try:
+        from src.reports import dashboard
+        return dashboard.run()
+    except Exception as exc:  # noqa: BLE001 仪表盘是附加产物，任何失败都不该中断日报
+        print(f"[paper_daily] 仪表盘生成失败（不影响日报）：{exc}")
         return None
 
 
@@ -276,7 +296,8 @@ def _render_summary(rows: list[dict], charts: dict[str, Path], skip_review: bool
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--strategies", nargs="+", default=list(DEFAULT_STRATEGIES),
-                        choices=["baseline_buffer", "layered_ma60", "layered_vol18_floor70"])
+                        choices=["baseline_buffer", "layered_ma60", "layered_vol18_floor70",
+                                 "rp_three"])
     parser.add_argument("--capital", default=100_000.0, type=float)
     parser.add_argument("--date", default=None)
     parser.add_argument("--fresh-start", action="store_true",
@@ -284,6 +305,8 @@ def main() -> None:
     parser.add_argument("--skip-review", action="store_true")
     parser.add_argument("--assume-paper-filled", action="store_true")
     parser.add_argument("--update-positions", action="store_true")
+    parser.add_argument("--no-dashboard", action="store_true",
+                        help="跑完不重建仪表盘（默认会重建，让仪表盘跟上最新数据）。")
     args = parser.parse_args()
     run(
         strategies=args.strategies,
@@ -293,6 +316,7 @@ def main() -> None:
         skip_review=args.skip_review,
         assume_paper_filled=args.assume_paper_filled,
         update_positions=args.update_positions,
+        build_dashboard=not args.no_dashboard,
     )
 
 

@@ -237,6 +237,14 @@ akshare      免费，先跑通全流程
        新增 tests/test_regime_monitor.py(5) + test_daily_regime_section.py(3)，全套单测 45→53 全过。
        端到端实跑 run_daily 确认小节真实出现（2026-06-24 红灯/逆风）。
        仪表盘侧 regime 面板未做（用户选了只接日报）。】
+     【仪表盘自动跟新已完成 2026-07-01（TDD）：run_daily 末尾自动调 dashboard.run() 重建仪表盘，
+       让它跟上最新数据（此前 dashboard 只能手动单独跑、易忘或读到旧数据，是 06-29 踩过的坑）。
+       新增 _maybe_build_dashboard(enabled)：失败不向上传播（日报已写好，仪表盘是附加产物，只降级警告）；
+       run() 加 build_dashboard 参数、main 加 --no-dashboard 开关；顺手修了 main argparse 的
+       --strategies choices 漏 rp_three/layered_vol18_floor70 的既有 bug。新增 3 单测，全套 53→56 全过；
+       端到端实跑 run_daily 确认收尾生成 dashboard_2026-07-01.html。
+       以后日常：fetch_daily 抓数据 → run_daily（出信号+日报+仪表盘自动刷新），不必再单独跑 dashboard。
+       公开发布/Netlify 那套用户评估后放弃，仪表盘仍是本地 HTML、跟着数据更新即可。】
 ```
 
 ## 2026-06-29 仪表盘白屏 bug 修复 + 优化对比刷新到最新数据接力点
