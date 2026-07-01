@@ -228,10 +228,21 @@ def _layered_weights_buffered(
     layer_weights: tuple[float, float, float] = (0.60, 0.25, 0.15),
     counts: tuple[int, int, int] = (12, 8, 5),
     buffer_mult: float = 2.0,
+    coverage_floor: float = 0.6,
 ) -> pd.DataFrame:
+    """三层组合权重（core 双低 / def 债性 / aggr 弹性），各层带降换手缓冲带。
+
+    字段塌缩护栏：def/aggr 层依赖 premium/floor/conv_value（东财价值序列，更新滞后
+    价格面板约两周）。字段塌缩日 dropna 后该层候选池坍缩成个别新券，权重全砸上去 →
+    单券超配假信号（实测 layered_vol18_floor70 新券 123271 单券 37%）。护栏：某层某日
+    有效券数骤降到近 20 日常态的 coverage_floor 倍以下时，维持该层上期持仓不重选。
+    """
+    from collections import deque
+
     out = pd.DataFrame(0.0, index=raw_score.index, columns=raw_score.columns)
     core_score, defensive_score, aggressive_score = _layer_scores(raw_score, field)
     prev = {"core": [], "def": [], "aggr": []}
+    recent = {"core": deque(maxlen=20), "def": deque(maxlen=20), "aggr": deque(maxlen=20)}
     specs = [
         ("core", core_score, counts[0], int(round(counts[0] * buffer_mult)), layer_weights[0]),
         ("def", defensive_score, counts[1], int(round(counts[1] * buffer_mult)), layer_weights[1]),
@@ -241,6 +252,13 @@ def _layered_weights_buffered(
         ok = eligible.loc[d].fillna(False).astype(bool)
         for name, score, n, band_n, weight in specs:
             ranked = list(score.loc[d][ok].dropna().sort_values().index)
+            # 字段塌缩护栏：该层有效券数远低于近期常态 → 维持上期持仓，不塌缩选券
+            if coverage_floor > 0 and recent[name] and prev[name]:
+                norm = pd.Series(recent[name]).median()
+                if len(ranked) < norm * coverage_floor:
+                    _add_bucket(out, d, prev[name], weight)
+                    continue  # prev 不变，也不用塌缩日计数污染该层常态基线
+            recent[name].append(len(ranked))
             band = set(ranked[:band_n])
             kept = [c for c in prev[name] if c in band]
             target = kept[:n]

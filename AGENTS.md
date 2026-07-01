@@ -156,9 +156,50 @@ akshare      免费，先跑通全流程
 
 ## 7. 当前状态
 
-> 这一节是活的。每次开工读它确认接力点，收工按第 9 节回写。最近更新：2026-06-29。
+> 这一节是活的。每次开工读它确认接力点，收工按第 9 节回写。最近更新：2026-07-01。
 
-## 2026-06-29 多腿组合策略 RP_three 研究接力点（最新）
+## 2026-07-01 layered 单券超配 bug 修复 + 持仓调整增强研究接力点（最新）
+
+```text
+本轮做了三件事：修一个真 bug、把 RP_three 接进纸面持仓、系统证伪"调整持仓能增强"。
+
+1. 修 layered 单券超配 bug（引擎层+信号层双重护栏）：
+   根因（源头数据核验，非推测）：premium_em_pct/conv_value_em/bond_floor 三字段来自东财
+   价值序列、更新滞后价格面板约两周。06-04 覆盖 317/317，06-12 起塌缩到仅剩 1 只新券
+   123271。layered 的 def 层(依赖 premium/floor)、aggr 层(依赖 premium/conv_value)
+   dropna 后候选池坍缩到 123271，两层权重全砸它 → 单券 37%（实测 positions.csv 已中招）。
+   同类病 06-17/06-24/06-29 犯过三次，rp_three 06-29 已加 _rp_three_signal_date 护栏，
+   但 layered 系列漏了。修法（defense-in-depth，走 TDD 先写失败测试）：
+     - src/backtest/portfolio.py::topn_weights 加 coverage_floor 护栏（护 rp_three 回测路径）
+     - run_drawdown_optimizations.py::_layered_weights_buffered 每层加同构护栏（护 layered）
+   护栏逻辑：某腿/层当日有效券数骤降到近 20 日常态×0.6 以下 → 判定字段塌缩，维持上期持仓
+   不重选，且不用塌缩日稀疏计数污染常态基线。新增 2 个 guard 测试。全套 56→58 全过。
+   端到端：修复后 layered 06-12~24 从"13 只/单券 40%"恢复为"20 只/最大 8.1%"。
+
+2. 纸面盘重建 + RP_three 接入：用修好引擎跑 run_daily --fresh-start --update-positions，
+   positions.csv 重建三套（原文件已备份 positions_backup_before_fix.csv）：
+     baseline_buffer 20 只/最大 5.0%；layered_vol18_floor70 20 只/最大 8.1%（原 37% 已修）；
+     rp_three 48 只/最大 3.6%（新接入，因 premium/floor 护栏信号日回退到字段完整的 06-04）。
+   仪表盘已重建(dashboard_2026-07-01.html)并用 Edge headless 真渲染验证（非白屏，非白像素 45%）。
+
+3. 持仓调整型增强研究（回应"能否通过调整持仓增强"）——两方向均负面，有数据支撑：
+   方向1 baseline 券间配权（src/backtest/run_holding_weight_study.py，同一批选券只改配权）：
+     等权(OOS夏普0.71) > 反波动0.63 > 双低分梯度0.61；梯度全样本CAGR高但OOS回撤爆到-22%、
+     50bp崩到0.35（过拟合）；单券封顶8%对20只等权无触发。等权即最优。
+   方向2 rp_three 动态腿间配比（src/backtest/run_rp_dynamic_tilt.py，regime灯调进攻/防守腿）：
+     静态风险平价OOS夏普1.25；顺势(绿灯加进攻)1.03明显做反（印证信号灯当开关会做反）；
+     逆势1.27仅超0.02（噪音级，在±30%扰动带宽内）且回撤反恶化到-14.3%、50bp更差。静态即最优。
+   合流结论：两套策略在"配权/配比"层都到顶。增量若还在，只在选券信号或组合结构层，不在配权层。
+   沉淀：docs/holding_weight_study.md + 2 个研究脚本 + 8 个新单测。全套 58→66 全过。
+   小白讲解：00_私人学习/17_三层组合和为什么调仓花样都没用.md（已过零破折号自查）。
+
+下一步优先级：
+  1. 日常闭环照常：fetch_daily → run_daily（信号+日报+仪表盘自动刷新），积累纸面成交/滑点。
+  2. 若继续找增量，只在选券信号或组合结构层探索，配权层已证伪封板。
+  3. 聚宽外部模拟盘下单仍卡 SECINFO 诊断（只能用户操作，见下方历史接力点）。
+```
+
+## 2026-06-29 多腿组合策略 RP_three 研究接力点
 
 ```text
 背景：用户指出双低策略表现不好（夏普低、回撤高），要求"所有方向都试、最严谨贴近实战"。

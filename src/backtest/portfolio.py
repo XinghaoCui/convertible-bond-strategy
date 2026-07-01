@@ -9,25 +9,46 @@
 """
 from __future__ import annotations
 
+from collections import deque
+
 import pandas as pd
 
 
 def topn_weights(score_wide: pd.DataFrame, eligible_wide: pd.DataFrame | None,
-                 n: int, buffer_mult: float = 1.0) -> pd.DataFrame:
+                 n: int, buffer_mult: float = 1.0,
+                 coverage_floor: float = 0.6) -> pd.DataFrame:
     """等权 top-N 目标权重，带降换手缓冲带（与引擎内的缓冲逻辑同构）。
 
     每个日期按双低分升序选最优 n 只等权；buffer_mult>1 时，已选券只要仍在
     top(buffer_mult×n) 内就保留，跌出更宽带才换出，减少边际换仓。
+
+    字段塌缩护栏：某些字段（东财价值序列 premium/floor 等）更新滞后价格面板约两周，
+    最新尾部会塌缩到只剩个别新券有值。若不设防，dropna 后候选池坍缩成一两只券，
+    整层权重全砸上去，产生单券超配假信号（实测新券独占日单券权重 40%~64%）。
+    护栏：当某日有效券数骤降到近 20 日常态的 coverage_floor 倍以下时，判定为字段塌缩日，
+    维持上期持仓不重选（沿用缓冲带的 prev 机制）。设 coverage_floor<=0 可关闭护栏。
     """
     out = pd.DataFrame(0.0, index=score_wide.index, columns=score_wide.columns)
     band_n = int(round(buffer_mult * n))
     prev: list[str] = []
+    recent_counts: deque[int] = deque(maxlen=20)
     for d in score_wide.index:
         sc = score_wide.loc[d]
         if eligible_wide is not None and d in eligible_wide.index:
             ok = eligible_wide.loc[d].reindex(sc.index).fillna(False).astype(bool)
             sc = sc[ok]
         ranked = list(sc.dropna().sort_values().index)
+        avail = len(ranked)
+        # 字段塌缩护栏：有效券数远低于近期常态 → 维持上期持仓，不塌缩选券
+        if coverage_floor > 0 and recent_counts:
+            norm = pd.Series(recent_counts).median()
+            if avail < norm * coverage_floor and prev:
+                if prev:
+                    w = 1.0 / len(prev)
+                    for c in prev:
+                        out.loc[d, c] = w
+                continue  # prev 不变，也不把塌缩日的稀疏计数污染常态基线
+        recent_counts.append(avail)
         if not ranked:
             prev = []
             continue

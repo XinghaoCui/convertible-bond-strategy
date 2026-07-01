@@ -270,6 +270,54 @@ class PortfolioCombineTest(unittest.TestCase):
         self.assertAlmostEqual(combo.iloc[0]["B"], 0.5)
 
 
+class TopnFieldCollapseGuardTest(unittest.TestCase):
+    """字段覆盖度塌缩护栏：某腿依赖的字段某日大面积缺失（如东财价值序列滞后，
+    只剩个别新券有值）时，topn_weights 不能把整层权重塌缩到那一两只券上，
+    而应维持上期持仓。参见 double_low_panel 中 premium/floor 字段的两周滞后。"""
+
+    def test_field_collapse_day_holds_previous_instead_of_single_bond(self):
+        # 10 只券、10 天：前 8 天字段完整，后 2 天只有新券 NEW 有值（模拟字段塌缩）
+        idx = pd.date_range("2024-01-01", periods=10, freq="B")
+        cols = [f"1100{i:02d}" for i in range(9)] + ["NEW"]
+        rng = np.random.RandomState(7)
+        score = pd.DataFrame(rng.rand(10, 10), index=idx, columns=cols)
+        # 后 2 天：除 NEW 外全部置 NaN（字段塌缩）
+        score.iloc[-2:, :9] = np.nan
+        w = topn_weights(score, None, n=5, buffer_mult=2.0)
+        last = w.iloc[-1]
+        held = last[last > 0]
+        # 塌缩日不应把权重全砸到 NEW 一只券上
+        self.assertGreater(len(held), 1,
+                            "字段塌缩日权重塌缩到单券，护栏失效")
+        self.assertLess(float(held.max()), 0.5,
+                        f"塌缩日最大单券权重 {float(held.max()):.3f} 过高，疑似超配")
+
+
+class LayeredFieldCollapseGuardTest(unittest.TestCase):
+    """三层组合护栏：def 层（依赖 premium/floor）、aggr 层（依赖 premium/conv_value）
+    在字段塌缩日不能塌缩到单券。复现 layered_vol18_floor70 的 123271 单券 37% bug。"""
+
+    def test_layered_def_aggr_dont_collapse_to_single_bond(self):
+        from src.backtest.run_drawdown_optimizations import _layered_weights_buffered
+        idx = pd.date_range("2024-01-01", periods=12, freq="B")
+        cols = [f"1100{i:02d}" for i in range(14)] + ["NEW"]
+        rng = np.random.RandomState(11)
+        raw = pd.DataFrame(rng.rand(12, 15), index=idx, columns=cols)
+        eligible = pd.DataFrame(True, index=idx, columns=cols)
+        # 字段完整前 10 天，后 2 天 premium/floor/conv_value 只剩 NEW 有值
+        field = {c: pd.DataFrame(rng.rand(12, 15) + 100, index=idx, columns=cols)
+                 for c in ["bond_price", "premium_em_pct", "conv_value_em", "bond_floor"]}
+        for c in ["premium_em_pct", "conv_value_em", "bond_floor"]:
+            field[c].iloc[-2:, :14] = np.nan  # 除 NEW 外全 NaN
+        w = _layered_weights_buffered(raw, eligible, field)
+        last = w.iloc[-1]
+        held = last[last > 0]
+        self.assertLess(float(held.max()), 0.30,
+                        f"塌缩日最大单券权重 {float(held.max()):.3f} 过高，layered 护栏失效")
+        self.assertNotAlmostEqual(float(last.get("NEW", 0.0)), 0.40, places=2,
+                                  msg="NEW 券吃到 def+aggr 两层全部权重，护栏失效")
+
+
 class UnifiedEntryTest(unittest.TestCase):
     def test_runner_routes_to_engine(self):
         score = _frame(WEEK, {"A": [1, 1, 1, 1, 1]})
