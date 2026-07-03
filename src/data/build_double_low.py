@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import numpy as np
 import pandas as pd
@@ -39,15 +40,72 @@ def _targets(limit):
     return a.head(limit) if limit else a
 
 
-def _build_one(code, stock_code, conv_price):
+def _value_freshness_floor(targets, probe_n: int = 8) -> str | None:
+    """探测东财价值序列的真实最新日期，作为缓存新鲜度下限。
+
+    探测券按成交额降序挑（06-24 教训：按双低分挑会选中退市/停牌券，把下限
+    错钉在旧日期）。对探测券强制绕过缓存重抓，取最大日期。全部失败返回 None，
+    此时退回永久缓存行为并打印警告，宁可字段旧也不放弃本次重建。
+    """
+    probe = targets.copy()
+    if "amount" in probe.columns and probe["amount"].notna().any():
+        probe = probe.sort_values("amount", ascending=False, na_position="last")
+    latest = None
+    for code in probe["bond_code"].dropna().astype(str).head(probe_n):
+        df = fetch_value_analysis(str(code).zfill(6), use_cache=False)
+        polite_sleep()
+        if df is None or df.empty:
+            continue
+        last = pd.to_datetime(df["date"], errors="coerce").max()
+        if pd.notna(last) and (latest is None or last > latest):
+            latest = last
+    if latest is None:
+        print("[build_double_low] 警告：价值序列新鲜度探测失败，本轮退回永久缓存口径"
+              "（premium/floor 字段可能停在旧日期）")
+        return None
+    floor = latest.date().isoformat()
+    print(f"[build_double_low] 价值序列数据源最新日：{floor}（缓存未达此日期的券将重抓）")
+    return floor
+
+
+def _prefetch_caches(targets, value_floor, workers: int = 4) -> None:
+    """并行预热 value_analysis 与 adj_logs 缓存，把网络等待从串行主循环里拆出来。
+
+    fetch_value_analysis / fetch_adj_logs 都是"缓存新鲜就直接读、不新鲜才联网"，
+    所以这里只是把联网部分并行化（每只券写各自的缓存文件，无共享状态）；
+    主循环随后按原有串行逻辑从缓存读取，计算路径完全不变。
+    4 个线程约等于 3 到 4 倍提速，同时把请求速率控制在礼貌范围内。
+    """
+    codes = [str(c).zfill(6) for c in targets["bond_code"].dropna().astype(str)]
+
+    def _warm(code: str) -> None:
+        try:
+            fetch_value_analysis(code, min_last_date=value_floor)
+        except Exception:  # noqa: BLE001 - 预热失败不致命，主循环还会再试
+            pass
+        try:
+            fetch_adj_logs(code)
+        except Exception:  # noqa: BLE001
+            pass
+
+    done = 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_warm, c) for c in codes]
+        for _ in as_completed(futures):
+            done += 1
+            if done % 50 == 0:
+                print(f"    [prefetch] 缓存预热 {done}/{len(codes)}")
+
+
+def _build_one(code, stock_code, conv_price, value_floor=None):
     """拼单只券的历史双低，主口径 value_analysis + 校验口径自建。"""
     cb = load_daily("cb", code)
     if cb is None or cb.empty:
         return None, None
     cb = cb[["date", "close"]].rename(columns={"close": "bond_price"})
 
-    va = fetch_value_analysis(code)            # 主口径
-    adj = fetch_adj_logs(code)                 # 校验口径所需下修记录
+    va = fetch_value_analysis(code, min_last_date=value_floor)   # 主口径
+    adj = fetch_adj_logs(code)                 # 校验口径所需下修记录（mtime TTL 7 天）
     recon = reconstruct_bond(code, stock_code, conv_price, adj)
 
     df = cb.copy()
@@ -85,12 +143,14 @@ def run(limit=None) -> dict:
     ensure_dirs()
     targets = _targets(limit)
     print(f"[build_double_low] 目标 {len(targets)} 只可交易券")
+    value_floor = _value_freshness_floor(targets)
+    _prefetch_caches(targets, value_floor)
 
     frames, no_data, n_revised = [], [], 0
     for i, row in enumerate(targets.itertuples(index=False), 1):
         code = str(row.bond_code).zfill(6)
-        df, revised = _build_one(code, str(row.stock_code).zfill(6), float(row.conv_price))
-        polite_sleep()
+        df, revised = _build_one(code, str(row.stock_code).zfill(6), float(row.conv_price),
+                                 value_floor=value_floor)
         if df is None:
             no_data.append(code)
         else:
