@@ -255,6 +255,41 @@ fonts、downward、build_charts 模式扫描），又修 9 处：
 验证（第二轮）：单测 78 → 84 全过（新增 _by_year 2、rp_three 护栏 2、HOLD 1、原子写 1）；
 仪表盘按修正口径重建并 Edge headless 真渲染复验。
 
+同日第三轮（用户要求逐文件逐行零遗漏，并修正所有被 bug 影响的数据）：
+
+一、补完最后一批逐行审查：trading_rules、run_optimizations、run_priority_optimizations、
+run_practical_optimizations、run_robustness、build_charts、聚宽主脚本、剩余 6 个测试文件、
+全部 __init__。发现并修复 1 处真隐患：run_priority_optimizations 的本地
+_layered_weights_buffered 是没有字段塌缩护栏的旧副本，用当前数据重跑会在 06-12 后的
+塌缩尾部单券超配，改为委托 run_drawdown_optimizations 的护栏版实现（参数不变）。
+聚宽 v3/v4/v5 为归档调试快照（全仓库零引用、不运行），确认无引用后不深审。
+
+二、抓到并修复全场最深的 bug：回测引擎跨进程不可复现：
+  发现路径：重跑 drawdown_optimizations 时基线（score 模式）与 06-29 JSON 差 0.18pp，
+  但该路径代码和数据都没变。用 git worktree 在旧提交上对照实验，进而发现同一份代码
+  同一份数据两次运行结果都不同（净值 1.9815 vs 1.9771），PYTHONHASHSEED 固定后可复现。
+  根因（探针逐层定位到 2021-01-25 的 113575）：清仓的 delta 是 -(shares*open)/open，
+  除法舍入可留 ±1e-18 级浮点尘埃；引擎用 shares != 0 判定持仓，尘埃被缓冲带当成
+  老持仓保留、后续被买回，组合从此分岔；尘埃的正负取决于成交循环里现金按 set 顺序
+  累加的浮点噪音，而 set 顺序随 PYTHONHASHSEED 变。8 年基线净值差可达 0.65%。
+  修复（TDD，先用价格对 100.0/100.74 造出确定性失败测试"幽灵持仓买回后暴跌"）：
+    - 成交循环改为 sorted(union) 按券代码排序遍历，消灭顺序依赖；
+    - 清仓后 |shares| < 1e-12 归零，尘埃不再是持仓。
+  验证：真数据基线在 PYTHONHASHSEED=0/1/42 下逐位一致（nav 1.957172066450）；
+  新增 tests/test_engine_determinism.py（跨进程种子测试 + 幽灵持仓测试），单测 84 → 86 全过。
+  既有 ReproducibilityTest 只覆盖同进程，抓不到这类问题，教训记下。
+
+三、被 bug 影响的数据全部修正：
+  - 在确定性引擎下最终重跑全部 9 个研究脚本（signal_lab / portfolio_combo /
+    rp_robustness / lowvol_robustness / tail_risk / regime_monitor / rp_dynamic_tilt /
+    holding_weight_study / drawdown_optimizations），reports/ 下 JSON 与 MD 全部换成
+    可复现口径。逐项核对后，此前写进文档的数字全部成立（RP_three OOS 1.25 / 50bp 1.11 /
+    回撤 -12.6%、配比 0.288/0.356/0.356、稳健性网格 [1.03,1.26]、regime +19.0/+5.5 与
+    -3.1/+5.9、tilt 与配权结论不变），裸基线规范值 10.99/-19.84/0.81 与文档一致。
+  - 仪表盘按确定性口径重建（dashboard_2026-07-03.html）并 Edge headless 真渲染验证。
+  - 说明：非确定性时代的历史 reports/*.md 是当时抽样值的存档，不回溯改写；
+    以本轮重跑产物为准。旧纸面日报里的口径 B 数字此前已声明作废。
+
 下一步优先级：
   1. 日常闭环照常：fetch_daily → run_daily。下次日报的 P&L 小节按修复后的口径 B 出数，
      与旧日报数字不可比，属预期；分年收益也换了跨年基数口径，与旧表逐年数字略有出入。

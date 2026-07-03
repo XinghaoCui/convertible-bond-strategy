@@ -292,7 +292,10 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, prev_close_ff, raw_close,
     cost = 0.0
     tw_sum = sum(target_weights.values()) if target_weights is not None else 0.0
     union = set(map(str, target)) | {b for b in shares[shares != 0].index if b in tradable_set}
-    for b in union:
+    # 按排序遍历：set 迭代顺序随 PYTHONHASHSEED 变，现金按不同顺序累加会产生
+    # 末位浮点噪音，跨进程结果不可复现（2026-07-03 实测同数据基线差 0.65% 净值，
+    # 放大机制见下方尘埃归零注释）。排序后全程逐位可复现。
+    for b in sorted(union):
         op = o.get(b)
         if op is None or not np.isfinite(op) or op <= 0:
             continue  # 停牌：无法成交，保持持有
@@ -356,6 +359,11 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, prev_close_ff, raw_close,
         cost += fee + slip_cost
         cash += cash_flow - fee
         shares[b] = shares[b] + delta_shares
+        # 尘埃归零：清仓的 delta 是 -(shares*open)/open，除法舍入可留 ±1e-18 级残渣。
+        # 引擎用 shares != 0 判定持仓，残渣会被缓冲带当成老持仓保留、later 被买回，
+        # 组合从此分岔（见 tests/test_engine_determinism.py 的幽灵持仓测试）。
+        if shares[b] != 0.0 and abs(shares[b]) < 1e-12:
+            shares[b] = 0.0
 
         if ctx is not None and rules is not None:
             ctx.trades.append({

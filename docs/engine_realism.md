@@ -27,6 +27,7 @@
 | 降换手缓冲带 | 持仓仍在 top(buffer_mult×N) 内则保留 | engine 缓冲段 |
 | 多腿组合 | 合成逐日目标权重后走同一引擎执行一次，不做净值事后混合 | portfolio.combine_weights |
 | 目标权重行语义 | 权重模式下调仓日整行 NaN 视为无指令、保持持仓；显式全 0 行视为清仓指令、卖到现金；绝不回退到按分数选券（2026-07-03 修复的回退漏洞） | engine `_rebalance` |
+| 跨进程可复现 | 成交循环按券代码排序遍历（set 顺序随 PYTHONHASHSEED 变）+ 清仓浮点尘埃归零（±1e-18 残渣曾被当持仓、致同数据不同进程结果漂移 0.65% 净值，2026-07-03 修复） | engine 成交段 + tests/test_engine_determinism.py |
 | 择时降仓 | 曝险转目标权重经引擎执行，降仓/回补计成本 | timing.exposure_to_target_weight |
 | 绩效指标 | 收益/年化/回撤/夏普/Calmar/波动/月胜率/换手/分年份/盈亏比/平均持仓天数/手续费/滑点/成交率/未成交分类/beta/alpha | metrics.py |
 

@@ -143,30 +143,17 @@ def _layered_weights(raw_score, eligible, field, core_n, defensive_n, aggressive
 
 
 def _layered_weights_buffered(raw_score, eligible, field) -> pd.DataFrame:
-    out = pd.DataFrame(0.0, index=raw_score.index, columns=raw_score.columns)
-    core_score, defensive_score, aggressive_score = _layer_scores(raw_score, field)
-    prev = {"core": [], "def": [], "aggr": []}
-    specs = [
-        ("core", core_score, 12, 24, 0.60),
-        ("def", defensive_score, 8, 16, 0.25),
-        ("aggr", aggressive_score, 5, 10, 0.15),
-    ]
-    for d in raw_score.index:
-        ok = eligible.loc[d].fillna(False).astype(bool)
-        for name, score, n, band_n, weight in specs:
-            ranked = list(score.loc[d][ok].dropna().sort_values().index)
-            band = set(ranked[:band_n])
-            kept = [c for c in prev[name] if c in band]
-            target = kept[:n]
-            for c in ranked:
-                if len(target) >= n:
-                    break
-                if c not in target:
-                    target.append(c)
-            prev[name] = target
-            _add_bucket(out, d, target, weight)
-        _normalize_row(out, d)
-    return out
+    """委托给 run_drawdown_optimizations 的带字段塌缩护栏实现。
+
+    本地旧副本没有护栏：premium/floor/conv_value 字段塌缩日（东财价值序列滞后
+    价格面板约两周）def/aggr 层会坍缩成个别新券、单券超配。用当前数据重跑本脚本
+    会中招，故 2026-07-03 起统一走护栏版，参数与旧副本一致（12/8/5，缓冲 x2）。
+    """
+    from src.backtest.run_drawdown_optimizations import (
+        _layered_weights_buffered as _guarded)
+
+    return _guarded(raw_score, eligible, field,
+                    layer_weights=(0.60, 0.25, 0.15), counts=(12, 8, 5), buffer_mult=2.0)
 
 
 def _downward_refined_score(down_raw, field) -> pd.DataFrame:
