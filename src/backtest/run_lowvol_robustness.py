@@ -177,8 +177,16 @@ def _report(out):
     lines.append(f"- **辅证（组合）**：RP_three 组合 OOS 夏普范围 [{min(combo_sharpe)}, {max(combo_sharpe)}]、"
                  f"回撤 [{min(combo_mdd)}%, {max(combo_mdd)}%]，带宽仅 {spread:.2f}。但要说清：低波腿只占约 35% "
                  f"权重、另两腿全程不变，组合被静态腿主导，所以组合带宽窄本就是预期内的，是辅助证据而非主证据。")
-    lines.append(f"- **过拟合检查**：60 日并非最优窗口（120 日组合 OOS 1.25/回撤 -11.65% 反而更好，60 日居中），"
-                 f"说明当初定 60 没有挑最甜的点，过拟合嫌疑低。")
+    best_win = max(WINDOWS, key=lambda w: W[w]["rp_three"]["cost20"]["oos"].get("sharpe") or -9)
+    cur_oos = W[60]["rp_three"]["cost20"]["oos"]
+    best_oos = W[best_win]["rp_three"]["cost20"]["oos"]
+    if best_win == 60:
+        lines.append(f"- **过拟合检查**：60 日恰为本轮 OOS 最优窗口（夏普 {cur_oos.get('sharpe')}）。"
+                     f"注意这是事后视角；好在跨窗口带宽小，参数并非孤峰。")
+    else:
+        lines.append(f"- **过拟合检查**：60 日并非最优窗口（{best_win} 日组合 OOS 夏普 {best_oos.get('sharpe')}/"
+                     f"回撤 {best_oos.get('max_drawdown_pct')}% 更好，60 日 {cur_oos.get('sharpe')} 居中），"
+                     f"说明当初定 60 没有挑最甜的点，过拟合嫌疑低。")
     if single_stable:
         lines.append(f"- **结论：防守力不依赖窗口选择**。cb_lowvol 的低回撤是'低波因子'的稳健性质，窗口在 "
                      f"20~120 天间任取都成立。诚实边界里'若低波因子失效则回撤退化'的风险依然成立"

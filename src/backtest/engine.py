@@ -81,6 +81,8 @@ def run_backtest(
 
     target_weight_wide 传入时按逐券目标权重交易。若单日权重和小于 1，剩余部分保留现金；
     若权重和大于 1，则归一化到 100% 仓位，避免误传参数造成杠杆。
+    调仓日权重行的语义：整行 NaN（或行缺失）＝当日无指令，保持现有持仓不交易；
+    显式全 0 行＝清仓指令，卖出到现金。权重模式下绝不回退到按 score 选 top-N。
 
     rules（CBTradingRules）传入时启用真实成交模型：分项费用、滑点、最小交易单位、
     成交量约束、停牌/涨跌停不可成交。不传时退化为历史基线口径（cost_bps / cost_bps_wide），
@@ -238,15 +240,20 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, prev_close_ff, raw_close,
             elig = elig[ok]
 
     target_weights = None
-    if target_weight_wide is not None and sd in target_weight_wide.index:
-        tw = target_weight_wide.loc[sd].reindex(elig.index).fillna(0.0)
+    if target_weight_wide is not None:
+        row = target_weight_wide.loc[sd] if sd in target_weight_wide.index else None
+        if row is None or not row.notna().any():
+            # 权重模式下当日无指令（行缺失/整行 NaN）：保持现有持仓，不交易。
+            # 绝不回退到按分数选 top-N——调用方普遍把权重表自身当 score_wide 传，
+            # 回退会选出毫无意义的券（假信号）。要清仓请传显式全 0 行。
+            return cash, shares, int((shares != 0).sum()), 0.0, 0.0, 0.0
+        tw = row.reindex(elig.index).fillna(0.0)
         tw = tw[tw > 0]
         target = list(map(str, tw.sort_values(ascending=False).index))
-        if len(target):
-            weight_sum = float(tw.sum())
-            if weight_sum > 1.0:
-                tw = tw / weight_sum
-            target_weights = tw.to_dict()
+        weight_sum = float(tw.sum())
+        if weight_sum > 1.0:
+            tw = tw / weight_sum
+        target_weights = tw.to_dict()   # 可能为空 dict：显式全零行 = 清仓到现金
     ranked = list(elig.sort_values().index)        # 双低分升序，最好的在前
     if target_weights is not None:
         pass
@@ -283,16 +290,16 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, prev_close_ff, raw_close,
 
     traded_value = 0.0
     cost = 0.0
+    tw_sum = sum(target_weights.values()) if target_weights is not None else 0.0
     union = set(map(str, target)) | {b for b in shares[shares != 0].index if b in tradable_set}
     for b in union:
         op = o.get(b)
         if op is None or not np.isfinite(op) or op <= 0:
             continue  # 停牌：无法成交，保持持有
         if target_weights is not None:
-            weight_sum = sum(target_weights.values())
             scale = 1.0
-            if port_val > 0 and weight_sum > 0:
-                desired_total = port_val * weight_sum
+            if port_val > 0 and tw_sum > 0:
+                desired_total = port_val * tw_sum
                 if desired_total > alloc_base:
                     scale = alloc_base / desired_total if desired_total > 0 else 0.0
             tgt_val = port_val * float(target_weights.get(str(b), 0.0)) * scale
@@ -385,8 +392,8 @@ def _apply_volume_cap(b, d, delta_shares, ctx: _ExecContext):
     rules = ctx.rules
     if rules is None or rules.volume_cap_pct is None or ctx.vol_w is None:
         return delta_shares, None
-    if ctx.initial_capital is None:
-        return delta_shares, None  # 无初始资金无法把份额换算成真实张数，跳过该约束
+    if ctx.initial_capital is None or ctx.initial_capital <= 0:
+        return delta_shares, None  # 无初始资金（或病态的非正值）无法换算真实张数，跳过该约束
     vol = ctx.vol_w.loc[d].get(b)
     if vol is None or not np.isfinite(vol) or vol <= 0:
         return delta_shares, None
@@ -401,7 +408,7 @@ def _apply_volume_cap(b, d, delta_shares, ctx: _ExecContext):
 
 def _round_to_lot(delta_shares, op, rules: CBTradingRules, initial_capital) -> float:
     """按最小交易单位取整（向零取整，避免超买）。需要初始资金把份额换算成真实张数。"""
-    if rules.min_lot <= 1 or initial_capital is None:
+    if rules.min_lot <= 1 or initial_capital is None or initial_capital <= 0:
         return delta_shares
     real = delta_shares * initial_capital                    # 真实张数（带符号）
     lots = np.trunc(abs(real) / rules.min_lot)

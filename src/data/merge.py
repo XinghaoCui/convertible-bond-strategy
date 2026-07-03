@@ -47,6 +47,11 @@ def merge_universe(
             base["outstanding_size"] = base["outstanding_size"].where(
                 base["outstanding_size"].notna(), base["issue_size"]
             )
+    else:
+        # 集思录整表缺失时 in_redeem_universe 全为 False，可交易性判断只剩
+        # 溢价率/新浪两条通道。打印警告让人知道这份快照的该字段不可信。
+        print("[merge] 警告：本轮集思录数据缺失，in_redeem_universe 全为 False，"
+              "到期/强赎/剩余规模字段未补充，本快照相关判断按降级口径看待")
 
     # 计算双低分：现价 + 转股溢价率（溢价率已是百分数）
     base["double_low_score"] = _compute_double_low(base)

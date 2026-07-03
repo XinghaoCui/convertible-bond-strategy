@@ -26,7 +26,7 @@ import plotly.io as pio
 from src.config import DATA_DIR, REPORTS_DIR, ensure_dirs
 
 _PLACEHOLDER = '<div class="placeholder">暂无数据：{reason}</div>'
-_PAPER_STRATEGIES = ["baseline_buffer", "layered_vol18_floor70"]
+_PAPER_STRATEGIES = ["baseline_buffer", "layered_vol18_floor70", "rp_three"]
 
 
 # ---------------------------------------------------------------------------
@@ -85,7 +85,9 @@ def _collect_rp_three(score, open_w, close_w) -> dict | None:
         legs = leg_signals(score.index, score.columns, close_w)
         weights = build_rp_three_weights(legs, eligible, coeffs=list(RP_THREE_DEFAULT_COEFFS),
                                          n_hold=20, buffer_mult=2.0)
-        result = run_cb_backtest(weights, open_w, close_w, n_hold=20, freq="W",
+        # score_wide 传 raw 信号而非权重表：引擎用它做候选资格判定，
+        # 权重表当 score 传只是碰巧能跑（权重行恰好稠密），不符合接口约定
+        result = run_cb_backtest(raw, open_w, close_w, n_hold=20, freq="W",
                                  cost_bps=10.0, target_weight_wide=weights)
         return {"nav": result.nav, "metrics": compute_metrics(result.nav, result.turnover)}
     except Exception:  # noqa: BLE001 - 组合候选失败不应拖垮整个仪表盘
@@ -133,20 +135,20 @@ def collect_paper() -> dict:
     except ImportError:
         pnl = None
     for strat in _PAPER_STRATEGIES:
+        # 持仓图需要最新信号日目录下的订单；但 rp_three 的信号日可能因字段护栏
+        # 回退到更早的目录，订单不在最新目录时仍要算它的 P&L 曲线，不能整个跳过
         orders = os.path.join(latest, strat, "orders.csv")
-        if not os.path.exists(orders):
-            continue
-        try:
-            df = pd.read_csv(orders, dtype={"bond_code": str})
-        except OSError:
-            continue
-        if "target_weight" not in df.columns:
-            continue
-        held = df[pd.to_numeric(df["target_weight"], errors="coerce") > 0].copy()
-        if len(held):
-            held = held.sort_values("target_weight", ascending=False)
-            keep = [c for c in ["bond_code", "bond_name", "target_weight"] if c in held.columns]
-            out["holdings"][strat] = held[keep]
+        if os.path.exists(orders):
+            try:
+                df = pd.read_csv(orders, dtype={"bond_code": str})
+            except OSError:
+                df = None
+            if df is not None and "target_weight" in df.columns:
+                held = df[pd.to_numeric(df["target_weight"], errors="coerce") > 0].copy()
+                if len(held):
+                    held = held.sort_values("target_weight", ascending=False)
+                    keep = [c for c in ["bond_code", "bond_name", "target_weight"] if c in held.columns]
+                    out["holdings"][strat] = held[keep]
         if pnl is not None:
             nav_res = pnl.paper_nav(strat)
             if nav_res is not None:
@@ -154,7 +156,7 @@ def collect_paper() -> dict:
             periods = pnl.holding_period_pnl(strat)
             if periods:
                 out["periods"][strat] = periods
-    return out if out["holdings"] else {}
+    return out if (out["holdings"] or out["nav"]) else {}
 
 
 # ---------------------------------------------------------------------------

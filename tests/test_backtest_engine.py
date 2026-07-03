@@ -258,6 +258,52 @@ class FormulaTest(unittest.TestCase):
         self.assertAlmostEqual(double_low, 130.0 + (130.0 / 120.0 - 1.0) * 100.0)
 
 
+class WeightModeNoFallbackTest(unittest.TestCase):
+    """权重模式（target_weight_wide）下，引擎绝不回退到按分数选 top-N。
+
+    背景：旧实现里，调仓日的权重行若无正权重（整行 NaN 或全 0），target_weights
+    保持 None，代码落入 ranked[:n_hold] 的分数排序回退。而调用方普遍把权重表
+    自身当 score_wide 传，回退时会选出毫无意义的券（假信号）。正确语义：
+      - 整行 NaN（无指令）→ 保持现有持仓不动
+      - 显式全 0（清仓指令）→ 卖出到现金
+    """
+
+    def test_nan_weight_row_holds_positions_not_score_fallback(self):
+        # 第一个调仓日买入 A；第二个调仓日权重行全 NaN → 应继续持有 A，
+        # 不得回退到分数排序买入 B（B 分数更优且随后暴跌，可区分两种行为）。
+        score = _frame(WEEK, {"A": [2, 2, 2, 2, 2], "B": [1, 1, 1, 1, 1]})
+        open_w = _frame(WEEK, {"A": [100] * 5, "B": [100] * 5})
+        close_w = _frame(WEEK, {"A": [100] * 5, "B": [100, 100, 100, 100, 50]})
+        nan = float("nan")
+        weights = _frame(WEEK, {"A": [nan, 1.0, nan, nan, nan],
+                                "B": [nan] * 5})
+        result = run_backtest(score, open_w, close_w, n_hold=1, freq="W", cost_bps=0,
+                              target_weight_wide=weights)
+        # 若回退买了 B：B 从 100 跌到 50，nav=0.5；正确持有 A 则 nav=1.0
+        self.assertAlmostEqual(result.nav.loc[pd.Timestamp("2024-01-15")], 1.0)
+        self.assertAlmostEqual(result.turnover.loc[pd.Timestamp("2024-01-15")], 0.0)
+
+    def test_explicit_zero_weight_row_liquidates_to_cash(self):
+        # 第一个调仓日买入 A；第二个调仓日权重显式为 0（清仓指令）→ 卖出到现金。
+        # 旧回退行为会重新按分数选回 A、继续吃 A 的上涨，可区分。
+        score = _frame(WEEK, {"A": [1, 1, 1, 1, 1]})
+        open_w = _frame(WEEK, {"A": [100] * 5})
+        close_w = _frame(WEEK, {"A": [100, 100, 100, 100, 200]})
+        nan = float("nan")
+        weights = _frame(WEEK, {"A": [nan, 1.0, nan, 0.0, nan]})
+        result = run_backtest(score, open_w, close_w, n_hold=1, freq="W", cost_bps=0,
+                              target_weight_wide=weights)
+        # 清仓后现金 1.0，不再跟随 A 涨到 200（旧回退行为 nav=2.0）
+        self.assertAlmostEqual(result.nav.loc[pd.Timestamp("2024-01-15")], 1.0)
+        self.assertAlmostEqual(result.turnover.loc[pd.Timestamp("2024-01-15")], 1.0)
+
+    def test_round_to_lot_guards_zero_capital(self):
+        # initial_capital=0 是病态输入：取整应退化为不取整，不得除零/产出 NaN
+        from src.backtest.engine import _round_to_lot
+        out = _round_to_lot(0.5, 100.0, DEFAULT_CB_RULES, 0)
+        self.assertAlmostEqual(out, 0.5)
+
+
 class PortfolioCombineTest(unittest.TestCase):
     def test_combine_weights_no_leverage(self):
         """多腿合并权重逐日归一化到 ≤1，不产生杠杆。"""

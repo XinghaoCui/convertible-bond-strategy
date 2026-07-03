@@ -43,10 +43,9 @@ def topn_weights(score_wide: pd.DataFrame, eligible_wide: pd.DataFrame | None,
         if coverage_floor > 0 and recent_counts:
             norm = pd.Series(recent_counts).median()
             if avail < norm * coverage_floor and prev:
-                if prev:
-                    w = 1.0 / len(prev)
-                    for c in prev:
-                        out.loc[d, c] = w
+                w = 1.0 / len(prev)
+                for c in prev:
+                    out.loc[d, c] = w
                 continue  # prev 不变，也不把塌缩日的稀疏计数污染常态基线
         recent_counts.append(avail)
         if not ranked:

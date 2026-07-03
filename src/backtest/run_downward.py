@@ -165,7 +165,8 @@ def _write_report(res, today):
              "公司下修历史与现金压力），是更大的工程，且未必能稳健交易。")
     L.append(f"\n> 候选信号 = 转股价值最低的 N 只（深度低于转股价、下修概率高、偏债）；"
              f"债底健康度过滤价格 ≥ 债底×{res['floor_ratio']}，剔除疑似违约券；到期≥1 年。"
-             f"混合是双低与下修两 sleeve 按日收益等权。")
+             f"混合是双低与下修两腿先合成同一张逐日目标权重表，再走统一引擎执行一次，"
+             f"不做净值事后混合。")
     report = "\n".join(L)
     (REPORTS_DIR / f"downward_{today}.md").write_text(report, encoding="utf-8")
     (REPORTS_DIR / f"downward_{today}.json").write_text(

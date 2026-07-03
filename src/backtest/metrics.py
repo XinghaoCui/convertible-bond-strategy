@@ -48,9 +48,15 @@ def _max_drawdown(nav: pd.Series) -> float:
 
 
 def _by_year(nav: pd.Series) -> dict:
+    """分年收益。基数用上一年最后一个净值：若用当年首日净值做基数，
+    每年第一个交易日的收益会被静默丢掉（一年丢一天，长样本累计偏差可观）。
+    首年没有上一年，用自身首日净值。"""
     out = {}
+    prev_last = None
     for y, g in nav.groupby(nav.index.year):
-        out[int(y)] = round((g.iloc[-1] / g.iloc[0] - 1) * 100, 2)
+        base = prev_last if prev_last is not None else g.iloc[0]
+        out[int(y)] = round((g.iloc[-1] / base - 1) * 100, 2)
+        prev_last = g.iloc[-1]
     return out
 
 

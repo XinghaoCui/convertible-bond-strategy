@@ -78,7 +78,10 @@ def _save_positions(strategy: str, positions_after: pd.DataFrame) -> None:
         current = current[current["strategy"].astype(str) != strategy]
     merged = pd.concat([current, positions_after], ignore_index=True)
     merged = merged.reindex(columns=POSITION_COLUMNS)
-    merged.to_csv(POSITIONS_PATH, index=False, encoding="utf-8-sig")
+    # 先写临时文件再原子替换：写入中途崩溃不会留下半截的 positions.csv
+    tmp = POSITIONS_PATH.with_suffix(".tmp")
+    merged.to_csv(tmp, index=False, encoding="utf-8-sig")
+    tmp.replace(POSITIONS_PATH)
 
 
 def _choose_date(date: str | None) -> str:
@@ -166,7 +169,9 @@ def _positions_after(orders: pd.DataFrame, review: pd.DataFrame) -> pd.DataFrame
             fill_ratio = _fill_ratio(r)
             new_weight = cw + (tw - cw) * fill_ratio
         else:
-            new_weight = tw if status == "HOLD" else cw
+            # HOLD 与未成交（PLANNED/SKIPPED 等）都保持当前权重：没发生的交易
+            # 不能把权重悄悄挪到目标值
+            new_weight = cw
         if abs(new_weight) <= 1e-8:
             continue
         rows.append({
@@ -235,8 +240,17 @@ def _plot_review(signal_date: str, strategy: str, review: pd.DataFrame, day_dir:
 def _fill_ratio(row: pd.Series) -> float:
     planned = abs(_to_float(row.get("planned_amount")) or 0.0)
     actual = abs(_to_float(row.get("actual_amount")) or 0.0)
-    if planned <= 0 or actual <= 0:
+    if planned <= 0:
         return 1.0
+    if actual <= 0:
+        status = str(row.get("status", "")).upper()
+        if status == "PARTIAL":
+            # PARTIAL 却没填 actual_amount 是矛盾数据：按未成交处理并提醒补录。
+            # 不能默认全额成交——那会把部分成交伪装成到位，悄悄污染持仓权重。
+            print(f"[paper_review] 警告：订单 {row.get('order_id', '?')} 状态 PARTIAL "
+                  f"但缺 actual_amount，本次按未成交处理，请补录成交金额后重跑复盘")
+            return 0.0
+        return 1.0  # FILLED 缺金额：纸面口径按计划全额成交
     return max(0.0, min(actual / planned, 1.0))
 
 
@@ -299,7 +313,8 @@ def _render_report(signal_date: str, strategy: str, orders: pd.DataFrame, review
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--strategy", default="baseline_buffer",
-                        choices=["baseline_buffer", "layered_ma60", "layered_vol18_floor70"])
+                        choices=["baseline_buffer", "layered_ma60", "layered_vol18_floor70",
+                                 "rp_three"])
     parser.add_argument("--date", default=None)
     parser.add_argument("--assume-paper-filled", action="store_true")
     parser.add_argument("--update-positions", action="store_true")

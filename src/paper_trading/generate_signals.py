@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+from collections import deque
 from pathlib import Path
 
 import matplotlib
@@ -131,6 +132,27 @@ def _ensure_journals() -> None:
         pd.DataFrame(columns=TRADE_COLUMNS).to_csv(TRADES_PATH, index=False, encoding="utf-8-sig")
 
 
+def _latest_covered_date(counts: pd.Series, window: int = 20, floor: float = 0.6):
+    """顺序扫描覆盖度序列，返回最后一个"覆盖不低于近期常态×floor"的日期。
+
+    基线只由正常日构成：低于阈值的稀疏日既不被选中、也不进基线（与
+    portfolio.topn_weights 的护栏同构），稀疏期再长也拖不垮常态中位数。
+    旧法 tail(N) 中位数会把稀疏日自身算进"常态"，稀疏期一超过窗口一半
+    中位数就塌到稀疏水平、护栏失效（2026-07-03 审查发现）。
+    没有任何可选日期时返回 None。
+    """
+    recent: deque[int] = deque(maxlen=window)
+    chosen = None
+    for day, c in counts.items():
+        if recent:
+            norm = pd.Series(recent).median()
+            if c < norm * floor:
+                continue  # 稀疏日：跳过，也不污染常态基线
+        recent.append(int(c))
+        chosen = day
+    return chosen
+
+
 def _choose_date(score: pd.DataFrame, close: pd.DataFrame, date: str | None) -> pd.Timestamp:
     if date:
         d = pd.Timestamp(date)
@@ -144,12 +166,11 @@ def _choose_date(score: pd.DataFrame, close: pd.DataFrame, date: str | None) -> 
     # 横截面覆盖度护栏：个别新券或滞后券会让某交易日只有极少数券有数据
     # （例如新券上市头几天独占面板），直接选这种稀疏日会清掉整组持仓换成
     # 一两只券，产生假信号。要求信号日的有效券数不低于近期常态的 60%，
-    # 否则回退到最近一个覆盖完整的交易日。
+    # 否则回退到最近一个覆盖完整的交易日（基线维护见 _latest_covered_date）。
     counts = score.loc[valid].notna().sum(axis=1)
-    recent_norm = counts.tail(20).median()
-    threshold = recent_norm * 0.6 if pd.notna(recent_norm) else 0
-    full = counts.index[counts >= threshold]
-    chosen = full[-1] if len(full) else valid[-1]
+    chosen = _latest_covered_date(counts)
+    if chosen is None:
+        chosen = valid[-1]
     if chosen != valid[-1]:
         skipped = [str(d.date()) for d in valid[valid > chosen]]
         print(f"[paper] 跳过覆盖不足的交易日 {skipped}（券数远低于近期常态），"
@@ -162,15 +183,14 @@ def _rp_three_signal_date(premium_wide: pd.DataFrame, prefer: pd.Timestamp) -> p
 
     premium_em_pct/bond_floor 来自东财价值序列、更新滞后于价格面板，最新尾部常近乎全空。
     用 ≤prefer 范围内、覆盖度达近期常态 60% 的最近交易日，避免两条腿塌缩成个别券。
+    基线维护与 _choose_date 同构（顺序扫描，塌缩日不进基线）。
     """
     cov = premium_wide.notna().sum(axis=1)
     cov = cov[cov.index <= prefer]
     if len(cov) == 0:
         return prefer
-    recent_norm = cov[cov > 0].tail(40).median()
-    threshold = recent_norm * 0.6 if pd.notna(recent_norm) and recent_norm > 0 else 1
-    good = cov.index[cov >= threshold]
-    return pd.Timestamp(good[-1]) if len(good) else prefer
+    chosen = _latest_covered_date(cov, window=40)
+    return pd.Timestamp(chosen) if chosen is not None else prefer
 
 
 def _latest_panel(signal_date: pd.Timestamp) -> pd.DataFrame:

@@ -37,6 +37,50 @@ class TestHoldingPeriodReturn(unittest.TestCase):
         self.assertEqual(ret, 0.0)
         self.assertEqual(skipped, 0)
 
+    def test_zero_end_price_skipped_not_counted_as_total_loss(self):
+        # 面板里存在价格为 0 的退市/违约券（数据缺陷），末价 0 应跳过该券，
+        # 不能当成真实的 -100% 收益计入组合
+        weights = {"A": 0.5, "B": 0.5}
+        start_px = {"A": 100.0, "B": 100.0}
+        end_px = {"A": 110.0, "B": 0.0}
+        ret, skipped = pnl._period_return(weights, start_px, end_px)
+        self.assertAlmostEqual(ret, 10.0, places=4)
+        self.assertEqual(skipped, 1)
+
+
+class TestSignalWeightsToTargetWide(unittest.TestCase):
+    """口径 B 的权重铺表：信号日权重要落到引擎会真正读取的周调仓日上。
+
+    引擎只在自己的周调仓日（每周最后交易日）读 target_weight_wide；
+    纸面信号日往往不是周调仓日，直接按信号日填表引擎一行都读不到，
+    权重行全 NaN 时旧引擎还会回退成按分数选 top-N（假信号）。
+    正确做法：每个信号日的权重放到其后第一个周调仓日，其余日保持 NaN
+    （新引擎语义：NaN 行 = 无指令 = 持仓不动，等价买入持有）。
+    """
+
+    def test_signal_lands_on_next_weekly_rebalance_day(self):
+        index = pd.bdate_range("2026-06-01", periods=15)  # 06-01 ~ 06-19
+        cols = ["A", "B"]
+        wide = pnl._signal_weights_to_target_wide(
+            {"2026-06-03": {"A": 0.5}}, index, cols, start="2026-06-03")
+        # 06-03 是周三，所在周最后交易日为 06-05 → 权重应落在 06-05
+        self.assertAlmostEqual(wide.loc[pd.Timestamp("2026-06-05"), "A"], 0.5)
+        self.assertTrue(wide.loc[pd.Timestamp("2026-06-03")].isna().all())
+        # 其后没有新信号的周调仓日应保持 NaN（无指令=持仓不动）
+        self.assertTrue(wide.loc[pd.Timestamp("2026-06-12")].isna().all())
+        self.assertTrue(wide.loc[pd.Timestamp("2026-06-19")].isna().all())
+
+    def test_two_signals_map_to_their_own_weeks(self):
+        index = pd.bdate_range("2026-06-01", periods=15)
+        cols = ["A", "B"]
+        wide = pnl._signal_weights_to_target_wide(
+            {"2026-06-03": {"A": 1.0}, "2026-06-10": {"B": 1.0}},
+            index, cols, start="2026-06-03")
+        self.assertAlmostEqual(wide.loc[pd.Timestamp("2026-06-05"), "A"], 1.0)
+        self.assertAlmostEqual(wide.loc[pd.Timestamp("2026-06-12"), "B"], 1.0)
+        # 新信号行用显式 0 打底：A=0 是"卖出 A"的明确指令，不是 NaN（无指令）
+        self.assertAlmostEqual(wide.loc[pd.Timestamp("2026-06-12"), "A"], 0.0)
+
 
 class TestHoldingPeriodPnl(unittest.TestCase):
     def test_no_positions_does_not_raise(self):

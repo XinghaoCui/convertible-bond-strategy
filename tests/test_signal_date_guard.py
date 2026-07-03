@@ -12,7 +12,7 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from src.paper_trading.generate_signals import _choose_date
+from src.paper_trading.generate_signals import _choose_date, _rp_three_signal_date
 
 
 def _make_panels():
@@ -44,6 +44,21 @@ class TestSignalDateGuard(unittest.TestCase):
         # 显式指定日期时不应用护栏，按用户指定返回
         self.assertEqual(chosen, dates[12])
 
+    def test_persistent_sparse_tail_still_skipped(self):
+        # 稀疏期一旦拖长（超过近期窗口一半），旧的 tail(20) 中位数会被稀疏日
+        # 自身拉低到稀疏水平，护栏失效。护栏基线必须只由"正常日"构成。
+        dates = pd.bdate_range("2026-05-01", periods=32)
+        bonds = [f"1230{i:02d}" for i in range(300)]
+        score = pd.DataFrame(index=dates, columns=bonds, dtype=float)
+        close = pd.DataFrame(index=dates, columns=bonds, dtype=float)
+        score.iloc[:20, :] = 100.0
+        close.iloc[:20, :] = 110.0
+        # 后 12 天只有 1 只券有数据（字段/数据源持续塌缩）
+        score.iloc[20:, 0] = 358.0
+        close.iloc[20:, 0] = 203.0
+        chosen = _choose_date(score, close, None)
+        self.assertEqual(chosen, dates[19])
+
     def test_full_coverage_picks_latest(self):
         dates = pd.bdate_range("2026-06-01", periods=5)
         bonds = [f"1230{i:02d}" for i in range(50)]
@@ -51,6 +66,26 @@ class TestSignalDateGuard(unittest.TestCase):
         close = pd.DataFrame(110.0, index=dates, columns=bonds)
         chosen = _choose_date(score, close, None)
         # 覆盖一直完整时，正常选最后一个交易日
+        self.assertEqual(chosen, dates[-1])
+
+
+class TestRpThreeSignalDateGuard(unittest.TestCase):
+    def test_persistent_sparse_premium_tail_falls_back(self):
+        # premium 字段塌缩期超过窗口一半时，旧的 tail(40) 中位数基线会被稀疏日
+        # 拉低到稀疏水平、护栏失效。基线必须只由正常日构成。
+        dates = pd.bdate_range("2026-04-01", periods=40)
+        bonds = [f"1230{i:02d}" for i in range(300)]
+        prem = pd.DataFrame(index=dates, columns=bonds, dtype=float)
+        prem.iloc[:15, :] = 20.0          # 前 15 天全市场有 premium
+        prem.iloc[15:, 0] = 30.0          # 后 25 天只剩 1 只新券有值（字段塌缩）
+        chosen = _rp_three_signal_date(prem, prefer=dates[-1])
+        self.assertEqual(chosen, dates[14])
+
+    def test_full_coverage_returns_prefer(self):
+        dates = pd.bdate_range("2026-04-01", periods=10)
+        bonds = [f"1230{i:02d}" for i in range(50)]
+        prem = pd.DataFrame(20.0, index=dates, columns=bonds)
+        chosen = _rp_three_signal_date(prem, prefer=dates[-1])
         self.assertEqual(chosen, dates[-1])
 
 

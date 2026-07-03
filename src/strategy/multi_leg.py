@@ -6,8 +6,8 @@
     low_premium  纯低溢价率——进攻腿，OOS 夏普高(1.1+)但单腿回撤大(-30%)
     cb_lowvol    转债低波——防守腿，OOS 回撤极小(-7%)、夏普稳(0.95)
     debt_floor   债底溢价率——价值腿，夏普稳健(0.9)、成本韧性好
-  三腿风险平价组合 OOS 夏普 1.21、回撤 -12.6%，全面优于双低(0.71/-15.3%)，
-  且参数(N/buffer)与配比(±30%扰动 std 0.011)均不敏感。
+  三腿风险平价组合 OOS 夏普 1.25、回撤 -12.6%，全面优于双低(0.71/-15.3%)，
+  且参数(N/buffer)与配比(±30%扰动 std 0.015)均不敏感（2026-07-03 修复引擎后重算口径）。
 
 诚实边界：IS 段夏普仅 0.58、2018-2022 滚动窗口偏弱，OOS 优势部分受益于 2023+ 低溢价/
 低波占优的 regime。因此作为与双低【并行】的候选进纸面盘，不无条件替换主策略。
@@ -27,9 +27,11 @@ RP_THREE_LEGS = ("low_premium", "cb_lowvol", "debt_floor")
 IS_END = "2022-12-30"
 
 # 固化的风险平价配比（来自 run_portfolio_combo 实测的 IS 段波动倒数，按 RP_THREE_LEGS 顺序）。
-# 稳健性已证明配比极不敏感（±30% 扰动 OOS 夏普 std 仅 0.011，等权亦可），故纸面盘等
+# 稳健性已证明配比极不敏感（±30% 扰动 OOS 夏普 std 仅 0.015，等权亦可），故纸面盘等
 # 在线场景直接用此固定配比，无需每次重跑各腿回测估配比。研究/回测仍可用 risk_parity_coeffs 现算。
-RP_THREE_DEFAULT_COEFFS = (0.289, 0.354, 0.357)
+# 2026-07-03 按修复后引擎重估（修复前 cb_lowvol 单腿开头 30 天被引擎回退行为污染，
+# 旧值 0.289/0.354/0.357），数值变化在 ±0.002 内，印证配比不敏感。
+RP_THREE_DEFAULT_COEFFS = (0.288, 0.356, 0.356)
 
 
 def leg_signals(index: pd.Index, columns: pd.Index, close_wide: pd.DataFrame) -> dict:
@@ -60,7 +62,7 @@ def is_window_vol(nav: pd.Series) -> float:
 
 
 def risk_parity_coeffs(leg_navs: dict, names=RP_THREE_LEGS) -> list:
-    """风险平价配比 = 各腿 IS 段波动倒数归一化。配比对结果不敏感（±30%扰动 std 0.011），
+    """风险平价配比 = 各腿 IS 段波动倒数归一化。配比对结果不敏感（±30%扰动 std 0.015），
     等权亦可；此处用风险平价是为口径一致、可解释。"""
     vols = np.array([is_window_vol(leg_navs[n]) for n in names])
     inv = 1.0 / vols

@@ -194,9 +194,11 @@ def _plot_daily(rows: list[dict], out_dir: Path) -> dict[str, Path]:
     charts["daily_turnover"] = path
 
     fig, ax = plt.subplots(figsize=(7.2, 4.2))
-    x = range(len(df))
-    ax.bar(x, df["buy_amount"], label="BUY", color="#3b82f6")
-    ax.bar(x, df["sell_amount"], bottom=df["buy_amount"], label="SELL", color="#ef4444")
+    x = list(range(len(df)))
+    width = 0.38
+    # 买卖金额并排画：堆叠会让读者误以为柱高是"总交易金额"，语义上买入和卖出不该相加
+    ax.bar([i - width / 2 for i in x], df["buy_amount"], width=width, label="BUY", color="#3b82f6")
+    ax.bar([i + width / 2 for i in x], df["sell_amount"], width=width, label="SELL", color="#ef4444")
     ax.set_title("Daily Planned Trade Amount")
     ax.set_ylabel("amount")
     ax.set_xlabel("")
@@ -231,7 +233,7 @@ def _pnl_summary(rows: list[dict]) -> str:
             last = periods[-1]
             parts.append(f'最近区间 {last["start"]}→{last["end"]} 组合收益 '
                          f'{last["portfolio_return_pct"]:.2f}%')
-        if nav_res is not None and len(nav_res["nav"]):
+        if nav_res is not None and len(nav_res["nav"]) > 1 and nav_res["nav"].iloc[0] > 0:
             nav = nav_res["nav"]
             cum = (nav.iloc[-1] / nav.iloc[0] - 1.0) * 100
             parts.append(f'累计盯市净值 {nav.iloc[-1] / nav.iloc[0]:.4f}（{cum:+.2f}%）')

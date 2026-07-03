@@ -83,6 +83,17 @@ def _market_vol(close_w, eligible):
     return eq_ret.rolling(VOL_WIN, min_periods=VOL_WIN // 2).std() * np.sqrt(244)
 
 
+def weekly_light(green: pd.Series, wk_index: pd.DatetimeIndex) -> pd.Series:
+    """周收益分组用的灯色：必须用"该周起点（上周末）"已知的灯，无前视（纯函数）。
+
+    green.resample("W").last() 的标签是本周末——直接 reindex 到同标签的周收益上，
+    等于用含本周自身数据算出的灯给本周收益分组，是前视（2026-07-03 审查发现，
+    初版正是这样写的，注释却声称"该周起点"）。shift(1) 之后才是上周末的灯。
+    """
+    g = green.resample("W").last().shift(1)
+    return g.reindex(wk_index).fillna(False).astype(bool)
+
+
 def current_regime_snapshot(prem_median, prem_baseline, mkt_vol, factor_mom):
     """当前 regime 灯色快照（纯函数，供研究脚本与纸面盘日报共用）。
 
@@ -148,8 +159,8 @@ def main():
     # --- 把灯色对齐到"周收益"口径，比 RP_three vs 双低在绿/红灯周的表现 ---
     rp_wk = rp_nav.resample("W").last().dropna().pct_change().dropna()
     dl_wk = leg_nav["double_low"].resample("W").last().dropna().pct_change().dropna()
-    # 每个周收益用"该周起点的灯色"（即 ≤ 上周末的信息，无前视）
-    green_wk = green.resample("W").last().reindex(rp_wk.index).ffill().fillna(False).astype(bool)
+    # 每个周收益用"该周起点的灯色"（即 ≤ 上周末的信息，无前视，见 weekly_light）
+    green_wk = weekly_light(green, rp_wk.index)
 
     def _grp_stats(wk, mask):
         seg = wk[mask]
@@ -258,7 +269,9 @@ def _report(out):
                  f"(2) 把'RP_three 现在吃的是顺风还是逆风'变成每天有记录的监控项，"
                  f"便于复盘它的超额到底来自 regime 还是来自结构。当前 {cur['date']} 为{cur['light']}"
                  f"（溢价率 {cur['prem_median']} 高于近 1 年中位，市场偏贵）。")
-    lines.append("\n诚实边界：绿灯样本仍偏少（OOS 59 周），且 regime 切换实盘里往往滞后才能确认；")
+    oos_green = c["oos"]["green"]["rp_three"]
+    n_green_oos = oos_green["n_weeks"] if oos_green else "少于 5"
+    lines.append(f"\n诚实边界：绿灯样本仍偏少（OOS {n_green_oos} 周），且 regime 切换实盘里往往滞后才能确认；")
     lines.append("这盏灯只辅助判断市场冷热与记录 regime，不能当精确择时开关用。\n")
 
     report = "\n".join(lines)

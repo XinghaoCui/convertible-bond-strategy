@@ -115,6 +115,9 @@ def _source_freshness_floor(targets: pd.DataFrame, probe_n: int = 12) -> tuple[s
             polite_sleep()
         if df is None or df.empty:
             continue
+        # 探测抓到的就是最新日线，顺手入库；主循环随后按新鲜度跳过它们，
+        # 避免同一只券一天抓两遍（探测抓完丢弃、循环再抓的旧浪费）
+        save_daily("cb", code, df)
         last = pd.to_datetime(df["date"], errors="coerce").max()
         if pd.notna(last) and (latest is None or last > latest):
             latest = last

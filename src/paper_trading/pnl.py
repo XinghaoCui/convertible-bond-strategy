@@ -36,7 +36,9 @@ def _period_return(weights: dict, start_px: dict, end_px: dict) -> tuple[float, 
     for code, w in weights.items():
         s = start_px.get(code)
         e = end_px.get(code)
-        if s is None or e is None or s <= 0:
+        # 起点或末点缺价、或价格非正（面板里存在价格为 0 的退市/违约券）都跳过，
+        # 不能把数据缺陷当成真实的 -100% 收益计入组合
+        if s is None or e is None or s <= 0 or e <= 0:
             skipped += 1
             continue
         usable[code] = (w, e / s - 1.0)
@@ -117,11 +119,43 @@ def holding_period_pnl(strategy: str) -> list:
 # 口径 B：引擎盯市净值曲线
 # ---------------------------------------------------------------------------
 
+def _signal_weights_to_target_wide(day_weights: dict, index: pd.Index, columns: pd.Index,
+                                   start: str) -> pd.DataFrame:
+    """把离散信号日权重铺到引擎会真正读取的周调仓日上，其余日保持 NaN（纯函数）。
+
+    引擎只在自己的周调仓日（每周最后交易日）读 target_weight_wide。纸面信号日
+    往往不是周调仓日，按信号日填表引擎一行都读不到——旧实现正是这样填的，
+    引擎读到整行 NaN 后回退成按分数选 top-N，口径 B 净值三套策略全是假的
+    （2026-07-03 审查发现）。现在每个信号日的权重落到其后第一个周调仓日（含当日），
+    该行用显式 0 打底（不在目标里的持仓=卖出）；其余行保持 NaN，对引擎意味着
+    "无指令=持仓不动"，等价于相邻信号日之间买入持有。同一周多个信号，后者覆盖前者。
+    """
+    from src.backtest.calendar import rebalance_dates
+
+    out = pd.DataFrame(index=index, columns=columns, dtype=float)
+    cal = index[index >= pd.Timestamp(start)]
+    if len(cal) == 0:
+        return out
+    sds = pd.DatetimeIndex(rebalance_dates(cal, "W"))
+    for d in sorted(day_weights):
+        ts = pd.Timestamp(d)
+        pos = sds.searchsorted(ts, side="left")
+        if pos >= len(sds):
+            continue  # 信号晚于最后一个周调仓日，引擎没有机会执行
+        row = pd.Series(0.0, index=columns)
+        for code, w in day_weights[d].items():
+            if code in row.index:
+                row[code] = float(w)
+        out.loc[sds[pos]] = row
+    return out
+
+
 def paper_nav(strategy: str) -> dict | None:
     """口径 B：纸面权重 → target_weight_wide → 统一回测引擎连续盯市，出逐日净值。
 
     必须走 runner.run_cb_backtest，禁止自己 close-to-close 累乘（项目铁律）。
-    窗口 = 首个纸面信号日 ~ 面板最新交易日；信号日之间按买入持有保持权重。
+    窗口 = 首个纸面信号日 ~ 面板最新交易日；信号日之间按买入持有保持权重
+    （权重经 _signal_weights_to_target_wide 落到周调仓日，中间行 NaN=持仓不动）。
     无持仓返回 None。
     """
     dates = _signal_dates()
@@ -136,19 +170,16 @@ def paper_nav(strategy: str) -> dict | None:
     except (FileNotFoundError, ImportError):
         return None
 
-    # 在每个信号日放入该日目标权重，其余日 NaN（引擎按调仓日读取，区间内持有）
-    weight_wide = pd.DataFrame(index=score.index, columns=score.columns, dtype=float)
-    any_weight = False
+    day_weights = {}
     for d in dates:
         weights = _orders_weights(d, strategy)
-        ts = pd.Timestamp(d)
-        if not weights or ts not in weight_wide.index:
-            continue
-        for code, w in weights.items():
-            if code in weight_wide.columns:
-                weight_wide.loc[ts, code] = w
-                any_weight = True
-    if not any_weight:
+        if weights and pd.Timestamp(d) in score.index:
+            day_weights[d] = weights
+    if not day_weights:
+        return None
+    weight_wide = _signal_weights_to_target_wide(day_weights, score.index, score.columns,
+                                                 start=_FIRST_PAPER_DATE)
+    if not weight_wide.notna().any().any():
         return None
 
     raw = make_score("raw").reindex(index=score.index, columns=score.columns)

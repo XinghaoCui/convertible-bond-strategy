@@ -12,15 +12,16 @@
 3. 回测里的成本假设和真实观察到的滑点是否接近
 ```
 
-当前纸面并行跟踪两个版本，另保留一个观察版本：
+当前纸面并行跟踪三套策略，另保留一个观察版本：
 
 | 策略代码 | 含义 | 用途 |
 | --- | --- | --- |
 | baseline_buffer | 双低 + 到期过滤 + 缓冲带x2 | 当前稳健主线，纸面跟踪 |
 | layered_vol18_floor70 | 三层组合 + 层内缓冲 + 波动目标18%/底仓70% | 优化后回撤控制候选，纸面跟踪 |
+| rp_three | 风险平价(low_premium+cb_lowvol+debt_floor) | 组合候选，2026-07-01 接入纸面跟踪 |
 | layered_ma60 | 三层组合 + 层内缓冲 + 市场温度MA60降至70% | MA降仓观察策略，可选跟踪 |
 
-`layered_vol18_floor70` 已接入模拟盘脚本。它不是主策略替换项，而是和主策略并行观察真实换手、滑点、未成交和持仓变化。
+三套跟踪策略都不是主策略替换项，而是和主策略并行观察真实换手、滑点、未成交和持仓变化。
 
 ## 外部模拟盘：聚宽
 
@@ -143,7 +144,7 @@ py -3.14 -B -m src.paper_trading.weekly_report
 
 ## 每日批量入口
 
-每天常规跟踪优先使用批量入口，它会依次处理 `baseline_buffer` 和 `layered_vol18_floor70`：
+每天常规跟踪优先使用批量入口，它会依次处理 `baseline_buffer`、`layered_vol18_floor70` 和 `rp_three`：
 
 ```bash
 python -m src.paper_trading.run_daily
@@ -158,11 +159,12 @@ py -3.14 -B -m src.paper_trading.run_daily
 这个命令会做：
 
 ```text
-1. 为两套纸面跟踪策略生成信号
+1. 为三套纸面跟踪策略生成信号
 2. 输出 orders/candidates/trades_template/summary
 3. 运行日终复盘
 4. 输出 daily_run.md
 5. 输出 daily_turnover_by_strategy.png 和 daily_trade_amount_by_strategy.png
+6. 收尾自动重建仪表盘（--no-dashboard 可跳过）
 ```
 
 如果当天还没有真实模拟成交，只想验证链路：
@@ -398,6 +400,31 @@ weekly_slippage.png       周度平均滑点，有真实成交日志时生成
 ```
 
 这些图主要用来快速发现执行问题：是否交易过于集中，是否仍有大量订单未处理，是否滑点突然变大。
+
+## 纸面盘 P&L 口径
+
+`src/paper_trading/pnl.py` 提供两个口径，仪表盘和日报共用：
+
+```text
+口径 A holding_period_pnl：相邻信号日之间的持仓区间收益，买入持有，区间内不再平衡。
+  起点或末点缺价、或价格非正的券跳过并计数（面板里有价格为 0 的退市券），
+  不把数据缺陷当成 -100% 收益。
+口径 B paper_nav：把纸面目标权重喂统一回测引擎连续盯市出净值，走 t+1 开盘成交纪律。
+  信号日权重由 _signal_weights_to_target_wide 落到其后第一个周调仓日（引擎只在
+  周调仓日读权重表），其余日保持 NaN，引擎对 NaN 行保持持仓不动，等价买入持有。
+```
+
+两个口径都只是纸面盯市估算（paper mark-to-market, not real fills）。口径 B 因为 t+1 执行和周调仓日对齐，窗口和口径 A 不同，两边数字不能直接互相核对，方向一致即可。
+
+2026-07-03 修正记录：口径 B 旧实现把权重填在信号日行上，但引擎只在周调仓日读表，读到空行后回退成按双低分选 top-20，三套策略的 Paper NAV 实际是同一条假曲线，此前日报里的累计盯市数字作废。同日起引擎在权重模式下不再回退：NaN 行保持持仓，显式全 0 行清仓到现金。
+
+日终复盘更新持仓时的成交比例规则（review_daily）：
+
+```text
+FILLED 且填了 actual_amount：按 actual/planned 截断到 [0,1]
+FILLED 未填 actual_amount：按计划全额成交（纸面口径）
+PARTIAL 未填 actual_amount：按未成交处理并打印提醒补录，不能当成全额成交
+```
 
 ## 当前限制
 
