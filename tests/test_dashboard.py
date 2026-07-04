@@ -61,6 +61,43 @@ class TestAssembleHtml(unittest.TestCase):
         self.assertGreater(len(html), 0)
 
 
+class TestFreshnessLine(unittest.TestCase):
+    """头部数据健康行：项目多次事故都是"数据静默变旧变稀"，仪表盘第一行要能看出来。"""
+
+    def test_renders_counts_and_signal_dates(self):
+        line = dashboard._freshness_line({
+            "panel_end": "2026-07-03", "n_bonds_last_day": 306,
+            "premium_covered": 306, "signal_dates": {"baseline_buffer": "2026-07-03",
+                                                     "rp_three": "2026-07-03"},
+        })
+        self.assertIn("306", line)
+        self.assertIn("2026-07-03", line)
+
+    def test_none_degrades_to_empty(self):
+        self.assertEqual(dashboard._freshness_line(None), "")
+
+    def test_assemble_includes_freshness_when_given(self):
+        html = dashboard.assemble_html(backtest=None, optimization=None, paper={},
+                                       data_date="2026-07-03",
+                                       freshness="横截面 306 只券")
+        self.assertIn("横截面 306 只券", html)
+        # 不传也不能崩
+        html2 = dashboard.assemble_html(backtest=None, optimization=None, paper={},
+                                        data_date="2026-07-03")
+        self.assertIsInstance(html2, str)
+
+
+class TestYearFigureWithRp(unittest.TestCase):
+    def test_second_series_adds_grouped_trace(self):
+        fig = dashboard._year_figure({2024: 5.0, 2025: 8.0},
+                                     rp_by_year={2024: 6.0, 2025: 9.0})
+        self.assertEqual(len(fig.data), 2)
+
+    def test_single_series_keeps_one_trace(self):
+        fig = dashboard._year_figure({2024: 5.0, 2025: 8.0})
+        self.assertEqual(len(fig.data), 1)
+
+
 class TestNavFigure(unittest.TestCase):
     def test_nav_figure_from_series(self):
         # 给一段净值序列，应能产出一个 plotly Figure（有 data trace）

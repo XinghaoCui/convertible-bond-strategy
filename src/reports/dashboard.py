@@ -116,6 +116,49 @@ def collect_optimizations() -> list | None:
     return out or None
 
 
+def collect_freshness() -> dict | None:
+    """面板最新日的横截面健康度 + 各策略最新信号日。失败返回 None，页面照常出。
+
+    项目多次事故（新券独占面板、字段塌缩、缓存冻结）共同点都是"数据静默变旧变稀"，
+    这里把关键体征放到仪表盘第一行，打开第一眼就能看出不对劲。
+    """
+    try:
+        panel = pd.read_csv(DATA_DIR / "daily" / "double_low_panel.csv",
+                            dtype={"bond_code": str}, parse_dates=["date"])
+        last_day = panel["date"].max()
+        last = panel[panel["date"] == last_day]
+        out = {
+            "panel_end": str(last_day.date()),
+            "n_bonds_last_day": int(last["double_low"].notna().sum()),
+            "premium_covered": int(last["premium_em_pct"].notna().sum()),
+            "signal_dates": {},
+        }
+        paper_dir = DATA_DIR / "paper"
+        if paper_dir.exists():
+            days = sorted(d.name for d in paper_dir.iterdir()
+                          if d.is_dir() and d.name.startswith("20"))
+            for strat in _PAPER_STRATEGIES:
+                for day in reversed(days):
+                    if (paper_dir / day / strat / "orders.csv").exists():
+                        out["signal_dates"][strat] = day
+                        break
+        return out
+    except Exception:  # noqa: BLE001 - 健康行是附加信息，失败不拖垮仪表盘
+        return None
+
+
+def _freshness_line(f: dict | None) -> str:
+    """把健康度 dict 渲染成一行文字（纯函数）。None 优雅退化为空串。"""
+    if not f:
+        return ""
+    line = (f"最新横截面 {f.get('n_bonds_last_day')} 只券"
+            f"（premium 覆盖 {f.get('premium_covered')}）")
+    sig = f.get("signal_dates") or {}
+    if sig:
+        line += " ｜ 信号日：" + "，".join(f"{k} {v}" for k, v in sig.items())
+    return line
+
+
 def collect_paper() -> dict:
     """读最新信号日各策略的持仓权重，并附 P&L（口径 A 区间盈亏 + 口径 B 盯市净值）。
 
@@ -195,10 +238,15 @@ def _drawdown_figure(nav: pd.Series, rp_nav: pd.Series | None = None) -> go.Figu
     return fig
 
 
-def _year_figure(by_year_pct: dict) -> go.Figure:
+def _year_figure(by_year_pct: dict, rp_by_year: dict | None = None) -> go.Figure:
     years = list(by_year_pct.keys())
     vals = [float(by_year_pct[y]) for y in years]
-    fig = go.Figure(go.Bar(x=years, y=vals, marker_color="#2563eb"))
+    fig = go.Figure(go.Bar(x=years, y=vals, name="双低主策略", marker_color="#2563eb"))
+    if rp_by_year:
+        rp_vals = [float(rp_by_year.get(y, 0.0)) for y in years]
+        fig.add_trace(go.Bar(x=years, y=rp_vals, name="RP_three 组合候选",
+                             marker_color="#dc2626"))
+        fig.update_layout(barmode="group")
     fig.update_layout(title="分年收益", xaxis_title="年份", yaxis_title="收益 %")
     return fig
 
@@ -273,9 +321,13 @@ def _backtest_section_html(backtest: dict | None) -> str:
     if not backtest:
         return _placeholder("回测数据不可用（引擎未跑通或面板缺失）")
     m = backtest["metrics"]
-    cards = (f'<div class="cards">双低主策略：CAGR {m.get("cagr_pct")}% ｜ '
-             f'最大回撤 {m.get("max_drawdown_pct")}% ｜ 夏普 {m.get("sharpe")} ｜ '
-             f'年化换手 {m.get("annual_turnover_pct")}%</div>')
+    ex = (m.get("excess") or {}).get("excess_cagr_pct")
+    ex_txt = f' ｜ 对中证转债超额年化 {ex}%' if ex is not None else ""
+    cards = ('<div class="meta">回测口径：N=20 周度调仓 到期≥1年过滤 缓冲带x2 10bp，'
+             '与 AGENTS.md 主口径一致</div>')
+    cards += (f'<div class="cards">双低主策略：CAGR {m.get("cagr_pct")}% ｜ '
+              f'最大回撤 {m.get("max_drawdown_pct")}% ｜ 夏普 {m.get("sharpe")} ｜ '
+              f'年化换手 {m.get("annual_turnover_pct")}%{ex_txt}</div>')
     rp_nav = backtest.get("rp_three_nav")
     rpm = backtest.get("rp_three_metrics")
     if rpm is not None:
@@ -285,7 +337,8 @@ def _backtest_section_html(backtest: dict | None) -> str:
     divs = [
         _fig_div(_nav_figure(backtest["nav"], backtest.get("benchmark"), rp_nav)),
         _fig_div(_drawdown_figure(backtest["nav"], rp_nav)),
-        _fig_div(_year_figure(m.get("by_year_pct", {}))),
+        _fig_div(_year_figure(m.get("by_year_pct", {}),
+                              rp_by_year=(rpm or {}).get("by_year_pct"))),
     ]
     return cards + "\n".join(divs)
 
@@ -333,6 +386,7 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
 <body>
 <h1>可转债策略仪表盘</h1>
 <div class="meta">数据截至 {data_date} ｜ 生成于 {today}</div>
+{freshness_html}
 <h2>回测：净值、回撤与分年收益</h2>
 {backtest}
 <h2>策略风险收益对比</h2>
@@ -344,11 +398,14 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
 
 
 def assemble_html(backtest: dict | None, optimization: list | None,
-                  paper: dict | None, data_date: str) -> str:
+                  paper: dict | None, data_date: str,
+                  freshness: str | None = None) -> str:
     today = dt.date.today().isoformat()
+    freshness_html = f'<div class="meta">{freshness}</div>' if freshness else ""
     return _PAGE_TEMPLATE.format(
         data_date=data_date,
         today=today,
+        freshness_html=freshness_html,
         backtest=_backtest_section_html(backtest),
         optimization=_optimization_section_html(optimization),
         paper=_paper_section_html(paper),
@@ -381,7 +438,9 @@ def run() -> str:
     data_date = "未知"
     if backtest and len(backtest["nav"]):
         data_date = str(backtest["nav"].index.max().date())
-    body = embed_plotlyjs(assemble_html(backtest, optimization, paper, data_date))
+    freshness = _freshness_line(collect_freshness())
+    body = embed_plotlyjs(assemble_html(backtest, optimization, paper, data_date,
+                                        freshness=freshness))
     today = dt.date.today().isoformat()
     path = REPORTS_DIR / f"dashboard_{today}.html"
     path.write_text(body, encoding="utf-8")

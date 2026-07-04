@@ -189,6 +189,14 @@ coverage_audit → run_daily --assume-paper-filled --update-positions，全部 R
   - 口径 B 盯市（修复后口径）：baseline +6.27%、layered +2.41%、rp_three +0.83%。
   - 仪表盘 dashboard_2026-07-03.html 由 run_daily 自动重建，Edge headless 真渲染验证通过。
 
+2026-07-04 仪表盘三处补强（TDD，新增 5 个用例，全套 91 → 96 全过，真渲染逐项验证）：
+  1. 头部新增数据健康行：最新横截面券数、premium 覆盖、三策略最新信号日。
+     项目历次事故（新券独占、字段塌缩、缓存冻结）共同点都是数据静默变旧变稀，
+     现在打开仪表盘第一眼就能看出体征异常。collect_freshness 失败优雅退化不拖垮页面。
+  2. 分年收益图改为双低与 RP_three 并排对比（用修正后的跨年基数口径）。
+  3. 回测区标注口径（N=20 周度 到期过滤 缓冲x2 10bp）并在主策略卡片显示对
+     中证转债的超额年化。regime 信号灯按用户 06-30 的决定继续只进日报、不进仪表盘。
+
 下一步优先级：
   1. 日常闭环照常跑（fetch_daily → run_daily）；首次缓存迁移已完成，以后 value/adj
      缓存都是增量刷新，耗时回落到平时水平。
