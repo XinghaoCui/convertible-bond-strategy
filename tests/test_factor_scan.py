@@ -47,6 +47,24 @@ class TestStockQualityMask(unittest.TestCase):
         self.assertFalse(bool(m.loc[idx[0], "110002"]))
 
 
+class TestMainStrategyEligible(unittest.TestCase):
+    def test_ands_stock_quality_into_maturity(self):
+        """主策略资格 = 到期过滤 AND 正股质量筛。正股仙股券即使到期合格也被剔除。"""
+        from src.strategy import filters
+
+        idx = pd.date_range("2024-01-01", periods=2, freq="B")
+        cols = ["110001", "110002"]
+        score = pd.DataFrame(1.0, index=idx, columns=cols)
+        maturity = pd.DataFrame({"110001": [True, True], "110002": [True, True]}, index=idx)
+        # 110002 正股是仙股 → 质量筛剔除
+        quality = pd.DataFrame({"110001": [True, True], "110002": [False, False]}, index=idx)
+        with mock.patch.object(filters, "build_filter_masks", return_value={"maturity": maturity}), \
+             mock.patch.object(filters, "stock_quality_mask", return_value=quality):
+            elig = filters.main_strategy_eligible(score)
+        self.assertTrue(bool(elig.loc[idx[0], "110001"]))
+        self.assertFalse(bool(elig.loc[idx[0], "110002"]))  # 到期合格但正股仙股 → 剔除
+
+
 class TestAmplitudeSignal(unittest.TestCase):
     def test_low_amplitude_gets_lower_value(self):
         from src.strategy import signals

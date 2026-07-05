@@ -61,9 +61,12 @@ def run(strategy: str = "baseline_buffer", capital: float = 100_000.0, date: str
     current = pd.Series(dtype=float) if fresh_start else _load_positions(strategy)
 
     if strategy == "baseline_buffer":
-        target = _baseline_target(raw_score, eligible, signal_date, current, n_hold=20, buffer_mult=2.0)
+        # 主策略 2026-07-05 起纳入正股质量筛（<2元剔除），选券口径与仪表盘回测一致
+        from src.strategy.filters import main_strategy_eligible
+        eligible_base = main_strategy_eligible(raw_score)
+        target = _baseline_target(raw_score, eligible_base, signal_date, current, n_hold=20, buffer_mult=2.0)
         cash_weight = 0.0
-        strategy_note = "双低 + 到期过滤 + 缓冲带x2，当前稳健主线。"
+        strategy_note = "双低 + 到期过滤 + 正股质量筛(正股<2元剔除) + 缓冲带x2，当前稳健主线。"
     elif strategy == "layered_ma60":
         weights = _layered_weights(raw_score, eligible)
         target = _target_from_weights(weights, signal_date)

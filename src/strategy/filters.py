@@ -49,6 +49,21 @@ def _stock_close_wide(idx, cols) -> pd.DataFrame:
     return out
 
 
+# 主策略正股质量筛的价格红线（2026-07-05 消融实测的最优档，见 docs/tail_credit_guard.md）
+MAIN_MIN_STOCK_PRICE = 2.0
+
+
+def main_strategy_eligible(score_wide: pd.DataFrame,
+                           min_stock_price: float = MAIN_MIN_STOCK_PRICE) -> pd.DataFrame:
+    """主策略 baseline_buffer 的选券资格掩码：到期过滤 + 正股质量筛。
+
+    2026-07-05 起正股质量筛正式纳入主策略（消融实测四项指标全改善、三年收益全升，
+    见 docs/tail_credit_guard.md）。集中在此一处构造，保证纸面盘选券与仪表盘回测口径一致。
+    """
+    elig = combine(build_filter_masks(score_wide), ["maturity"])
+    return elig & stock_quality_mask(score_wide.index, score_wide.columns, min_stock_price)
+
+
 def stock_quality_mask(idx, cols, min_stock_price: float = 2.0) -> pd.DataFrame:
     """正股质量筛（信用尾部结构性过滤）：正股 close_t < min_stock_price 元的券剔除。
 

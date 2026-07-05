@@ -45,12 +45,13 @@ def collect_backtest() -> dict | None:
         from src.backtest.loader import aligned_wides
         from src.backtest.metrics import compute_metrics
         from src.backtest.runner import run_cb_backtest
-        from src.strategy.filters import build_filter_masks, combine
+        from src.strategy.filters import main_strategy_eligible
         from src.strategy.signals import make_score
 
         score, open_w, close_w = aligned_wides()
         raw = make_score("raw").reindex(index=score.index, columns=score.columns)
-        eligible = combine(build_filter_masks(raw), ["maturity"])
+        # 主策略 2026-07-05 起纳入正股质量筛，回测口径与纸面盘选券一致
+        eligible = main_strategy_eligible(raw)
         result = run_cb_backtest(raw, open_w, close_w, n_hold=20, freq="W",
                                  cost_bps=10.0, eligible_wide=eligible, buffer_mult=2.0)
         bench = load_cbond_index()
@@ -329,8 +330,8 @@ def _backtest_section_html(backtest: dict | None) -> str:
     m = backtest["metrics"]
     ex = (m.get("excess") or {}).get("excess_cagr_pct")
     ex_txt = f' ｜ 对中证转债超额年化 {ex}%' if ex is not None else ""
-    cards = ('<div class="meta">回测口径：N=20 周度调仓 到期≥1年过滤 缓冲带x2 10bp，'
-             '与 AGENTS.md 主口径一致</div>')
+    cards = ('<div class="meta">回测口径：N=20 周度调仓 到期≥1年过滤 正股质量筛(正股<2元) '
+             '缓冲带x2 10bp，与 AGENTS.md 主口径一致</div>')
     cards += (f'<div class="cards">双低主策略：CAGR {m.get("cagr_pct")}% ｜ '
               f'最大回撤 {m.get("max_drawdown_pct")}% ｜ 夏普 {m.get("sharpe")} ｜ '
               f'年化换手 {m.get("annual_turnover_pct")}%{ex_txt}</div>')
