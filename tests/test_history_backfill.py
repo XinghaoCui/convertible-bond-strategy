@@ -88,8 +88,12 @@ class TestHistoricalCachePolicy(unittest.TestCase):
              mock.patch.object(bdl, "load_daily", return_value=cb):
             df, _ = bdl._build_one("110030", "600519", float("nan"),
                                    value_floor="2026-07-03", is_hist=True)
-        self.assertIsNone(calls.get("va_floor"), "历史券必须用永久缓存（min_last_date=None）")
-        self.assertIsNone(calls.get("adj_ttl"), "历史券下修缓存必须永久有效")
+        # 先断言"确实被调用"，再断言参数：calls.get() 无法区分"以 None 调用"和
+        # "根本没调用"，若历史券被重构成完全跳过取数，旧断言照样通过（假阴性）
+        self.assertIn("va_floor", calls, "历史券必须仍取价值序列（主口径单腿走）")
+        self.assertIsNone(calls["va_floor"], "历史券必须用永久缓存（min_last_date=None）")
+        self.assertIn("adj_ttl", calls, "历史券必须仍取下修记录")
+        self.assertIsNone(calls["adj_ttl"], "历史券下修缓存必须永久有效")
         self.assertNotIn("recon", calls, "历史券应跳过校验口径重建")
         self.assertIsNotNone(df)
 

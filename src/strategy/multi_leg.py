@@ -65,6 +65,11 @@ def risk_parity_coeffs(leg_navs: dict, names=RP_THREE_LEGS) -> list:
     """风险平价配比 = 各腿 IS 段波动倒数归一化。配比对结果不敏感（±30%扰动 std 0.015），
     等权亦可；此处用风险平价是为口径一致、可解释。"""
     vols = np.array([is_window_vol(leg_navs[n]) for n in names])
+    if not np.isfinite(vols).all() or (vols <= 0).any():
+        # NaN/0 波动会顺着倒数归一化变成全 NaN 配比，再经 combine_weights 静默
+        # 变成全零权重表（引擎全程空仓）——必须在源头炸出来
+        raise ValueError(f"风险平价配比不可得：各腿 IS 段波动 {dict(zip(names, vols))}，"
+                         "请检查净值序列是否覆盖 IS 段且长度足够（>5 周）")
     inv = 1.0 / vols
     return (inv / inv.sum()).tolist()
 

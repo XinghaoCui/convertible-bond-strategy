@@ -74,24 +74,21 @@ def run(strategies: list[str] | None = None, capital: float = 100_000.0,
 def _render_regime_section(snapshot: dict | None) -> str:
     """把 regime 灯色快照渲染成日报小节（纯函数）。snapshot=None 时优雅退化。
 
-    用 RP_three 的研究结论给一句解读：红灯=逆风（但 RP_three 在逆风对双低优势反增），
-    绿灯=顺风。让并行跟踪时一眼看出当前是哪种行情。
+    2026-07-05 真全历史面板重校准后，这盏灯的全部历史结论作废（旧面板上
+    "温度计有效、逆风优势反增"，真全域上方向相反），已降级为【仅记录】：
+    只报灯色和三项指标，不给任何顺/逆风解读，更不用于调仓或策略切换判断。
     """
-    lines = ["## Regime 信号灯（RP_three 行情温度）"]
+    lines = ["## Regime 信号灯（仅记录，不用于判断）"]
     if not snapshot:
         lines.append("- 数据不足以判定当前 regime（需溢价率基线满 1 年）。")
         lines.append("")
         return "\n".join(lines)
-    if snapshot["light"] == "绿灯":
-        verdict = ("顺风：市场偏便宜且低溢价因子在赚钱，RP_three 的偏好行情。"
-                   "顺风期它与双低差距相对小，仍以并行跟踪为主。")
-    else:
-        verdict = ("逆风：市场偏贵或低溢价因子退潮。但历史上 RP_three 在逆风里对双低的相对优势"
-                   "反而更大（防守腿更扛跌），逆风更要看它能否如期托住回撤。")
     lines.append(f"- **{snapshot['date']}：{snapshot['light']}**")
     lines.append(f"- 中位溢价率 {snapshot['prem_median']}（绿灯需 < 近 1 年基线 {snapshot['prem_baseline']}）；"
                  f"市场波动(年化) {snapshot['mkt_vol_ann_pct']}%；因子动量 {snapshot['factor_mom_pct']}%")
-    lines.append(f"- 解读：{verdict}")
+    lines.append("- 说明：该信号灯的历史结论在 2026-07-05 真全历史面板重校准中被推翻"
+                 "（旧结论疑似对幸存者面板过拟合），降级为仅记录 regime 轨迹，"
+                 "待重新研究前不作为任何调仓依据。")
     lines.append("")
     return "\n".join(lines)
 
@@ -123,7 +120,9 @@ def _regime_snapshot_safe() -> dict | None:
         rel = (_nav("low_premium") / _nav("double_low")).reindex(score.index).ffill()
         factor_mom = rel / rel.shift(MOM_WIN) - 1.0
         return current_regime_snapshot(prem_median, prem_baseline, mkt_vol, factor_mom)
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - 日报不能被 regime 小节拖垮
+        # 打出原因：静默吞掉会把代码 bug 伪装成"数据不足"，没人会去修
+        print(f"[paper_daily] regime 快照计算失败（日报按数据不足降级）：{exc!r}")
         return None
 
 

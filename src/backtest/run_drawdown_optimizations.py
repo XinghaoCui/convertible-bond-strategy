@@ -333,7 +333,10 @@ def _print(row: dict) -> None:
 def _diagnostics(rows: list[dict]) -> list[str]:
     by_label = {r["label"]: r for r in rows}
     base = by_label["主策略：双低+到期+缓冲x2"]["cost_20"]["full"]
-    candidate = by_label["候选：三层组合+层内缓冲"]["cost_20"]["full"]
+    # 50bp 的比较必须对 50bp 的基准：旧写法拿变体 50bp 指标对比基线/候选的
+    # 20bp 指标，生成的"50bp 下仍有较好收益"是跨口径错话
+    base50 = by_label["主策略：双低+到期+缓冲x2"]["cost_50"]["full"]
+    candidate50 = by_label["候选：三层组合+层内缓冲"]["cost_50"]["full"]
     notes = []
     for r in rows:
         f = r["cost_20"]["full"]
@@ -343,7 +346,7 @@ def _diagnostics(rows: list[dict]) -> list[str]:
             notes.append(f"{r['label']} 同时提高全样本收益并降低全样本回撤。")
         if o["cagr_pct"] >= 12 and o["max_drawdown_pct"] > -18:
             notes.append(f"{r['label']} 的 OOS 收益和回撤都较强，值得进入候选。")
-        if f50["cagr_pct"] >= base["cagr_pct"] and f50["max_drawdown_pct"] > candidate["max_drawdown_pct"]:
+        if f50["cagr_pct"] >= base50["cagr_pct"] and f50["max_drawdown_pct"] > candidate50["max_drawdown_pct"]:
             notes.append(f"{r['label']} 在 50bp 下仍有较好收益且回撤不深。")
     return list(dict.fromkeys(notes))
 

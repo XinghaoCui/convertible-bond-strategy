@@ -23,7 +23,9 @@ def _read_all(kind: str) -> pd.DataFrame:
             df = pd.read_csv(path, parse_dates=["date"], dtype={code_col: str})
             if not df.empty:
                 frames.append(df)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            # 读不出来的文件不能无声消失：该券会同时从面板和质量报告里蒸发
+            print(f"[panel] 警告：{path} 读取失败被跳过（{exc!r}），该券不进面板，请检查文件")
             continue
     if not frames:
         return pd.DataFrame()
@@ -77,13 +79,15 @@ def _coverage_block(df: pd.DataFrame, code_col: str, calendar: pd.DatetimeIndex)
     last_dates = g.max()
     first_dates = g.min()
 
-    # 停牌：在 [首日, 末日] 区间内、属于交易日历、却缺失的天数
+    # 停牌：在 [首日, 末日] 区间内、属于交易日历、却缺失的天数。
+    # 用集合差而不是数量差：标的自身可能有不在日历里的日期（正股按转债日历核对时），
+    # 数量差会互相抵消真实缺口甚至算出负数。
     susp = {}
     for code, sub in df.groupby(code_col):
         d = pd.DatetimeIndex(sub["date"].unique())
         lo, hi = d.min(), d.max()
         expected = calendar[(calendar >= lo) & (calendar <= hi)]
-        missing = len(expected) - len(d)
+        missing = len(expected.difference(d))
         if missing > 0:
             susp[code] = int(missing)
 

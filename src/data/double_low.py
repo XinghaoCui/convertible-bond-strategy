@@ -90,16 +90,24 @@ def fetch_value_analysis(bond_code: str, use_cache: bool = True,
         # 缓存落后于数据源真实进度（或为空）→ 重抓覆盖
 
     df = None
-    last = None
+    failed = None
     for attempt in range(1, REQUEST_RETRY + 1):
         try:
             df = ak.bond_zh_cov_value_analysis(symbol=str(bond_code).zfill(6))
+            failed = None
             break
         except Exception as exc:  # noqa: BLE001
-            last = exc
+            failed = exc
             if attempt < REQUEST_RETRY:
                 time.sleep(REQUEST_SLEEP_SEC * attempt)
+    if failed is not None:
+        # 抓取失败绝不落盘：历史券走 min_last_date=None 的永久缓存口径，
+        # 一次网络抖动写下的空文件会被当成"该券永久无数据"，断点续跑再也不重试
+        # （2026-07-05 审查发现）。失败留洞，让下次运行有机会补上。
+        print(f"[value_analysis] 警告：{bond_code} 抓取失败（{failed!r}），本次不写缓存，下次重试")
+        return _read_value_cache(path) if path.exists() else pd.DataFrame()
     if df is None or df.empty:
+        # 数据源明确返回空（非网络失败）：记为"确无数据"，避免每轮重抓私募/无价值序列券
         pd.DataFrame().to_csv(path, index=False)
         return pd.DataFrame()
     df = df.rename(columns=VALUE_ANALYSIS_RENAME)
@@ -141,18 +149,29 @@ def fetch_adj_logs(bond_code: str, use_cache: bool = True,
         except Exception:  # noqa: BLE001 - 空/损坏缓存当无下修处理
             return pd.DataFrame(columns=list(ADJ_RENAME.values()))
 
-    last = None
+    df = None
+    failed = None
     for attempt in range(1, REQUEST_RETRY + 1):
         try:
             df = ak.bond_cb_adj_logs_jsl(symbol=str(bond_code).zfill(6))
+            failed = None
             break
         except Exception as exc:  # noqa: BLE001
-            last = exc
+            failed = exc
             df = None
             if attempt < REQUEST_RETRY:
                 time.sleep(REQUEST_SLEEP_SEC * attempt)
-    else:
-        df = None
+    if failed is not None:
+        # 抓取失败不落盘、不覆盖：过期旧缓存里的真实下修记录比空表有价值，
+        # 且历史券走 max_age_days=None 永久口径，空表一旦写下就永久留洞。
+        print(f"[adj_logs] 警告：{bond_code} 下修记录抓取失败（{failed!r}），"
+              "退回旧缓存（若有），下次重试")
+        if path.exists():
+            try:
+                return pd.read_csv(path)
+            except Exception:  # noqa: BLE001
+                return pd.DataFrame(columns=list(ADJ_RENAME.values()))
+        return pd.DataFrame(columns=list(ADJ_RENAME.values()))
     if df is None:
         df = pd.DataFrame(columns=list(ADJ_RENAME.values()))
     else:

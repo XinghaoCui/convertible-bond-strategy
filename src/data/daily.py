@@ -65,7 +65,9 @@ def fetch_cb_daily(bond_code: str) -> pd.DataFrame | None:
 
 
 def fetch_stock_daily(stock_code: str, start_date: str = "20180101",
-                      end_date: str = "20261231") -> pd.DataFrame | None:
+                      end_date: str = "20991231") -> pd.DataFrame | None:
+    # end_date 默认给远期上限而不是写死当年年底：旧值 "20261231" 是颗定时炸弹，
+    # 2027-01-01 起正股新数据会被静默裁掉（2026-07-05 审查发现）。
     """抓单只正股日线（不复权，用于历史溢价率重算）。新浪主，腾讯备。"""
     sym = stock_symbol(stock_code)
     if sym is None:

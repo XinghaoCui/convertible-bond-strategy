@@ -276,7 +276,7 @@ def _render_report(start_date: dt.date, end_date: dt.date, strategies: list[str]
     lines.append("## 本周观察")
     total_turnover = df.groupby("strategy")["planned_turnover"].sum()
     for strategy, value in total_turnover.items():
-        lines.append(f"- {strategy}：累计计划单边换手 {value:.2%}")
+        lines.append(f"- {strategy}：累计计划换手（买+卖合计） {value:.2%}")
     no_log = sum(1 for r in status_rows if r["status"] == "NO_TRADE_LOG")
     review_only = sum(1 for r in status_rows if r["status"] == "REVIEW_ONLY")
     if no_log:

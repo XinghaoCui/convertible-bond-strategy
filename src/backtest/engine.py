@@ -42,7 +42,7 @@ STALE_DAYS = 10  # 持仓超过这么多交易日没有新价，视为退市，�
 class BacktestResult:
     nav: pd.Series                      # 每日净值（起点 1.0）
     holdings_count: pd.Series           # 每个调仓段的持仓只数
-    turnover: pd.Series                 # 每个调仓日的单边换手率
+    turnover: pd.Series                 # 每个调仓日的换手率（买+卖合计口径：全换仓一次≈2.0）
     cost: pd.Series                     # 每个调仓日的交易成本 / 调仓前组合净值
     rebalances: list = field(default_factory=list)
     params: dict = field(default_factory=dict)
@@ -246,8 +246,14 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, prev_close_ff, raw_close,
             # 权重模式下当日无指令（行缺失/整行 NaN）：保持现有持仓，不交易。
             # 绝不回退到按分数选 top-N——调用方普遍把权重表自身当 score_wide 传，
             # 回退会选出毫无意义的券（假信号）。要清仓请传显式全 0 行。
+            if ctx is not None and ctx.last_trade_date:
+                _flag_last_trade_risk(d, shares, ctx)  # 无指令日也要告警临近摘牌的持仓
             return cash, shares, int((shares != 0).sum()), 0.0, 0.0, 0.0
-        tw = row.reindex(elig.index).fillna(0.0)
+        # 权重模式只受"次日可交易"约束，不受分数/eligible 约束：权重表在构造时
+        # 已经做过选券与过滤，这里再按当日分数筛会把"分数恰好缺失的持仓券"静默
+        # 当成 0 权重卖出——topn_weights 的塌缩护栏日恰恰给分数缺失的券保留权重，
+        # 旧写法等于把护栏在引擎口再击穿一次（2026-07-05 审查发现）。
+        tw = row.reindex(tradable).fillna(0.0)
         tw = tw[tw > 0]
         target = list(map(str, tw.sort_values(ascending=False).index))
         weight_sum = float(tw.sum())

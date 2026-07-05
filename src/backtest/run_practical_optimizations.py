@@ -31,11 +31,12 @@ from src.backtest.calendar import rebalance_dates  # noqa: E402
 from src.backtest.engine import run_backtest  # noqa: E402
 from src.backtest.loader import aligned_wides  # noqa: E402
 from src.backtest.metrics import TRADING_DAYS, compute_metrics  # noqa: E402
+from src.backtest.portfolio import CoverageGuard, topn_weights  # noqa: E402
 from src.backtest.run_drawdown_optimizations import _layered_weights_buffered  # noqa: E402
 from src.backtest.run_execution import _liquidity_cost_bps  # noqa: E402
-from src.config import DATA_DIR, DOCS_ASSETS_DIR, REPORTS_DIR, ensure_dirs  # noqa: E402
+from src.config import DATA_DIR, DOCS_ASSETS_DIR, REPO_ROOT, REPORTS_DIR, ensure_dirs  # noqa: E402
 from src.data.panel import load_all  # noqa: E402
-from src.strategy.downward import candidate_signal  # noqa: E402
+from src.strategy.downward import candidate_signal, cumulative_revisions_wide  # noqa: E402
 from src.strategy.filters import build_filter_masks, combine  # noqa: E402
 from src.strategy.signals import make_score  # noqa: E402
 
@@ -373,7 +374,11 @@ def _rating_ok(idx, cols) -> pd.DataFrame:
     path = DATA_DIR / "cb_universe" / "cb_universe_latest.csv"
     uni = pd.read_csv(path, dtype={"bond_code": str}) if path.exists() else pd.DataFrame()
     if uni.empty or "rating" not in uni.columns:
-        return pd.DataFrame(False, index=idx, columns=cols)
+        # 评级数据整体缺失时按"全部合格"处理并大声警告：旧写法返回全 False 会让
+        # low_rating=~rating_ok 全 True，low_rating_cap20 把整个组合静默压到 20% 仓位
+        print("[practical] 警告：评级数据缺失（无全域快照或无 rating 列），"
+              "低评级相关变体本轮按全部合格处理、约束不生效")
+        return pd.DataFrame(True, index=idx, columns=cols)
     rank = uni.set_index("bond_code")["rating"].reindex(cols).map(_rating_rank).fillna(0)
     ok = rank >= RATING_RANK["AA-"]
     return pd.DataFrame({c: bool(ok.get(c, False)) for c in cols}, index=idx)
@@ -454,7 +459,8 @@ def _low_premium_score(field: dict[str, pd.DataFrame]) -> pd.DataFrame:
 def _downward_event_score(field: dict[str, pd.DataFrame]) -> pd.DataFrame:
     down_raw = candidate_signal().reindex(index=field["bond_price"].index, columns=field["bond_price"].columns)
     floor_gap = (field["bond_price"] / field["bond_floor"] - 1).where(field["bond_floor"] > 0)
-    revisions = field["n_downward_revisions"].fillna(0)
+    # 因果口径的累计下修次数：面板列 n_downward_revisions 是全历史常量，当时点信号用是前视
+    revisions = cumulative_revisions_wide(field["bond_price"].index, field["bond_price"].columns)
     return _rank_score(down_raw, floor_gap, field["premium_em_pct"], revisions,
                        weights=(0.45, 0.25, 0.20, 0.10))
 
@@ -464,13 +470,12 @@ def _redeem_penalty_score(raw_score: pd.DataFrame, conv_value: pd.DataFrame) -> 
 
 
 def _equal_topn_weights(score: pd.DataFrame, eligible: pd.DataFrame, n: int) -> pd.DataFrame:
-    out = pd.DataFrame(0.0, index=score.index, columns=score.columns)
-    for d in score.index:
-        ok = eligible.loc[d].fillna(False).astype(bool)
-        target = list(score.loc[d][ok].dropna().sort_values().head(n).index)
-        if target:
-            out.loc[d, target] = 1.0 / len(target)
-    return out
+    """委托给 portfolio.topn_weights（buffer_mult=1 即严格等权 top-N）。
+
+    本地旧副本没有字段塌缩护栏：defensive/low_premium/down 三个篮子都依赖
+    premium/floor 字段，塌缩日会把整个篮子砸到个别新券上（2026-07-05 补齐）。
+    """
+    return topn_weights(score, eligible, n, buffer_mult=1.0)
 
 
 def _baseline_buffered_weights(score: pd.DataFrame, eligible: pd.DataFrame, n: int, buffer_mult: float,
@@ -478,9 +483,16 @@ def _baseline_buffered_weights(score: pd.DataFrame, eligible: pd.DataFrame, n: i
                                leave_cash: bool = False) -> pd.DataFrame:
     out = pd.DataFrame(0.0, index=score.index, columns=score.columns)
     prev: list[str] = []
+    guard = CoverageGuard()
     for d in score.index:
         ok = eligible.loc[d].fillna(False).astype(bool)
         ranked = list(score.loc[d][ok].dropna().sort_values().index)
+        # 字段塌缩护栏：横截面骤降到常态以下时维持上期持仓，不往塌缩池里重选
+        if guard.collapsed(len(ranked)):
+            if prev:
+                denom = n if leave_cash else len(prev)
+                out.loc[d, prev] = 1.0 / denom
+            continue
         band = set(ranked[:int(round(n * buffer_mult))])
         target = [c for c in prev if c in band][:n]
         initial = len(prev) == 0
@@ -737,7 +749,10 @@ def _write_docs(res: dict, today: str) -> None:
     lines.append("- 执行层约束更应该用真实模拟盘成交记录验证；回测里的成交额分位和容量上限都只是 proxy。")
     lines.append("- `同正股≤8%` 使用最新全域表的 stock_code 做映射，主要用于实盘前集中度检查。")
     lines.append("- 当前主策略不替换。纸面模拟仍以 `baseline_buffer` 和 `layered_vol18_floor70` 为主。")
-    Path("docs/practical_optimizations.md").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    # 仓库根的绝对路径：相对 cwd 的写法在别的目录运行会写错地方（同函数的配图
+    # 一直写绝对的 DOCS_ASSETS_DIR，文档却写相对路径，口径不一）
+    (REPO_ROOT / "docs" / "practical_optimizations.md").write_text(
+        "\n".join(lines) + "\n", encoding="utf-8", newline="\n")
 
 
 def _append_tables(lines: list[str], rows: list[dict], include_all_costs: bool) -> None:

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import glob
 
+import numpy as np
 import pandas as pd
 
 from src.config import ADJ_LOGS_DIR, DATA_DIR
@@ -53,6 +54,10 @@ def event_study(anchor: str = "eff_date", bench: pd.Series | None = None,
     if ev.empty:
         return {"error": f"无 {anchor} 事件"}
 
+    # 越界护栏按传入窗口动态算：旧实现硬编码 (-30, 20) 的界，传更宽的自定义窗口时
+    # s.iloc[pos + a] 会变成负索引、静默环绕到序列末尾取到未来价格。
+    min_a = min(a for a, _ in windows)
+    max_b = max(b for _, b in windows)
     per_window = {w: [] for w in windows}
     n_used = 0
     for r in ev.itertuples(index=False):
@@ -63,7 +68,7 @@ def event_study(anchor: str = "eff_date", bench: pd.Series | None = None,
             continue
         idx = s.index
         pos = idx.searchsorted(d0)
-        if pos <= 30 or pos >= len(idx) - 21:
+        if pos + min_a < 0 or pos + max_b >= len(idx):
             continue
         n_used += 1
         for (a, b) in windows:
@@ -76,7 +81,10 @@ def event_study(anchor: str = "eff_date", bench: pd.Series | None = None,
                     abn = cb_ret - (bb / ba - 1)
                 else:
                     abn = cb_ret
-                per_window[(a, b)].append(abn)
+                if pd.notna(abn) and np.isfinite(abn):
+                    # 基准在窗口起点缺数据时 abn 为 NaN：不能 append——
+                    # 命中率把 NaN 当未命中、n 被虚增，与均值口径打架
+                    per_window[(a, b)].append(float(abn))
             except Exception:  # noqa: BLE001
                 continue
 
@@ -94,13 +102,34 @@ def event_study(anchor: str = "eff_date", bench: pd.Series | None = None,
     return out
 
 
-def candidate_signal(min_floor_ratio: float = 0.0) -> pd.DataFrame:
-    """下修候选信号（越低越优）：转股价值越低（越深度低于转股价、越可能下修）越靠前，
-    同时要求价格有债底保护。返回可喂给回测引擎的打分 wide。
+def candidate_signal() -> pd.DataFrame:
+    """下修候选信号（越低越优）：转股价值越低（越深度低于转股价、越可能下修）越靠前。
+    返回可喂给回测引擎的打分 wide。
 
     口径：score = 转股价值（conv_value_em）。低转股价值 = 深度 OTM = 高下修概率 + 债性强。
-    债底保护通过过滤实现（价格不远高于债底），这里只给排序分。
+    债底保护由调用方用过滤掩码实现（如 run_downward 的 _floor_health_mask），
+    这里只给排序分。旧签名带一个从未生效的 min_floor_ratio 参数（死参数，已移除）。
     """
     path = DATA_DIR / "daily" / "double_low_panel.csv"
     p = pd.read_csv(path, dtype={"bond_code": str}, parse_dates=["date"])
     return p.pivot_table(index="date", columns="bond_code", values="conv_value_em")
+
+
+def cumulative_revisions_wide(index: pd.DatetimeIndex, columns) -> pd.DataFrame:
+    """逐时点累计下修次数（date×bond_code），只统计生效日 ≤ 当日的下修，无前视。
+
+    面板列 n_downward_revisions 是写表方按【全历史】统计的每券常量，历史回测日
+    就能看到未来的下修次数（前视偏差，2026-07-05 审查发现被两个研究脚本当时点
+    信号用）。要拿"历史下修次数"当信号，必须用本函数的因果口径。
+    """
+    out = pd.DataFrame(0.0, index=index, columns=columns)
+    ev = load_events()
+    if ev.empty or "eff_date" not in ev.columns:
+        return out
+    ev = ev.dropna(subset=["eff_date"])
+    for code, g in ev.groupby("bond_code"):
+        if code not in out.columns:
+            continue
+        cnt = g.groupby(pd.to_datetime(g["eff_date"])).size().sort_index().cumsum().astype(float)
+        out[code] = cnt.reindex(index, method="ffill").fillna(0.0)
+    return out

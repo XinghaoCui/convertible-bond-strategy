@@ -1,22 +1,22 @@
 # 图表索引
 
-生成日期：2026-06-09
+生成日期：2026-07-05
 
 这些图片保存在 `docs/assets/`，会进入 Git，用于增强 README 和研究文档可读性。
 图中的 S1/S2/... 对应各专题文档表格中的策略顺序。
 
-- priority_scatter: `assets/priority_risk_return_2026-06-09.png`
-- drawdown_scatter: `assets/drawdown_risk_return_2026-06-09.png`
-- drawdown_years: `assets/drawdown_year_returns_2026-06-09.png`
-- execution_cost: `assets/execution_cost_impact_2026-06-09.png`
-- robustness_scatter: `assets/robustness_risk_return_2026-06-09.png`
-- robustness_ma: `assets/robustness_ma_heatmap_2026-06-09.png`
-- robustness_vol: `assets/robustness_vol_heatmap_2026-06-09.png`
-- practical_scatter: `assets/practical_risk_return_2026-06-09.png`
+- priority_scatter: `assets/priority_risk_return_2026-07-05.png`
+- drawdown_scatter: `assets/drawdown_risk_return_2026-07-05.png`
+- drawdown_years: `assets/drawdown_year_returns_2026-07-05.png`
+- execution_cost: `assets/execution_cost_impact_2026-07-05.png`
+- robustness_scatter: `assets/robustness_risk_return_2026-07-05.png`
+- robustness_ma: `assets/robustness_ma_heatmap_2026-07-05.png`
+- robustness_vol: `assets/robustness_vol_heatmap_2026-07-05.png`
+- practical_scatter: `assets/practical_risk_return_2026-07-05.png`
 
 ## 第三层回撤优化图 S 编号
 - S1: 主策略：双低+到期+缓冲x2
-- S2: 三层组合+层内缓冲
+- S2: 候选：三层组合+层内缓冲
 - S3: 三层缓冲+市场温度MA60降至70%
 - S4: 三层缓冲+市场温度MA60降至50%
 - S5: 三层缓冲+波动目标14%

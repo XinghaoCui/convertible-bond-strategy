@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from src.config import DATA_DIR, REPORTS_DIR, ensure_dirs
+from src.config import DATA_DIR, REPO_ROOT, REPORTS_DIR, ensure_dirs
 from src.data.panel import load_all
 from src.data.quality import is_active
 from src.data.storage import load_latest_universe
@@ -143,7 +143,8 @@ def _write_outputs(audit: dict, today: str) -> None:
     (REPORTS_DIR / f"data_coverage_audit_{today}.md").write_text(report, encoding="utf-8")
     (REPORTS_DIR / f"data_coverage_audit_{today}.json").write_text(
         json.dumps(audit, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
-    Path("docs/data_coverage_audit.md").write_text(report, encoding="utf-8", newline="\n")
+    # 用仓库根的绝对路径：相对 cwd 的写法在别的目录运行会写错地方（config 约定路径全相对仓库根）
+    (REPO_ROOT / "docs" / "data_coverage_audit.md").write_text(report, encoding="utf-8", newline="\n")
     print("\n" + report)
 
 

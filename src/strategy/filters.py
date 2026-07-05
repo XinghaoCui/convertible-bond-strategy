@@ -44,9 +44,12 @@ def build_filter_masks(score_wide: pd.DataFrame,
 
     # 2) 强赎过滤：转股价值≥触发线×(1-缓冲) 视为强赎风险区，剔除
     #    强赎触发 = 正股价≥转股价×1.3 ⟺ 转股价值≥130
+    #    conv_value 缺失＝无法证明它在风险区 → 从宽放行（与到期过滤"未知不剔除"同口径）。
+    #    旧写法 NaN 比较为 False＝剔除：东财价值序列尾部一旦滞后，启用该掩码会把
+    #    最近两周几乎全场误杀（2026-07-05 审查发现）。
     conv_value = _pivot(panel, "conv_value_em", idx, cols)
     redeem_line = 130.0 * (1.0 - th["redeem_buffer_pct"])
-    masks["redeem"] = conv_value < redeem_line
+    masks["redeem"] = ~(conv_value >= redeem_line)
 
     # 3) 到期过滤：距到期不足 min_remaining_years 剔除（到期日静态，无泄漏）
     masks["maturity"] = _maturity_mask(uni, idx, cols, th["min_remaining_years"])

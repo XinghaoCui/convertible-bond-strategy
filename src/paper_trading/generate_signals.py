@@ -221,7 +221,10 @@ def _baseline_target(raw_score, eligible, d: pd.Timestamp, current: pd.Series, n
     ok = eligible.loc[d].fillna(False).astype(bool)
     ranked = list(raw_score.loc[d][ok].dropna().sort_values().index)
     band = set(ranked[:int(round(n_hold * buffer_mult))])
-    held = [c for c in current.index if c in band]
+    # 保留的老持仓按当日排名序（与引擎缓冲带同构），不按 positions.csv 行序：
+    # 行序截断在持仓数超过 n_hold 时会保留排名更差的券
+    held_set = set(current.index)
+    held = [c for c in ranked if c in held_set and c in band]
     target = held[:n_hold]
     for c in ranked:
         if len(target) >= n_hold:
@@ -294,6 +297,10 @@ def _orders(target: pd.Series, current: pd.Series, panel: pd.DataFrame, capital:
             "current_weight", "target_weight", "trade_weight", "trade_amount",
             "planned_price", "planned_amount", "price", "premium_pct", "conv_value",
             "rating", "maturity_date"]
+    if not rows:
+        # 空仓+无候选（如 --fresh-start 且当日无合格券）：返回带列的空表，
+        # 不能让 sort_values 在无列 DataFrame 上 KeyError 崩掉整个流程
+        return pd.DataFrame(columns=cols)
     out = pd.DataFrame(rows).sort_values(["action", "trade_weight"], ascending=[True, False])
     return out[[c for c in cols if c in out.columns]]
 

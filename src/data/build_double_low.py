@@ -138,13 +138,15 @@ def _build_one(code, stock_code, conv_price, value_floor=None, is_hist=False):
     va = fetch_value_analysis(code, min_last_date=None if is_hist else value_floor)
     adj = fetch_adj_logs(code, max_age_days=None if is_hist else ADJ_CACHE_TTL_DAYS)
     # 校验口径需要快照转股价：历史券没有；个别活跃券（搜特型强退遗留）也没有，跳过
-    can_recon = (not is_hist) and pd.notna(conv_price) and str(stock_code) not in ("", "nan")
+    can_recon = (not is_hist) and pd.notna(conv_price) and stock_code not in (None, "", "nan")
     recon = reconstruct_bond(code, stock_code, conv_price, adj) if can_recon else None
 
     df = cb.copy()
     if va is not None and not va.empty:
-        df = df.merge(va[["date", "conv_value_em", "premium_em_pct", "bond_floor"]],
-                      on="date", how="left")
+        # reindex 而非硬索引：缓存写盘时只保留数据源实际返回的列，缺列直接 df[[...]]
+        # 会 KeyError 崩掉整轮重建；缺的列按 NaN 补，走覆盖率统计如实体现
+        va_cols = va.reindex(columns=["date", "conv_value_em", "premium_em_pct", "bond_floor"])
+        df = df.merge(va_cols, on="date", how="left")
     else:
         df["conv_value_em"] = np.nan
         df["premium_em_pct"] = np.nan
@@ -183,7 +185,9 @@ def run(limit=None, include_historical: bool = False) -> dict:
     frames, no_data, n_revised = [], [], 0
     for i, row in enumerate(targets.itertuples(index=False), 1):
         code = str(row.bond_code).zfill(6)
-        df, revised = _build_one(code, str(row.stock_code).zfill(6), float(row.conv_price),
+        # 缺 stock_code 传 None，别把 NaN zfill 成 '000nan' 绕过 _build_one 的护栏
+        stock_code = None if pd.isna(row.stock_code) else str(row.stock_code).zfill(6)
+        df, revised = _build_one(code, stock_code, float(row.conv_price),
                                  value_floor=value_floor, is_hist=bool(row.is_hist))
         if df is None:
             no_data.append(code)
@@ -252,8 +256,8 @@ def _render(res) -> str:
     L.append(f"- 面板规模：**{res['n_rows']} 行 / {res['n_bonds']} 只**，区间 {res['date_range'][0]} ~ {res['date_range'][1]}")
     L.append(f"- 含下修历史的券：{res['n_revised_bonds']}，缺数据无法重算：{res['n_missing']}")
     L.append(f"- 主口径溢价率覆盖：{res['primary_premium_coverage_pct']}%，债底覆盖：{res['bond_floor_coverage_pct']}%，双低分覆盖：{res['double_low_coverage_pct']}%\n")
-    L.append("> 面板以东财官方价值序列为主口径，覆盖 100%，全程可信，是回测的直接输入。"
-             "下面用自建转股价重算口径做独立交叉校验，确认管线无系统性错误。\n")
+    L.append(f"> 面板以东财官方价值序列为主口径（本轮覆盖 {res['primary_premium_coverage_pct']}%），"
+             "是回测的直接输入。下面用自建转股价重算口径做独立交叉校验，确认管线无系统性错误。\n")
     cv = res.get("cross_validation")
     if cv:
         L.append("## 双口径逐日交叉校验（东财官方溢价率 vs 自建转股价重算溢价率）")

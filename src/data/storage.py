@@ -56,10 +56,16 @@ def _daily_path(kind: str, code: str) -> Path:
 
 
 def save_daily(kind: str, code: str, df: pd.DataFrame) -> Path:
-    """保存单只日线（kind=cb 或 stock）。"""
+    """保存单只日线（kind=cb 或 stock）。
+
+    先写临时文件再原子替换：直写被中断会留下截断的 CSV，而存在性/新鲜度检查
+    会永久信任这个半截文件（与 positions.csv 2026-07-03 修过的问题同类）。
+    """
     ensure_dirs()
     path = _daily_path(kind, code)
-    df.to_csv(path, index=False, encoding="utf-8-sig")
+    tmp = path.with_suffix(".tmp")
+    df.to_csv(tmp, index=False, encoding="utf-8-sig")
+    tmp.replace(path)
     return path
 
 

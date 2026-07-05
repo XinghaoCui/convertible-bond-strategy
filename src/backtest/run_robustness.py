@@ -185,7 +185,9 @@ def _avg_exposure(target_weight_wide: pd.DataFrame | None) -> float:
     if target_weight_wide is None:
         return 100.0
     exposure = target_weight_wide.sum(axis=1)
-    return round(float(exposure[exposure > 0].mean()) * 100, 2)
+    exposure = exposure[exposure > 0]
+    # 空序列护栏：全零权重表时 mean() 是 NaN，会直接进报告和 JSON
+    return round(float(exposure.mean()) * 100, 2) if len(exposure) else 0.0
 
 
 def _print_row(row: dict) -> None:

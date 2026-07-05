@@ -49,14 +49,17 @@ def collect_backtest() -> dict | None:
         from src.strategy.signals import make_score
 
         score, open_w, close_w = aligned_wides()
-    except (FileNotFoundError, ImportError):
+        raw = make_score("raw").reindex(index=score.index, columns=score.columns)
+        eligible = combine(build_filter_masks(raw), ["maturity"])
+        result = run_cb_backtest(raw, open_w, close_w, n_hold=20, freq="W",
+                                 cost_bps=10.0, eligible_wide=eligible, buffer_mult=2.0)
+        bench = load_cbond_index()
+        metrics = compute_metrics(result.nav, result.turnover, bench)
+    except Exception as exc:  # noqa: BLE001 - 回测区块失败降级为占位，不拖垮整页
+        # try 必须罩住全流程：只护 import/aligned_wides 时，后半段任何异常都会
+        # 让整个 run() 崩掉，违背"任一数据缺失显示占位不崩"的承诺
+        print(f"[dashboard] 回测区块生成失败，降级为占位：{exc!r}")
         return None
-    raw = make_score("raw").reindex(index=score.index, columns=score.columns)
-    eligible = combine(build_filter_masks(raw), ["maturity"])
-    result = run_cb_backtest(raw, open_w, close_w, n_hold=20, freq="W",
-                             cost_bps=10.0, eligible_wide=eligible, buffer_mult=2.0)
-    bench = load_cbond_index()
-    metrics = compute_metrics(result.nav, result.turnover, bench)
     bench_aligned = None
     if bench is not None:
         bench_aligned = bench.reindex(result.nav.index).ffill().dropna()
@@ -151,7 +154,8 @@ def _freshness_line(f: dict | None) -> str:
     """把健康度 dict 渲染成一行文字（纯函数）。None 优雅退化为空串。"""
     if not f:
         return ""
-    line = (f"最新横截面 {f.get('n_bonds_last_day')} 只券"
+    # panel_end 必须渲染出来："数据静默变旧"正是这行要防的头号事故
+    line = (f"面板最新日 {f.get('panel_end')} ｜ 最新横截面 {f.get('n_bonds_last_day')} 只券"
             f"（premium 覆盖 {f.get('premium_covered')}）")
     sig = f.get("signal_dates") or {}
     if sig:
@@ -199,7 +203,9 @@ def collect_paper() -> dict:
             periods = pnl.holding_period_pnl(strat)
             if periods:
                 out["periods"][strat] = periods
-    return out if (out["holdings"] or out["nav"]) else {}
+    # periods 也算有效数据：只有口径 A 区间盈亏时（持仓/净值暂缺）也要显示，
+    # 不能整块退化成"暂无数据"
+    return out if (out["holdings"] or out["nav"] or out["periods"]) else {}
 
 
 # ---------------------------------------------------------------------------

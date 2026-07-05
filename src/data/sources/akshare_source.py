@@ -32,9 +32,10 @@ class AkshareSource(DataSource):
 
         spot = self._fetch_spot()
         if spot is not None and not spot.empty:
-            # 只用新浪补行情列，避免重复列覆盖基准
+            # 只用新浪补行情列，避免重复列覆盖基准；去重防止 merge 扇出把全域表整行翻倍
+            #（集思录通道同位置一直有 drop_duplicates 护栏，这里补齐）
             spot_cols = ["bond_code", "volume", "amount", "bond_price"]
-            spot = spot[[c for c in spot_cols if c in spot.columns]]
+            spot = spot[[c for c in spot_cols if c in spot.columns]].drop_duplicates("bond_code")
             spot = spot.rename(columns={"bond_price": "bond_price_spot"})
             cov = cov.merge(spot, on="bond_code", how="left")
             # 实时价优先用新浪，缺失再回退东财一览表

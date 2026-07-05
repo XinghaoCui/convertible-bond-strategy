@@ -94,6 +94,9 @@ def apply_size_tilt(base_score: pd.DataFrame, weight: float) -> pd.DataFrame:
 
 
 def make_score(kind: str = "raw", size_tilt: float = 0.0) -> pd.DataFrame:
-    """统一入口：kind ∈ {raw, zscore}，叠加可选小盘 tilt。"""
+    """统一入口：kind ∈ {raw, zscore}，叠加可选小盘 tilt。未知 kind 显式报错，
+    不静默回退成 raw（那会让实验标签和实际信号对不上）。"""
+    if kind not in ("raw", "zscore"):
+        raise ValueError(f"未知信号类型：{kind!r}，可选 'raw' / 'zscore'")
     base = zscore_double_low() if kind == "zscore" else raw_double_low()
     return apply_size_tilt(base, size_tilt)

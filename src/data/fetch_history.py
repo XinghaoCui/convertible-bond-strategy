@@ -19,25 +19,78 @@ import datetime as dt
 import json
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from src.config import REPORTS_DIR, ensure_dirs
+import pandas as pd
+
+from src.config import DATA_DIR, REPORTS_DIR, ensure_dirs
 from src.data.daily import cb_symbol, fetch_cb_daily
 from src.data.double_low import fetch_adj_logs, fetch_value_analysis
 from src.data.quality import is_active
 from src.data.storage import daily_exists_fresh, load_latest_universe, save_daily
 
+# "已定稿"名册：只有经本模块全量抓取过的历史券日线才算最终态、可跳过。
+# 旧逻辑"文件存在即跳过"有个洞：券在存续期内由 fetch_daily 写过日线，退市后
+# 文件还停在退市前最后一次抓取，末段（含强赎末期行情）永远补不进来。
+FINALIZED_REGISTRY = DATA_DIR / "daily" / "cb_history_finalized.json"
+
+# 项目每日抓取流程的启用日。早于此日退市的券，其日线文件只可能来自本模块的
+# 全量回补（fetch_daily 只抓活跃券），首次建名册时可直接视为定稿。
+PROJECT_DAILY_OPS_START = "2026-06-01"
+
 
 def _history_codes(uni) -> list[str]:
-    """历史券代码清单：非可交易、且能映射到沪深交易所（11x/12x）。"""
+    """历史券代码清单：非可交易、已上市过、且能映射到沪深交易所（11x/12x）。
+
+    "已公告未上市"的待发新券也会落进 ~is_active（无行情无溢价率），但它们不是
+    退市券：抓必失败、还会提前吃进永久口径缓存，故按 is_listed 排除。
+    """
     hist = uni[~is_active(uni)]
+    if "is_listed" in hist.columns:
+        hist = hist[hist["is_listed"].fillna(False).astype(bool)]
     codes = hist["bond_code"].dropna().astype(str).str.zfill(6)
     return sorted(c for c in codes.unique() if cb_symbol(c) is not None)
 
 
-def _fetch_daily_one(code: str) -> tuple[str, str]:
+def _load_finalized() -> set[str]:
+    if not FINALIZED_REGISTRY.exists():
+        return set()
+    try:
+        return set(json.loads(FINALIZED_REGISTRY.read_text(encoding="utf-8")))
+    except Exception:  # noqa: BLE001 - 名册损坏当空处理，最多多抓一轮
+        return set()
+
+
+def _save_finalized(codes: set[str]) -> None:
+    FINALIZED_REGISTRY.parent.mkdir(parents=True, exist_ok=True)
+    tmp = FINALIZED_REGISTRY.with_suffix(".tmp")
+    tmp.write_text(json.dumps(sorted(codes), ensure_ascii=False, indent=0),
+                   encoding="utf-8")
+    tmp.replace(FINALIZED_REGISTRY)
+
+
+def _seed_finalized(codes: list[str]) -> set[str]:
+    """首次建名册：日线尾日早于每日抓取启用日的存量文件只可能来自全量回补，视为定稿。
+
+    尾日落在项目运营期内的（=运营期内退市、文件由 fetch_daily 写下的中途态）
+    不入名册，会被重抓一次补齐退市前最后几天。
+    """
+    from src.data.storage import load_daily
+
+    seeded = set()
+    ops_start = pd.Timestamp(PROJECT_DAILY_OPS_START)
+    for code in codes:
+        df = load_daily("cb", code)
+        if df is None or df.empty:
+            continue
+        if pd.to_datetime(df["date"], errors="coerce").max() < ops_start:
+            seeded.add(code)
+    return seeded
+
+
+def _fetch_daily_one(code: str, finalized: set[str]) -> tuple[str, str]:
     """抓单只历史券日线。必须串行调用：sina 日线接口经 py_mini_racer(V8) 解 token，
     V8 隔离区不是线程安全的，4 线程并发会让整个 Python 进程原生崩溃
     （2026-07-05 实测 HIST_RC=3 + mini_racer.dll 栈转储）。"""
-    if daily_exists_fresh("cb", code, None):
+    if daily_exists_fresh("cb", code, None) and code in finalized:
         return code, "skip"
     try:
         df = fetch_cb_daily(code)
@@ -46,6 +99,7 @@ def _fetch_daily_one(code: str) -> tuple[str, str]:
     if df is None or df.empty:
         return code, "fail"
     save_daily("cb", code, df)
+    finalized.add(code)
     return code, f"ok:{len(df)}"
 
 
@@ -71,16 +125,24 @@ def run(limit: int | None = None, workers: int = 4) -> dict:
     codes = _history_codes(uni)
     if limit:
         codes = codes[:limit]
-    print(f"[fetch_history] 历史券目标 {len(codes)} 只（universe 非可交易且 11x/12x）")
+    print(f"[fetch_history] 历史券目标 {len(codes)} 只（universe 非可交易、已上市、11x/12x）")
+
+    finalized = _load_finalized()
+    if not finalized and FINALIZED_REGISTRY.exists() is False:
+        finalized = _seed_finalized(codes)
+        if finalized:
+            print(f"[fetch_history] 首次建定稿名册：{len(finalized)} 只存量回补文件视为最终态；"
+                  f"运营期内退市的券将重抓一次补齐尾段")
 
     # 阶段一：日线串行（mini_racer 线程不安全，见 _fetch_daily_one 注释）
     daily_status: dict[str, str] = {}
     for i, code in enumerate(codes, 1):
-        _, status = _fetch_daily_one(code)
+        _, status = _fetch_daily_one(code, finalized)
         daily_status[code] = status
         if i % 50 == 0:
             ok = sum(1 for s in daily_status.values() if s.startswith("ok"))
             print(f"    [fetch_history] 日线进度 {i}/{len(codes)}（新抓 {ok}）")
+    _save_finalized(finalized)
 
     # 阶段二：价值序列 + 下修记录并行（requests 通道线程安全）
     rows, done = [], 0

@@ -205,10 +205,13 @@ def _report(out):
                  f"溢价率用相对自身近 1 年的高低（中枢逐年上漂，绝对阈值会让 OOS 永不亮绿灯）。\n")
 
     lines.append("## 1. 当前灯色快照\n")
-    lines.append(f"- 最新日 {cur['date']}：**{cur['light']}**")
-    lines.append(f"- 中位溢价率 {cur['prem_median']}（绿灯需 < 近 1 年滚动中位 {cur['prem_baseline']}）")
-    lines.append(f"- 市场已实现波动(年化) {cur['mkt_vol_ann_pct']}%")
-    lines.append(f"- 因子动量(low_premium vs 双低，{out['mom_win']}日) {cur['factor_mom_pct']}%\n")
+    if cur is None:
+        lines.append("- 数据不足以判定当前 regime（需溢价率基线满 1 年）。\n")
+    else:
+        lines.append(f"- 最新日 {cur['date']}：**{cur['light']}**")
+        lines.append(f"- 中位溢价率 {cur['prem_median']}（绿灯需 < 近 1 年滚动中位 {cur['prem_baseline']}）")
+        lines.append(f"- 市场已实现波动(年化) {cur['mkt_vol_ann_pct']}%")
+        lines.append(f"- 因子动量(low_premium vs 双低，{out['mom_win']}日) {cur['factor_mom_pct']}%\n")
 
     def _cmp_block(seg, title):
         S = c[seg]
@@ -246,33 +249,37 @@ def _report(out):
     g_oos_mkt, r_oos_mkt = _ret("oos", "green", "double_low"), _ret("oos", "red", "double_low")
     g_oos, r_oos = _edge("oos", "green"), _edge("oos", "red")
     g_full, r_full = _edge("full", "green"), _edge("full", "red")
-    lines.append("## 综合判断\n")
-    lines.append("这盏灯要分两个问题看，别混为一谈：\n")
+    lines.append("## 综合判断（全部按本轮数据动态陈述，不做预设结论）\n")
+    lines.append("> 2026-07-05 真全历史面板重校准后，这盏灯在旧幸存者面板上的全部结论"
+                 "（温度计有效、逆风优势反增）方向反转、疑似过拟合，已降级为【仅记录】："
+                 "只跟踪 regime 轨迹，不用于任何调仓或策略切换判断，待重新研究。\n")
 
     # (a) 市场温度计：绿灯周 vs 红灯周，市场整体（用双低做大盘 proxy）涨跌差多少
-    lines.append("**(a) 作为市场温度计：有效。**")
-    lines.append(f"- OOS 绿灯周市场整体（双低 proxy）年化 {g_oos_mkt}%，红灯周仅 {r_oos_mkt}%。"
-                 f"灯色准确区分了行情冷热——绿灯=便宜+因子在赚钱的普涨期，红灯=贵+因子退潮的弱市。")
+    lines.append("**(a) 绿灯周 vs 红灯周的市场表现（双低 proxy，OOS 年化）**")
+    if g_oos_mkt is not None and r_oos_mkt is not None:
+        if g_oos_mkt > r_oos_mkt:
+            verdict_a = "绿灯周更强，与'绿灯=顺风'的原假设方向一致。"
+        else:
+            verdict_a = ("红灯周反而更强，与'绿灯=顺风'的原假设方向相反——"
+                         "印证降级决定：该灯当前不能当市场温度计用。")
+        lines.append(f"- 绿灯周 {g_oos_mkt}%，红灯周 {r_oos_mkt}%。{verdict_a}")
+    else:
+        lines.append("- 某一灯色样本不足 5 周，无法比较。")
 
     # (b) 切换开关：RP_three 对双低的超额，绿灯 vs 红灯哪个大
-    lines.append("\n**(b) 作为 RP_three / 双低 切换开关：方向与直觉相反，而这是好消息。**")
-    lines.append(f"- OOS：RP_three 对双低的年化超额，绿灯周 {g_oos} 个点，红灯周 {r_oos} 个点。"
-                 f"全样本绿灯 {g_full}、红灯 {r_full}。")
-    flipped = (g_oos is not None and r_oos is not None and r_oos >= g_oos)
-    if flipped:
-        lines.append(f"- 红灯（逆境）周 RP_three 对双低的相对优势不缩反增。这正面回应了最大的担忧："
-                     f"**RP_three 的优势不只来自顺风 regime**——市场转弱、低溢价因子退潮时，"
-                     f"它的防守腿让它比双低更扛跌，相对优势反而扩大。所以不该用这盏灯做"
-                     f"'绿灯信 RP_three／红灯回退双低'的切换，那会做反。")
-    lines.append(f"\n**结论**：这盏灯的正确用法是**市场温度 + regime 记录仪**，不是择时切换开关。"
-                 f"实盘价值——(1) 红灯持续走低时提示整体减仓（市场弱，不是换策略）；"
-                 f"(2) 把'RP_three 现在吃的是顺风还是逆风'变成每天有记录的监控项，"
-                 f"便于复盘它的超额到底来自 regime 还是来自结构。当前 {cur['date']} 为{cur['light']}"
-                 f"（溢价率 {cur['prem_median']} 高于近 1 年中位，市场偏贵）。")
+    lines.append("\n**(b) RP_three 对双低的年化超额，按灯色分组**")
+    lines.append(f"- OOS：绿灯周 {g_oos} 个点，红灯周 {r_oos} 个点；"
+                 f"全样本：绿灯 {g_full}、红灯 {r_full}。")
+    lines.append("- 无论哪边更大都不构成切换依据：两轮面板（幸存者/真全域）给出过方向相反的"
+                 "结果，说明该分组统计对样本构成高度敏感。")
+
+    if cur is not None:
+        lines.append(f"\n当前 {cur['date']} 为{cur['light']}（中位溢价率 {cur['prem_median']}，"
+                     f"近 1 年基线 {cur['prem_baseline']}）。")
     oos_green = c["oos"]["green"]["rp_three"]
     n_green_oos = oos_green["n_weeks"] if oos_green else "少于 5"
-    lines.append(f"\n诚实边界：绿灯样本仍偏少（OOS {n_green_oos} 周），且 regime 切换实盘里往往滞后才能确认；")
-    lines.append("这盏灯只辅助判断市场冷热与记录 regime，不能当精确择时开关用。\n")
+    lines.append(f"\n诚实边界：绿灯样本偏少（OOS {n_green_oos} 周）、结论对面板构成敏感；"
+                 "本报告只作为 regime 轨迹的记录，日报小节同步按'仅记录'口径输出。\n")
 
     report = "\n".join(lines)
     (REPORTS_DIR / "regime_monitor.md").write_text(report, encoding="utf-8")

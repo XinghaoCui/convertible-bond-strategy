@@ -41,7 +41,11 @@ def _select_targets(limit: int | None) -> pd.DataFrame:
 def run(limit: int | None = None, refresh: bool = False) -> dict:
     ensure_dirs()
     targets = _select_targets(limit)
-    fresh_floor, _ = (None, False) if refresh else _source_freshness_floor(targets)
+    # 探测新鲜度必须用全量活跃券挑最活跃的：--limit 截断后的目标集是"双低分最低
+    # 的前 N 只"，退化回 06-24 教训里被禁止的按双低分挑探测券（低双低分高度集中在
+    # 退市/停牌区，会把 floor 错钉在旧日期）。
+    probe_pool = _select_targets(None) if limit else targets
+    fresh_floor, _ = (None, False) if refresh else _source_freshness_floor(probe_pool)
 
     bond_codes = targets["bond_code"].dropna().astype(str).tolist()
     stock_codes = sorted(set(targets["stock_code"].dropna().astype(str).tolist()))
@@ -126,7 +130,9 @@ def _source_freshness_floor(targets: pd.DataFrame, probe_n: int = 12) -> tuple[s
         print(f"[fetch_daily] 数据源最新日期探测失败，回退新鲜度下限：{floor}")
         return floor, False
     floor = latest.date().isoformat()
-    print(f"[fetch_daily] 数据源最新交易日：{floor}（本地未达此日期的标的将重抓，超出该日的领先数据不入库）")
+    # 注意措辞：floor 只用于"跳过已够新的标的"，不做任何裁剪——新券的领先日线照常入库
+    #（旧打印宣称"领先数据不入库"与实现不符，06-17 已决定 fetch 层不裁剪、护栏放信号层）。
+    print(f"[fetch_daily] 数据源最新交易日：{floor}（本地未达此日期的标的将重抓）")
     return floor, True
 
 

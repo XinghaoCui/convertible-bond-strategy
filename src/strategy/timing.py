@@ -14,10 +14,17 @@ import pandas as pd
 
 def exposure_from_trend(bench_close: pd.Series, calendar: pd.DatetimeIndex,
                         ma_window: int = 100, low_exposure: float = 0.5) -> pd.Series:
-    """基准在其均线上方则满仓，下方则降到 low_exposure。信号滞后一日，避免未来函数。"""
+    """基准在其均线上方则满仓，下方则降到 low_exposure。信号滞后一日，避免未来函数。
+
+    均线在完整基准序列上先算再对齐日历：日历若从面板起点开始，reindex 后再算
+    均线会丢掉日历前的基准历史、白白拉长预热期。预热期（均线 NaN）按中性满仓处理，
+    不当成"跌破均线"降仓（NaN 比较为 False，旧实现把开头一段误判成降仓）。
+    """
+    ma_full = bench_close.rolling(ma_window, min_periods=ma_window // 2).mean()
     b = bench_close.reindex(calendar).ffill()
-    ma = b.rolling(ma_window, min_periods=ma_window // 2).mean()
-    raw = (b >= ma).map({True: 1.0, False: low_exposure})
+    ma = ma_full.reindex(calendar).ffill()
+    raw = pd.Series(1.0, index=calendar)
+    raw[ma.notna() & (b < ma)] = low_exposure
     return raw.shift(1).reindex(calendar).fillna(1.0)
 
 
@@ -26,6 +33,10 @@ def exposure_to_target_weight(base_weights: pd.DataFrame, exposure: pd.Series) -
 
     返回的权重表交给 run_backtest 的 target_weight_wide，降仓与回补会作为真实交易
     进入引擎（含成本、停牌处理），而不是事后对净值做无成本缩放。
+
+    注意：末尾 fillna(0.0) 会把 base_weights 里的 NaN 改写成显式 0（引擎语义=清仓）。
+    本函数只适合 topn_weights 这类显式 0 打底的稠密权重表；用 NaN 表达
+    "无指令保持持仓"的稀疏权重表不要走这里。
     """
     exp = exposure.reindex(base_weights.index).ffill().fillna(1.0).clip(lower=0.0, upper=1.0)
     return base_weights.mul(exp, axis=0).fillna(0.0)

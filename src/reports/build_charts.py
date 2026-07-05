@@ -19,10 +19,12 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 from src.config import DOCS_ASSETS_DIR, REPORTS_DIR, ensure_dirs  # noqa: E402
+from src.reports.fonts import setup_chinese_font  # noqa: E402
 
 
 def run() -> dict[str, Path]:
     ensure_dirs()
+    setup_chinese_font()  # 图内可用中文标签；探测失败自动回退默认字体，不影响出图
     today = dt.date.today().isoformat()
     outputs: dict[str, Path] = {}
 
@@ -40,16 +42,19 @@ def run() -> dict[str, Path]:
             filename=f"priority_risk_return_{today}.png",
             max_items=9,
         )
+    drawdown_labels: list[str] = []
     if drawdown:
+        selected_dd = _selected_drawdown(drawdown["variants"])
+        drawdown_labels = [v["label"] for v in selected_dd]
         outputs["drawdown_scatter"] = _scatter(
-            _selected_drawdown(drawdown["variants"]),
+            selected_dd,
             cost_key="cost_20",
             title="Drawdown Optimization: Return vs Drawdown (20bp)",
             filename=f"drawdown_risk_return_{today}.png",
             max_items=8,
         )
         outputs["drawdown_years"] = _year_bars(
-            _selected_drawdown(drawdown["variants"]),
+            selected_dd,
             filename=f"drawdown_year_returns_{today}.png",
         )
     if execution:
@@ -63,20 +68,24 @@ def run() -> dict[str, Path]:
             filename=f"robustness_risk_return_{today}.png",
             max_items=10,
         )
-        outputs["robustness_ma"] = _robustness_heatmap(
+        ma_heat = _robustness_heatmap(
             robustness["variants"], group="ma", filename=f"robustness_ma_heatmap_{today}.png",
             title="MA Robustness: Dynamic Sharpe",
         )
-        outputs["robustness_vol"] = _robustness_heatmap(
+        if ma_heat is not None:
+            outputs["robustness_ma"] = ma_heat
+        vol_heat = _robustness_heatmap(
             robustness["variants"], group="vol", filename=f"robustness_vol_heatmap_{today}.png",
             title="Vol Target Robustness: Dynamic Sharpe",
         )
+        if vol_heat is not None:
+            outputs["robustness_vol"] = vol_heat
     if practical:
         outputs["practical_scatter"] = _practical_scatter(
             practical["variants"], filename=f"practical_risk_return_{today}.png",
         )
 
-    _write_index(outputs, today)
+    _write_index(outputs, today, drawdown_labels)
     for name, path in outputs.items():
         print(f"[charts] {name}: {path}")
     return outputs
@@ -152,8 +161,21 @@ def _selected_robustness(variants: list[dict]) -> list[dict]:
     return out
 
 
+def _year_labels(variants: list[dict], cost_keys=("cost_20", "cost_50")) -> list[str]:
+    """分年收益图的年份轴：取 JSON 里真实存在的年份并集，升序。
+
+    旧实现硬编码 2021~2026，把 2018~2020（真全历史面板下收益最高的年份）
+    静默丢掉——图会撒谎。"""
+    years: set[str] = set()
+    for v in variants:
+        for ck in cost_keys:
+            by_year = (v.get(ck, {}) or {}).get("full", {}).get("by_year_pct", {}) or {}
+            years.update(str(y) for y in by_year)
+    return sorted(years)
+
+
 def _year_bars(variants: list[dict], filename: str) -> Path:
-    years = ["2021", "2022", "2023", "2024", "2025", "2026"]
+    years = _year_labels(variants[:5]) or ["2021", "2022", "2023", "2024", "2025", "2026"]
     fig, axes = plt.subplots(2, 1, figsize=(9.5, 6.2), sharex=True)
     for ax, cost_key, title in (
         (axes[0], "cost_20", "Year Returns: 20bp"),
@@ -210,11 +232,11 @@ def _execution_cost(execution: dict, filename: str) -> Path:
     return path
 
 
-def _robustness_heatmap(variants: list[dict], group: str, filename: str, title: str) -> Path:
+def _robustness_heatmap(variants: list[dict], group: str, filename: str, title: str) -> Path | None:
     selected = [v for v in variants if v.get("group") == group]
     if not selected:
-        path = DOCS_ASSETS_DIR / filename
-        return path
+        # 无该组变体时返回 None，让 run() 不把"从未写出的文件"计入索引
+        return None
     if group == "ma":
         yvals = sorted({int(v["key"].split("_")[0].replace("ma", "")) for v in selected})
         xvals = sorted({int(v["key"].split("_")[1].replace("exp", "")) / 100 for v in selected})
@@ -285,7 +307,8 @@ def _parse_cost_bps(text: str) -> float:
     return float(digits) if digits else 0.0
 
 
-def _write_index(outputs: dict[str, Path], today: str) -> None:
+def _write_index(outputs: dict[str, Path], today: str,
+                 drawdown_labels: list[str] | None = None) -> None:
     lines = ["# 图表索引\n"]
     lines.append(f"生成日期：{today}\n")
     lines.append("这些图片保存在 `docs/assets/`，会进入 Git，用于增强 README 和研究文档可读性。")
@@ -294,17 +317,12 @@ def _write_index(outputs: dict[str, Path], today: str) -> None:
         rel = path.relative_to(path.parent.parent).as_posix()
         lines.append(f"- {name}: `{rel}`")
     lines.append("\n## 第三层回撤优化图 S 编号")
-    for i, label in enumerate([
-        "主策略：双低+到期+缓冲x2",
-        "三层组合+层内缓冲",
-        "三层缓冲+市场温度MA60降至70%",
-        "三层缓冲+市场温度MA60降至50%",
-        "三层缓冲+波动目标14%",
-        "三层缓冲+波动目标16%",
-        "三层缓冲+分散N约34",
-        "双策略组合：主50%+三层50%",
-    ], 1):
+    # S 编号映射从本轮真实入选的 label 动态生成：硬编码清单在 JSON label 变更后
+    # 会与图上标注静默错位（图注撒谎比没有图注更糟）
+    for i, label in enumerate(drawdown_labels or [], 1):
         lines.append(f"- S{i}: {label}")
+    if not drawdown_labels:
+        lines.append("- （本轮无回撤优化图）")
     lines.append("\n## 执行成本图 E 编号")
     for i, label in enumerate([
         "基线",

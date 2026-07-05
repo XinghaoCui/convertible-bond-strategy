@@ -38,7 +38,9 @@ class CBTradingRules:
     min_lot: int = 10                    # 最小交易单位：1 手 = 10 张，下单数量取整到 min_lot 张
     tick_size: float = 0.001             # 报价最小变动单位（元）
     volume_cap_pct: float | None = None  # 单券单日成交额 ≤ 当日成交额 × 该比例；None 表示不约束
-    price_limit_pct: float | None = None  # 非首日日内对称涨跌幅近似（如 0.20）；None 表示不建模
+    # 预留字段，当前引擎并未接线：涨跌停约束只认外部传入的 limit_up_wide/limit_down_wide
+    # 价格表（见 engine._blocked_by_limit 与 docs/engine_realism.md）。设置本字段暂无效果。
+    price_limit_pct: float | None = None
 
     # ---- 市场制度 ----
     t_plus_zero: bool = True             # 可转债支持 T+0 回转；正股转股所得为 T+1，不套用此项

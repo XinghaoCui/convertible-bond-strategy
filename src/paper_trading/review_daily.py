@@ -87,10 +87,19 @@ def _save_positions(strategy: str, positions_after: pd.DataFrame) -> None:
 def _choose_date(date: str | None) -> str:
     if date:
         return pd.Timestamp(date).date().isoformat()
-    days = sorted(p.name for p in PAPER_DIR.iterdir() if p.is_dir())
+    # 只认能解析成日期的目录：data/paper 下还有 weekly/ 等非日期目录，
+    # 'weekly' 按字典序排在所有 '2026-*' 之后，裸排序会恒选中它然后报错
+    days = []
+    for p in PAPER_DIR.iterdir():
+        if not p.is_dir():
+            continue
+        try:
+            days.append(pd.Timestamp(p.name).date().isoformat())
+        except ValueError:
+            continue
     if not days:
         raise FileNotFoundError("data/paper 下没有信号目录，请先运行 generate_signals。")
-    return days[-1]
+    return sorted(days)[-1]
 
 
 def _load_trades(signal_date: str, strategy: str, orders: pd.DataFrame,
@@ -129,6 +138,7 @@ def _load_trades(signal_date: str, strategy: str, orders: pd.DataFrame,
 def _merge_orders_trades(orders: pd.DataFrame, trades: pd.DataFrame) -> pd.DataFrame:
     trades = trades.copy()
     if not trades.empty:
+        trades = _aggregate_duplicate_orders(trades)
         trades["status"] = trades["status"].fillna("PLANNED").astype(str).str.upper()
         trades["slippage_bp_calc"] = trades.apply(_slippage_bp, axis=1)
     else:
@@ -147,6 +157,37 @@ def _merge_orders_trades(orders: pd.DataFrame, trades: pd.DataFrame) -> pd.DataF
         pd.to_numeric(merged.get("slippage_bp_calc"), errors="coerce")
     )
     return merged
+
+
+def _aggregate_duplicate_orders(trades: pd.DataFrame) -> pd.DataFrame:
+    """同一 order_id 多行成交（如分两笔记录部分成交）合并成一行。
+
+    不合并的话 left merge 会扇出：positions.csv 写入重复券行、仓位被重复计算。
+    合并口径：actual_amount 求和；actual_price 按金额加权（缺金额时取末笔）；
+    status 有 FILLED 取 FILLED，否则取末笔；其余字段取末笔。
+    """
+    if "order_id" not in trades.columns or not trades["order_id"].duplicated().any():
+        return trades
+    dups = trades[trades["order_id"].duplicated(keep=False)]["order_id"].nunique()
+    print(f"[paper_review] 提醒：trades.csv 有 {dups} 个 order_id 出现多行成交记录，"
+          "已按金额合并（actual_amount 求和、actual_price 加权）")
+
+    def _agg(g: pd.DataFrame) -> pd.Series:
+        row = g.iloc[-1].copy()
+        amt = pd.to_numeric(g["actual_amount"], errors="coerce")
+        px = pd.to_numeric(g["actual_price"], errors="coerce")
+        if amt.notna().any():
+            row["actual_amount"] = float(amt.fillna(0.0).sum())
+            ok = amt.notna() & px.notna()
+            if ok.any() and float(amt[ok].sum()) > 0:
+                row["actual_price"] = float((px[ok] * amt[ok]).sum() / amt[ok].sum())
+        status = g["status"].astype(str).str.upper()
+        if (status == "FILLED").any():
+            row["status"] = "FILLED"
+        return row
+
+    out = trades.groupby("order_id", as_index=False, sort=False).apply(_agg)
+    return out.reset_index(drop=True)
 
 
 def _slippage_bp(row: pd.Series) -> float | None:
@@ -283,7 +324,7 @@ def _render_report(signal_date: str, strategy: str, orders: pd.DataFrame, review
     lines.append("## 摘要")
     lines.append(f"- 订单数：{len(orders)}，需交易：{len(actionable)}")
     lines.append(f"- 已成交：{len(filled)}，未成交/放弃：{len(skipped)}，仍待处理：{len(planned)}")
-    lines.append(f"- 计划单边换手：{planned_turnover:.2%}")
+    lines.append(f"- 计划换手（买+卖合计）：{planned_turnover:.2%}")
     lines.append(f"- 复盘后目标仓位：{target_exposure:.2%}，现金：{max(0.0, 1.0 - target_exposure):.2%}")
     if len(slip):
         lines.append(f"- 平均滑点：{slip.mean():.2f}bp，最大不利滑点：{slip.max():.2f}bp")

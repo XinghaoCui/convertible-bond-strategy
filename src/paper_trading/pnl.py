@@ -27,10 +27,14 @@ _FIRST_PAPER_DATE = "2026-06-03"
 # ---------------------------------------------------------------------------
 
 def _period_return(weights: dict, start_px: dict, end_px: dict) -> tuple[float, int]:
-    """组合区间收益（%）= Σ wᵢ·rᵢ，买入持有。
+    """组合区间收益（%）= Σ wᵢ·rᵢ，买入持有，现金部分收益为 0。
 
-    某券起点或末点缺价则跳过该券，剩余券权重归一。返回 (收益%, 跳过券数)。
+    某券起点或末点缺价则跳过该券，其权重按比例分给其余可用券（只在投入部分内
+    归一）。注意不能把整个组合归一到满仓：权重和 <1 的策略（如 layered 降仓留现金）
+    区间收益会被系统性放大成满仓口径，与口径 B（引擎保留现金）打架
+    （2026-07-05 审查发现）。返回 (收益%, 跳过券数)。
     """
+    invested = sum(weights.values())
     usable = {}
     skipped = 0
     for code, w in weights.items():
@@ -45,9 +49,10 @@ def _period_return(weights: dict, start_px: dict, end_px: dict) -> tuple[float, 
     if not usable:
         return 0.0, skipped
     wsum = sum(w for w, _ in usable.values())
-    if wsum <= 0:
+    if wsum <= 0 or invested <= 0:
         return 0.0, skipped
-    ret = sum(w * r for w, r in usable.values()) / wsum
+    # 可用券的加权收益（每单位投入）× 投入占比，现金贡献 0
+    ret = sum(w * r for w, r in usable.values()) / wsum * invested
     return round(ret * 100, 4), skipped
 
 
@@ -85,9 +90,17 @@ def _close_on(panel: pd.DataFrame, date: str) -> dict:
 
 
 def holding_period_pnl(strategy: str) -> list:
-    """口径 A：每对相邻信号日区间的组合收益 + 贡献券排名。无数据返回 []。"""
-    dates = _signal_dates()
-    if len(dates) < 2 or not _PANEL_PATH.exists():
+    """口径 A：每对相邻信号日区间的组合收益 + 贡献券排名。无数据返回 []。
+
+    信号日序列按【该策略自己有订单的日期】取：rp_three 等策略的信号日会因字段
+    护栏回退到更早目录，全局日期里夹着它没有订单的中间日——旧实现直接跳过该
+    区间，持仓收益被整段丢掉；正确语义是权重延续到它自己的下一个信号日。
+    """
+    all_dates = _signal_dates()
+    if not _PANEL_PATH.exists():
+        return []
+    dates = [d for d in all_dates if _orders_weights(d, strategy)]
+    if len(dates) < 2:
         return []
     panel = pd.read_csv(_PANEL_PATH, dtype={"bond_code": str}, parse_dates=["date"])
     out = []
@@ -177,13 +190,15 @@ def paper_nav(strategy: str) -> dict | None:
             day_weights[d] = weights
     if not day_weights:
         return None
+    # 窗口起点跟随实际台账（首个有效信号日），_FIRST_PAPER_DATE 只作兜底：
+    # 硬编码常量在台账重置/补录更早信号日后会让口径 B 净值窗口错位
+    start = min(min(day_weights), _FIRST_PAPER_DATE)
     weight_wide = _signal_weights_to_target_wide(day_weights, score.index, score.columns,
-                                                 start=_FIRST_PAPER_DATE)
+                                                 start=start)
     if not weight_wide.notna().any().any():
         return None
 
     raw = make_score("raw").reindex(index=score.index, columns=score.columns)
-    start = _FIRST_PAPER_DATE
     result = run_cb_backtest(raw, open_w, close_w, n_hold=20, freq="W", cost_bps=10.0,
                              target_weight_wide=weight_wide, start=start)
     nav = result.nav.dropna()

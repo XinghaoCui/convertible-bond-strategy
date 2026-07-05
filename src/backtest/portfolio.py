@@ -14,6 +14,28 @@ from collections import deque
 import pandas as pd
 
 
+class CoverageGuard:
+    """字段塌缩护栏的通用基线（顺序扫描，稀疏日不进基线）。
+
+    用法：每个"腿/层/篮子"配一个实例，逐日先问 collapsed(当日有效券数)；
+    True＝塌缩日（维持上期持仓、别重选），False＝正常日（计数已记入基线）。
+    基线只由正常日构成：tail(N) 中位数会在异常期过半时塌掉（2026-07-03 教训），
+    顺序扫描则稀疏期再长也拖不垮常态中位数。floor<=0 关闭护栏。
+    """
+
+    def __init__(self, window: int = 20, floor: float = 0.6):
+        self._counts: deque[int] = deque(maxlen=window)
+        self.floor = floor
+
+    def collapsed(self, avail: int) -> bool:
+        if self.floor > 0 and self._counts:
+            norm = pd.Series(self._counts).median()
+            if avail < norm * self.floor:
+                return True
+        self._counts.append(int(avail))
+        return False
+
+
 def topn_weights(score_wide: pd.DataFrame, eligible_wide: pd.DataFrame | None,
                  n: int, buffer_mult: float = 1.0,
                  coverage_floor: float = 0.6) -> pd.DataFrame:
@@ -31,23 +53,22 @@ def topn_weights(score_wide: pd.DataFrame, eligible_wide: pd.DataFrame | None,
     out = pd.DataFrame(0.0, index=score_wide.index, columns=score_wide.columns)
     band_n = int(round(buffer_mult * n))
     prev: list[str] = []
-    recent_counts: deque[int] = deque(maxlen=20)
+    guard = CoverageGuard(window=20, floor=coverage_floor)
     for d in score_wide.index:
         sc = score_wide.loc[d]
         if eligible_wide is not None and d in eligible_wide.index:
             ok = eligible_wide.loc[d].reindex(sc.index).fillna(False).astype(bool)
             sc = sc[ok]
         ranked = list(sc.dropna().sort_values().index)
-        avail = len(ranked)
-        # 字段塌缩护栏：有效券数远低于近期常态 → 维持上期持仓，不塌缩选券
-        if coverage_floor > 0 and recent_counts:
-            norm = pd.Series(recent_counts).median()
-            if avail < norm * coverage_floor and prev:
+        # 字段塌缩护栏：有效券数远低于近期常态 → 判定塌缩日。有上期持仓就维持不动；
+        # 空仓状态也绝不往塌缩的横截面里建仓（那正是"整组权重砸进一两只券"的假信号），
+        # 且无论哪种情况稀疏计数都不进常态基线（护栏纪律：基线只由正常日构成）。
+        if guard.collapsed(len(ranked)):
+            if prev:
                 w = 1.0 / len(prev)
                 for c in prev:
                     out.loc[d, c] = w
-                continue  # prev 不变，也不把塌缩日的稀疏计数污染常态基线
-        recent_counts.append(avail)
+            continue
         if not ranked:
             prev = []
             continue
@@ -75,9 +96,16 @@ def combine_weights(weights: list[pd.DataFrame], coeffs: list[float]) -> pd.Data
 
     例：双低腿 0.5 + 下修腿 0.5。合并后每只券的目标权重是两腿贡献之和，
     交给引擎执行一次，得到一个真实的组合净值，而不是两条净值的事后混合。
+
+    注意：输入腿中的 NaN 会被当 0 处理。引擎"整行 NaN=无指令保持持仓"的语义
+    在合并后不保留——本函数只适合 topn_weights 这类显式 0 打底的稠密权重表，
+    想表达"持仓不动"的稀疏权重表不要走这里。
     """
     if not weights:
         raise ValueError("至少需要一张权重表")
+    if len(weights) != len(coeffs):
+        raise ValueError(f"权重表 {len(weights)} 张与配比 {len(coeffs)} 个不一致，"
+                         "zip 会静默丢掉多出的腿")
     idx = weights[0].index
     cols = weights[0].columns
     acc = pd.DataFrame(0.0, index=idx, columns=cols)

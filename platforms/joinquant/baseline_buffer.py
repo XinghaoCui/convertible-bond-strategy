@@ -47,6 +47,17 @@ def initialize(context):
     except Exception as exc:
         log.warn("set_slippage skipped: %s" % exc)
 
+    # 费率必须显式配：可转债免印花税、佣金远低于股票默认值。不配的话聚宽会套用
+    # 股票默认费率（含卖出印花税千一），周度换手策略的模拟成本被系统性高估，
+    # 与本地回测口径（万2佣金+万0.4经手+免印花税）对不上。
+    try:
+        set_order_cost(OrderCost(open_tax=0, close_tax=0,
+                                 open_commission=0.0002, close_commission=0.0002,
+                                 close_today_commission=0.0002, min_commission=1),
+                       type="stock")  # 可转债走 stock 账户，费率按可转债口径覆盖
+    except Exception as exc:
+        log.warn("set_order_cost skipped: %s" % exc)
+
     g.n_hold = 20
     g.buffer_mult = 2.0
     g.min_order_value = 1000.0
@@ -71,7 +82,9 @@ def safe_set_option(name, value):
 
 
 def bond_account(context):
-    """返回交易可转债用的账户：优先 bond 子账户，配置失败时回退到主组合。
+    """返回交易可转债用的账户。当前不配任何子账户（'bond' 不是聚宽合法
+    subportfolio type，2026-06-29 已回退），g.bond_pindex 固定 0＝主组合；
+    保留 subportfolios 读取逻辑只为将来真要分账户时少改代码。
 
     下单/持仓/估值都从这里取，保证和 g.bond_pindex 指向同一个账户。
     """
@@ -283,8 +296,13 @@ def query_close_prices(securities, signal_date):
             return merged
 
     # Fallback: slower but easier to diagnose when batch get_price shape changes.
+    # Iterate the FULL list — the old [:300] cap silently dropped the tail of the
+    # universe in DB row order, shifting the candidate pool by whatever the DB
+    # happened to return first.
+    log.warn("PRICE_FALLBACK one-by-one get_price for %d securities (slow path)" %
+             len(securities))
     rows = []
-    for security in securities[:300]:
+    for security in securities:
         one = query_price_one(security, signal_date)
         if one is not None:
             rows.append(one)
@@ -340,8 +358,10 @@ def query_convert_price_table(securities, signal_date):
             df["close"] = clean_number_series(df["close"])
             df = df[df["security"].isin(set(securities))]
             notna = int(df["close"].notna().sum())
-            log.info("PRICE_TABLE table=%s date=%s rows=%d close_notna=%d" %
-                     (table_name, d, len(df), notna))
+            log.info("PRICE_TABLE table=%s field=%s date=%s rows=%d close_notna=%d" %
+                     (table_name, close_name, d, len(df), notna))
+            if close_name == "pre_close":
+                log.warn("PRICE_TABLE using pre_close as close on %s -- prices lag one day" % d)
             if notna > 0:
                 if d != signal_date:
                     log.warn("price table fallback: signal_date=%s data_date=%s" % (signal_date, d))
@@ -433,17 +453,19 @@ def rebalance(context):
     targets = set(g.target_weights)
 
     # Sell: anything held that is no longer a target. order_target(.,0) closes the
-    # full position regardless of lot rounding, so this side is safe.
+    # full position regardless of lot rounding or value, so always clear — the old
+    # min_order_value gate left sub-1000-yuan leftovers in the account forever.
     for security in list(account.positions.keys()):
         if security not in targets and is_cb_security(security):
             cur_value = position_value(context, security)
-            if cur_value >= g.min_order_value:
-                log.info("ORDER_SELL %s target=0 current_value=%.2f" % (security, cur_value))
-                order_target(security, 0, pindex=pindex)
+            log.info("ORDER_SELL %s target=0 current_value=%.2f" % (security, cur_value))
+            order_target(security, 0, pindex=pindex)
 
-    # Buy: convertible bonds trade in lots of 10. order_target_value rounds to 100
-    # units and silently floors small orders to 0 ("调整为 0"), so size the lot
-    # ourselves from price and place an explicit share order on the bond sub-account.
+    # Size all target orders first, then execute reductions BEFORE additions:
+    # the target weights sum to 100% with no cash buffer, so if an underweight
+    # bond (early in code order) is bought before an overweight one is trimmed,
+    # the buy gets cut by insufficient cash and the freed cash idles for a week.
+    planned = []
     for security, weight in sorted(g.target_weights.items()):
         target_value = total_value * weight
         cur_value = position_value(context, security)
@@ -465,8 +487,15 @@ def rebalance(context):
             log.info("SKIP_TINY %s target_value=%.2f price=%.3f -> 0 lots" %
                      (security, target_value, price))
             continue
-        log.info("ORDER_BUY %s target_weight=%.2f%% target_value=%.2f price=%.3f shares=%d" %
-                 (security, weight * 100, target_value, price, target_shares))
+        cur_shares = current_shares(context, security)
+        planned.append((security, weight, target_value, price, target_shares, cur_shares))
+
+    reductions = [p for p in planned if p[4] < p[5]]
+    additions = [p for p in planned if p[4] >= p[5]]
+    for security, weight, target_value, price, target_shares, _cur in reductions + additions:
+        side = "TRIM" if target_shares < _cur else "BUY"
+        log.info("ORDER_%s %s target_weight=%.2f%% target_value=%.2f price=%.3f shares=%d" %
+                 (side, security, weight * 100, target_value, price, target_shares))
         order_target(security, target_shares, pindex=pindex)
     g.should_trade = False
 
@@ -607,6 +636,13 @@ def is_weekly_rebalance_day(today, signal_date):
         signal_date.isocalendar()[0],
         signal_date.isocalendar()[1],
     )
+
+
+def current_shares(context, security):
+    positions = bond_account(context).positions
+    if security not in positions:
+        return 0
+    return getattr(positions[security], "total_amount", 0) or 0
 
 
 def current_cb_positions(context):

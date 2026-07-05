@@ -21,6 +21,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 from src.backtest.engine import run_backtest  # noqa: E402
 from src.backtest.loader import aligned_wides  # noqa: E402
 from src.backtest.metrics import compute_metrics  # noqa: E402
+from src.backtest.portfolio import CoverageGuard  # noqa: E402
 from src.config import DATA_DIR, REPORTS_DIR, ensure_dirs  # noqa: E402
 from src.strategy.downward import candidate_signal  # noqa: E402
 from src.strategy.filters import build_filter_masks, combine  # noqa: E402
@@ -126,10 +127,18 @@ def _wide(panel: pd.DataFrame, value: str, idx, cols) -> pd.DataFrame:
 def _topn_weight(score: pd.DataFrame, eligible: pd.DataFrame, weight_raw: pd.DataFrame,
                  n: int) -> pd.DataFrame:
     out = pd.DataFrame(0.0, index=score.index, columns=score.columns)
+    guard = CoverageGuard()
+    prev_row: pd.Series | None = None
     for d in score.index:
         sc = score.loc[d]
         ok = eligible.loc[d].reindex(sc.index).fillna(False).astype(bool)
-        target = list(sc[ok & sc.notna()].sort_values().head(n).index)
+        ranked = sc[ok & sc.notna()]
+        # 字段塌缩护栏：横截面骤降时沿用上一日权重行，不往塌缩池里重选
+        if guard.collapsed(int(ranked.notna().sum())):
+            if prev_row is not None:
+                out.loc[d] = prev_row
+            continue
+        target = list(ranked.sort_values().head(n).index)
         if not target:
             continue
         w = weight_raw.loc[d].reindex(target).replace([float("inf"), -float("inf")], pd.NA)
@@ -150,20 +159,28 @@ def _rank_score(*parts: pd.DataFrame, weights: tuple[float, ...]) -> pd.DataFram
 
 
 def _layered_weights(raw_score, eligible, field, core_n, defensive_n, aggressive_n) -> pd.DataFrame:
+    """三层组合权重，带字段塌缩护栏（与 run_drawdown 的缓冲版同构，2026-07-05 补齐）。"""
     out = pd.DataFrame(0.0, index=raw_score.index, columns=raw_score.columns)
     price = field["bond_price"]
     premium = field["premium_em_pct"]
     floor_gap = (price / field["bond_floor"] - 1).where(field["bond_floor"] > 0)
     defensive_score = _rank_score(price, premium, floor_gap, weights=(0.45, 0.30, 0.25))
     aggressive_score = _rank_score(premium, -field["conv_value_em"], weights=(0.65, 0.35))
+    specs = [("core", raw_score, core_n, 0.60),
+             ("def", defensive_score, defensive_n, 0.25),
+             ("aggr", aggressive_score, aggressive_n, 0.15)]
+    prev = {name: [] for name, *_ in specs}
+    guards = {name: CoverageGuard() for name, *_ in specs}
     for d in raw_score.index:
         ok = eligible.loc[d].fillna(False).astype(bool)
-        core = list(raw_score.loc[d][ok].dropna().sort_values().head(core_n).index)
-        defensive = list(defensive_score.loc[d][ok].dropna().sort_values().head(defensive_n).index)
-        aggressive = list(aggressive_score.loc[d][ok].dropna().sort_values().head(aggressive_n).index)
-        _add_bucket(out, d, core, 0.60)
-        _add_bucket(out, d, defensive, 0.25)
-        _add_bucket(out, d, aggressive, 0.15)
+        for name, score, n, weight in specs:
+            ranked = list(score.loc[d][ok].dropna().sort_values().index)
+            if guards[name].collapsed(len(ranked)):
+                _add_bucket(out, d, prev[name], weight)
+                continue
+            sel = ranked[:n]
+            prev[name] = sel
+            _add_bucket(out, d, sel, weight)
         s = out.loc[d].sum()
         if s > 0:
             out.loc[d] = out.loc[d] / s
@@ -173,13 +190,21 @@ def _layered_weights(raw_score, eligible, field, core_n, defensive_n, aggressive
 def _sleeve_weights(raw_score, down_score, eligible, field, dl_n, dw_n) -> pd.DataFrame:
     out = pd.DataFrame(0.0, index=raw_score.index, columns=raw_score.columns)
     floor_health = field["bond_price"] >= field["bond_floor"] * 0.90
+    prev = {"dl": [], "dw": []}
+    guards = {"dl": CoverageGuard(), "dw": CoverageGuard()}
     for d in raw_score.index:
         ok = eligible.loc[d].fillna(False).astype(bool)
-        dl = list(raw_score.loc[d][ok].dropna().sort_values().head(dl_n).index)
+        dl_ranked = list(raw_score.loc[d][ok].dropna().sort_values().index)
         dw_ok = ok & floor_health.loc[d].fillna(False)
-        dw = list(down_score.loc[d][dw_ok].dropna().sort_values().head(dw_n).index)
-        _add_bucket(out, d, dl, 0.70)
-        _add_bucket(out, d, dw, 0.30)
+        dw_ranked = list(down_score.loc[d][dw_ok].dropna().sort_values().index)
+        for name, ranked, n, weight in (("dl", dl_ranked, dl_n, 0.70),
+                                        ("dw", dw_ranked, dw_n, 0.30)):
+            if guards[name].collapsed(len(ranked)):
+                _add_bucket(out, d, prev[name], weight)
+                continue
+            sel = ranked[:n]
+            prev[name] = sel
+            _add_bucket(out, d, sel, weight)
         s = out.loc[d].sum()
         if s > 0:
             out.loc[d] = out.loc[d] / s

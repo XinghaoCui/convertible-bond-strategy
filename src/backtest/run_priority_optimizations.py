@@ -25,8 +25,9 @@ import matplotlib.pyplot as plt  # noqa: E402
 from src.backtest.engine import run_backtest  # noqa: E402
 from src.backtest.loader import aligned_wides  # noqa: E402
 from src.backtest.metrics import compute_metrics  # noqa: E402
+from src.backtest.portfolio import CoverageGuard  # noqa: E402
 from src.config import DATA_DIR, REPORTS_DIR, ensure_dirs  # noqa: E402
-from src.strategy.downward import candidate_signal  # noqa: E402
+from src.strategy.downward import candidate_signal, cumulative_revisions_wide  # noqa: E402
 from src.strategy.filters import build_filter_masks, combine  # noqa: E402
 from src.strategy.signals import make_score  # noqa: E402
 
@@ -128,16 +129,29 @@ def _layer_scores(raw_score, field):
 
 
 def _layered_weights(raw_score, eligible, field, core_n, defensive_n, aggressive_n) -> pd.DataFrame:
+    """无缓冲带的三层组合权重，但带字段塌缩护栏。
+
+    def/aggr 层依赖 premium/floor/conv_value（东财价值序列，更新可能滞后价格面板），
+    塌缩日该层候选池坍缩到个别新券、权重全砸上去。护栏与 _layered_weights_buffered
+    同构：塌缩日该层维持上期选券不重选（2026-07-05 补齐，此前只有缓冲版有护栏）。
+    """
     out = pd.DataFrame(0.0, index=raw_score.index, columns=raw_score.columns)
     core_score, defensive_score, aggressive_score = _layer_scores(raw_score, field)
+    specs = [("core", core_score, core_n, 0.60),
+             ("def", defensive_score, defensive_n, 0.25),
+             ("aggr", aggressive_score, aggressive_n, 0.15)]
+    prev = {name: [] for name, *_ in specs}
+    guards = {name: CoverageGuard() for name, *_ in specs}
     for d in raw_score.index:
         ok = eligible.loc[d].fillna(False).astype(bool)
-        core = list(core_score.loc[d][ok].dropna().sort_values().head(core_n).index)
-        defensive = list(defensive_score.loc[d][ok].dropna().sort_values().head(defensive_n).index)
-        aggressive = list(aggressive_score.loc[d][ok].dropna().sort_values().head(aggressive_n).index)
-        _add_bucket(out, d, core, 0.60)
-        _add_bucket(out, d, defensive, 0.25)
-        _add_bucket(out, d, aggressive, 0.15)
+        for name, score, n, weight in specs:
+            ranked = list(score.loc[d][ok].dropna().sort_values().index)
+            if guards[name].collapsed(len(ranked)):
+                _add_bucket(out, d, prev[name], weight)
+                continue
+            sel = ranked[:n]
+            prev[name] = sel
+            _add_bucket(out, d, sel, weight)
         _normalize_row(out, d)
     return out
 
@@ -161,7 +175,9 @@ def _downward_refined_score(down_raw, field) -> pd.DataFrame:
     floor = field["bond_floor"]
     floor_gap = (price / floor - 1).where(floor > 0)
     premium = field["premium_em_pct"]
-    revisions = field["n_downward_revisions"].fillna(0)
+    # 下修次数必须用因果口径（生效日 ≤ 当日的累计数）。面板列 n_downward_revisions
+    # 是全历史常量，历史回测日能看到未来的下修次数（前视，2026-07-05 审查发现）。
+    revisions = cumulative_revisions_wide(price.index, price.columns)
     # 越低越优：深度低转股价值 + 接近债底 + 溢价不过高 + 历史下修次数少。
     return _rank_score(down_raw, floor_gap, premium, revisions, weights=(0.45, 0.25, 0.20, 0.10))
 
@@ -170,13 +186,22 @@ def _sleeve_weights(raw_score, down_score, eligible, field, dl_n, dw_n, dw_weigh
     out = pd.DataFrame(0.0, index=raw_score.index, columns=raw_score.columns)
     floor_health = field["bond_price"] >= field["bond_floor"] * 0.90
     dl_weight = 1.0 - dw_weight
+    prev = {"dl": [], "dw": []}
+    guards = {"dl": CoverageGuard(), "dw": CoverageGuard()}
     for d in raw_score.index:
         ok = eligible.loc[d].fillna(False).astype(bool)
-        dl = list(raw_score.loc[d][ok].dropna().sort_values().head(dl_n).index)
+        dl_ranked = list(raw_score.loc[d][ok].dropna().sort_values().index)
         dw_ok = ok & floor_health.loc[d].fillna(False)
-        dw = list(down_score.loc[d][dw_ok].dropna().sort_values().head(dw_n).index)
-        _add_bucket(out, d, dl, dl_weight)
-        _add_bucket(out, d, dw, dw_weight)
+        dw_ranked = list(down_score.loc[d][dw_ok].dropna().sort_values().index)
+        for name, ranked, n, weight in (("dl", dl_ranked, dl_n, dl_weight),
+                                        ("dw", dw_ranked, dw_n, dw_weight)):
+            # 字段塌缩护栏：该篮子候选骤降到常态以下时维持上期选券
+            if guards[name].collapsed(len(ranked)):
+                _add_bucket(out, d, prev[name], weight)
+                continue
+            sel = ranked[:n]
+            prev[name] = sel
+            _add_bucket(out, d, sel, weight)
         _normalize_row(out, d)
     return out
 
@@ -259,7 +284,14 @@ def _diagnostics(rows: list[dict]) -> list[str]:
         if oos["sharpe"] > base_oos["sharpe"]:
             notes.append(f"{by_key[k]['label']} 的 OOS 夏普高于主策略，提示下修 sleeve 仍有分散价值。")
     if lb["sharpe"] > base_full["sharpe"]:
-        notes.append("三层缓冲版全样本夏普超过主策略，并且 50bp 下 OOS 仍强；但 IS 明显弱，需要防止 2023-2026 regime 偏差。")
+        # 观察文案全部动态取数：旧版把"50bp 下 OOS 仍强、IS 明显弱"写死在字符串里，
+        # 触发条件却只检查 20bp 全样本夏普，换数据重跑会打印未经验证的断言
+        lb_oos50 = by_key["layered_buffered"]["cost_50"]["oos"]
+        lb_is = by_key["layered_buffered"]["cost_20"]["is"]
+        base_is = by_key["baseline"]["cost_20"]["is"]
+        notes.append(f"三层缓冲版全样本夏普 {lb['sharpe']} 超过主策略 {base_full['sharpe']}；"
+                     f"50bp OOS 夏普 {lb_oos50['sharpe']}，IS 夏普 {lb_is['sharpe']}"
+                     f"（主策略 IS {base_is['sharpe']}），IS/OOS 分段差异需自行对照防 regime 偏差。")
     return notes
 
 

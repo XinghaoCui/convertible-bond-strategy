@@ -5,3 +5,5 @@ pandas>=2.2
 numpy>=1.26
 matplotlib>=3.8
 pyarrow>=15.0   # parquet 存储；缺失时数据层会自动回退到仅 CSV
+plotly>=5.20    # 仪表盘（src/reports/dashboard.py），离线自包含 HTML
+tabulate>=0.9   # pandas.DataFrame.to_markdown 依赖（纸面盘摘要/周报表格）

@@ -80,11 +80,14 @@ class TestSavePositionsAtomic(unittest.TestCase):
                 ])
                 review_daily._save_positions("baseline_buffer", new_rows)
                 after = pd.read_csv(path, dtype={"bond_code": str})
+                leftovers = list(Path(td).glob("*.tmp"))
             finally:
                 review_daily.POSITIONS_PATH = old
         self.assertIn("rp_three", set(after["strategy"]))
         self.assertNotIn("113001", set(after["bond_code"]))
         self.assertIn("113002", set(after["bond_code"]))
+        # 名副其实地锁"原子替换"：写完不许留 .tmp 半截文件
+        self.assertFalse(leftovers, "原子写完成后不应残留 .tmp 文件")
 
 
 if __name__ == "__main__":

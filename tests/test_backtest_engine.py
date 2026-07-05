@@ -221,41 +221,62 @@ class ReproducibilityTest(unittest.TestCase):
 
 class DelistingTest(unittest.TestCase):
     def test_delisted_bond_still_enters_backtest_then_settles(self):
-        """已摘牌转债仍进入历史样本：先持有，长期无价后按最后价清算（防幸存者偏差）。"""
-        dates = ["2024-01-01", "2024-01-02", "2024-01-08", "2024-01-09", "2024-01-15",
-                 "2024-01-16", "2024-01-22", "2024-01-23", "2024-01-29", "2024-01-30",
-                 "2024-02-05", "2024-02-06", "2024-02-19", "2024-02-20"]
+        """已摘牌转债仍进入历史样本：先持有，长期无价后按最后价清算（防幸存者偏差）。
+
+        日历要足够长让 STALE_DAYS(10 个交易日) 真正触发清算——旧版日历太短，
+        清算根本不会发生，断言 isfinite 恒真，测试锁不住任何行为。
+        """
+        dates = list(pd.bdate_range("2024-01-01", periods=30).strftime("%Y-%m-%d"))
         n = len(dates)
-        # A 在第 3 个交易日后摘牌（之后全 NaN），但它确实参与了回测的前几日
-        a_close = [100, 100, 100] + [float("nan")] * (n - 3)
+        # A 前 6 个交易日有价（覆盖首个执行日、确保真被买入），之后摘牌（全 NaN）
+        a_close = [100.0] * 6 + [float("nan")] * (n - 6)
         score = _frame(dates, {"A": [1] * n, "B": [2] * n})
         open_w = _frame(dates, {"A": a_close, "B": [100] * n})
         close_w = _frame(dates, {"A": a_close, "B": [100] * n})
         result = run_backtest(score, open_w, close_w, n_hold=1, freq="W", cost_bps=0)
-        # A 进过样本（前期可交易），且最终清算事件被记录或净值有限
+        # 1) 清算事件真实发生并被记录
+        settled = [e for e in result.risk_log if e["event"] == "delisting_settled"
+                   and e["bond"] == "A"]
+        self.assertTrue(settled, "长期无价的持仓应触发退市清算并记入 risk_log")
+        # 2) 清算按最后价折现金：A 全程价格 100，清算后组合应转入 B，净值保持有限且约 1.0
         self.assertTrue(np.isfinite(result.nav.iloc[-1]))
+        self.assertAlmostEqual(float(result.nav.iloc[-1]), 1.0, places=6)
 
 
 class FormulaTest(unittest.TestCase):
-    """转股价值 / 转股溢价率 / 双低值公式校验。"""
+    """转股价值 / 转股溢价率 / 双低值公式校验——必须调用仓库真实实现。
 
-    def test_conversion_value(self):
-        # 转股价值 = 100 / 转股价 * 正股价
-        conv_value = 100.0 / 5.0 * 6.0
-        self.assertAlmostEqual(conv_value, 120.0)
+    旧版三个测试全是本地算术的同义反复（不 import 任何 src 代码，数学恒真），
+    公式实现改错时套件照样全绿（2026-07-05 审查发现的假测试）。
+    """
 
-    def test_conversion_premium_rate(self):
-        # 转股溢价率 = 转债价 / 转股价值 - 1
-        conv_value = 100.0 / 5.0 * 6.0  # 120
-        premium = 130.0 / conv_value - 1.0
-        self.assertAlmostEqual(premium, 130.0 / 120.0 - 1.0)
+    def test_double_low_from_merge_layer(self):
+        # merge 层：双低分 = 现价 + 转股溢价率（conv_premium_rate 已是百分数）
+        from src.data.merge import _compute_double_low
 
-    def test_double_low_value(self):
-        # 双低值 = 转债价 + 转股溢价率 * 100（溢价率以小数计）
-        conv_value = 100.0 / 5.0 * 6.0  # 120
-        premium = 130.0 / conv_value - 1.0
-        double_low = 130.0 + premium * 100.0
-        self.assertAlmostEqual(double_low, 130.0 + (130.0 / 120.0 - 1.0) * 100.0)
+        df = pd.DataFrame({"bond_price": [130.0], "conv_premium_rate": [8.33]})
+        self.assertAlmostEqual(float(_compute_double_low(df).iloc[0]), 138.33, places=2)
+
+    def test_premium_and_double_low_from_reconstruction(self):
+        # 重算层：转股价值 = 100/转股价×正股价；溢价率% = 价/转股价值-1；双低 = 价+溢价率%
+        from unittest import mock
+
+        from src.data import double_low as dl_mod
+
+        dates = pd.to_datetime(["2024-01-02"])
+        cb = pd.DataFrame({"date": dates, "close": [130.0], "bond_code": ["110001"]})
+        stk = pd.DataFrame({"date": dates, "close": [6.0], "stock_code": ["600001"]})
+
+        def fake_load_daily(kind, code):
+            return cb if kind == "cb" else stk
+
+        with mock.patch.object(dl_mod, "load_daily", side_effect=fake_load_daily):
+            out = dl_mod.reconstruct_bond("110001", "600001", 5.0, pd.DataFrame())
+        row = out.iloc[0]
+        self.assertAlmostEqual(float(row["conv_value"]), 120.0)                 # 100/5×6
+        self.assertAlmostEqual(float(row["premium_pct"]), (130 / 120 - 1) * 100)  # 8.33%
+        self.assertAlmostEqual(float(row["double_low"]),
+                               130.0 + (130 / 120 - 1) * 100)                    # 价+溢价率%
 
 
 class WeightModeNoFallbackTest(unittest.TestCase):

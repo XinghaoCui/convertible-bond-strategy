@@ -116,24 +116,28 @@ def trade_metrics(result) -> dict:
         }
     fees = [t["fee"] for t in trades]
     slips = [t["slippage_cost"] for t in trades]
-    # 按券配对买卖，估单笔已实现盈亏（FIFO 近似：同券买卖现金流净额）
+    # 按券配对买卖，估单笔已实现盈亏（均价成本近似）。部分减仓只按卖出份额
+    # 消耗成本台账，剩余持仓成本保留——旧实现一笔卖出就清空台账，后续减仓
+    # 因台账为空被静默丢弃，周频权重模式下已实现盈亏被系统性低计。
     pnl_by_bond: dict[str, float] = {}
-    hold_open: dict[str, list] = {}
+    open_sh: dict[str, float] = {}
+    open_cost: dict[str, float] = {}
     realized = []
     for t in sorted(trades, key=lambda x: x["date"]):
         b = t["bond"]
         if t["side"] == "buy":
-            hold_open.setdefault(b, []).append(t)
-        else:  # sell：与该券累计买入比，算这笔卖出相对均价的盈亏
-            lots = hold_open.get(b, [])
-            if lots:
-                buy_val = sum(x["exec_price"] * x["shares"] for x in lots)
-                buy_sh = sum(x["shares"] for x in lots)
-                avg_cost = buy_val / buy_sh if buy_sh else t["exec_price"]
-                pnl = (t["exec_price"] - avg_cost) * abs(t["shares"])
+            open_sh[b] = open_sh.get(b, 0.0) + t["shares"]
+            open_cost[b] = open_cost.get(b, 0.0) + t["exec_price"] * t["shares"]
+        else:  # sell：按当前均价成本结转卖出份额的盈亏，台账等比例扣减
+            sh = open_sh.get(b, 0.0)
+            if sh > 0:
+                avg_cost = open_cost[b] / sh
+                sell_sh = min(abs(t["shares"]), sh)
+                pnl = (t["exec_price"] - avg_cost) * sell_sh
                 realized.append(pnl)
                 pnl_by_bond[b] = pnl_by_bond.get(b, 0.0) + pnl
-                hold_open[b] = []
+                open_sh[b] = sh - sell_sh
+                open_cost[b] = avg_cost * open_sh[b]
     realized = pd.Series(realized, dtype=float)
     wins = realized[realized > 0]
     losses = realized[realized < 0]
