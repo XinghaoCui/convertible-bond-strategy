@@ -315,7 +315,7 @@ def main() -> None:
     parser.add_argument("--last-days", default=7, type=int)
     parser.add_argument("--strategies", nargs="+", default=list(DEFAULT_STRATEGIES),
                         choices=["baseline_buffer", "layered_ma60", "layered_vol18_floor70",
-                                 "rp_three", "dl_rp_blend"])
+                                 "rp_three", "dl_dv_blend"])
     args = parser.parse_args()
     run(start=args.start, end=args.end, last_days=args.last_days, strategies=args.strategies)
 

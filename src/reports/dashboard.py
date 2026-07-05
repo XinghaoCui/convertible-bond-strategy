@@ -26,7 +26,7 @@ import plotly.io as pio
 from src.config import DATA_DIR, REPORTS_DIR, ensure_dirs
 
 _PLACEHOLDER = '<div class="placeholder">暂无数据：{reason}</div>'
-_PAPER_STRATEGIES = ["baseline_buffer", "layered_vol18_floor70", "rp_three", "dl_rp_blend"]
+_PAPER_STRATEGIES = ["baseline_buffer", "layered_vol18_floor70", "rp_three", "dl_dv_blend"]
 
 
 # ---------------------------------------------------------------------------

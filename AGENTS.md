@@ -241,8 +241,14 @@ signal_lab 腿库加 amplitude。新增 tests/test_factor_scan.py 4 用例（正
      损失是成本节省近 10 倍）。执行证据期最该盯真实成交价 vs 计划价的滑点分布，不是降换手。
   单测 128→129 全过（新增 deep_value_signal 测试）。
 
-  【可选决策，留给用户】深度价值 blend 全面优于当前 dl_rp_blend（RP_three 版），可把 dl_rp_blend 的
-  RP_three 半腿换成深度价值篮子（更好的防御候选），或另加一套。未擅自换，等用户定；不换也不影响主策略。
+  【已执行 2026-07-05：用户拍板把防御 blend 换成深度价值版】dl_rp_blend 已在全链路替换为 dl_dv_blend
+  （双低50% + 深度价值篮子50%）：新增 multi_leg.build_dl_dv_blend_weights + generate_signals 的
+  dl_dv_blend 分支（含 deep_value 依赖东财价值序列字段的覆盖度护栏，复用 _rp_three_signal_date）；
+  全链路 choices/DEFAULT_STRATEGIES/_PAPER_STRATEGIES 已把 dl_rp_blend 换成 dl_dv_blend；
+  positions.csv 里 dl_rp_blend 的 59 行孤儿已清理。build_dl_rp_blend_weights 与 dl_rp_blend 名称仅
+  保留在 run_main_combo 作研究对照行。新增 dl_dv_blend blend 测试，多腿测试 8 全过。
+  ★未完成，交给新窗口★：还没跑 run_daily 重建 dl_dv_blend 纸面持仓（它现在无持仓、首日会全建仓）
+  + 重建仪表盘 + Edge headless 真渲染验证。这是新窗口第一件事。
 
 下一步优先级：
   1. 日常闭环照常（fetch_daily → run_daily），现跟踪 4 套纸面策略。主策略含正股质量筛。

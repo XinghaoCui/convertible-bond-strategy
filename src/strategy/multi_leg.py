@@ -128,3 +128,27 @@ def build_dl_rp_blend_weights(
     rp3_w = build_rp_three_weights(leg_sigs, eligible_wide, coeffs=coeffs,
                                    n_hold=n_hold, buffer_mult=buffer_mult)
     return combine_weights([dl_w, rp3_w], [dl_weight, 1.0 - dl_weight])
+
+
+def build_dl_dv_blend_weights(
+    dl_score: pd.DataFrame,
+    deep_value_score: pd.DataFrame,
+    eligible_wide: pd.DataFrame | None,
+    *,
+    dl_weight: float = 0.5,
+    n_hold: int = 20,
+    buffer_mult: float = 2.0,
+) -> pd.DataFrame:
+    """双低主腿 + 深度价值篮子 的凸混合（默认各半），合成一张权重表走引擎一次。
+
+    深度价值篮子 = 低转股价值(深度OTM) + 价格贴近债底（signals.deep_value_signal）。
+    2026-07-05 组合层实验（docs/factor_scan_2026-07.md 第五节）：本 blend 全面优于
+    RP_three 版 dl_rp_blend——target-weight 路径全 14.5/夏普1.40、样本外夏普 1.01、
+    50bp 样本外 0.80，对 dl_rp_blend 14.13/1.37/0.90/0.65，仅回撤略逊。作为更优的防御
+    候选并行跟踪，不替换主策略（它抬夏普/样本外但让全样本年化，是滑块更优点、非两指标齐升）。
+    注意：deep_value 依赖东财价值序列字段（conv_value_em/bond_floor），与 RP_three 同有
+    两周滞后风险，纸面盘用前需过字段覆盖度护栏（generate_signals 已接 _rp_three_signal_date）。
+    """
+    dl_w = topn_weights(dl_score, eligible_wide, n_hold, buffer_mult)
+    dv_w = topn_weights(deep_value_score, eligible_wide, n_hold, buffer_mult)
+    return combine_weights([dl_w, dv_w], [dl_weight, 1.0 - dl_weight])

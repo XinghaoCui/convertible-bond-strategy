@@ -102,6 +102,19 @@ class TestDlRpBlend(unittest.TestCase):
         self.assertTrue((w.sum(axis=1) <= 1.0 + 1e-6).all())
         self.assertEqual(list(w.columns), cols)
 
+    def test_dv_blend_convex_mix(self):
+        """双低+深度价值 凸组合：权重合法，dl_weight=1 退化为纯双低腿。"""
+        from src.backtest.portfolio import topn_weights
+        idx = pd.date_range("2022-01-03", periods=20, freq="B")
+        cols = ["110001", "110002", "110003"]
+        dl = pd.DataFrame(np.random.RandomState(6).rand(20, 3), index=idx, columns=cols)
+        dv = pd.DataFrame(np.random.RandomState(7).rand(20, 3), index=idx, columns=cols)
+        w = multi_leg.build_dl_dv_blend_weights(dl, dv, None, dl_weight=0.5, n_hold=2, buffer_mult=1.0)
+        self.assertTrue((w.values >= -1e-9).all())
+        self.assertTrue((w.sum(axis=1) <= 1.0 + 1e-6).all())
+        w1 = multi_leg.build_dl_dv_blend_weights(dl, dv, None, dl_weight=1.0, n_hold=2, buffer_mult=1.0)
+        pd.testing.assert_frame_equal(w1, topn_weights(dl, None, 2, 1.0))
+
     def test_dl_weight_one_equals_double_low_leg(self):
         """dl_weight=1 时组合退化为纯双低腿（RP_three 权重为 0）。"""
         from src.backtest.portfolio import topn_weights

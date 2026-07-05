@@ -105,7 +105,7 @@ def run() -> dict:
               .encode("ascii", "replace").decode())
 
     res = {"run_date": today, "is_end": IS_END, "oos_start": OOS_START, "variants": rows,
-           "chosen_candidate": "双低50+RP_three50 -> dl_rp_blend"}
+           "chosen_candidate": "双低50+深度价值50 -> dl_dv_blend（优于 RP_three 版）"}
     _report(res, today)
     return res
 
@@ -126,8 +126,8 @@ def _report(res, today):
     L.append("- 加防御腿（cb_lowvol）做组合能全面改善风险指标（夏普/回撤/样本外/抗成本），"
              "但一律以降低年化收益为代价；没有组合同时收益更高且风险更低——用收益换安全的滑块。")
     L.append("- 越往防御端拨（风险平价给低波高权重），回撤越低、夏普越高、收益越低。")
-    L.append("- 最均衡：**双低50% + RP_three50%**，保住大部分收益、回撤砍约 1/3、样本外夏普与"
-             "抗成本明显改善。已作为防御 blend 候选 dl_rp_blend 进纸面盘并行跟踪，不替换主策略。")
+    L.append("- 最优防御档：**双低50% + 深度价值50%**（全面优于 RP_three 版），已作为防御 blend 候选"
+             " dl_dv_blend 进纸面盘并行跟踪，不替换主策略。RP_three 版此前的 dl_rp_blend 已被它取代。")
     L.append("- 组合层与 RP_three 族同源，收敛到'主策略偏进攻 vs RP_three 偏防御'两条平行线，"
              "由真实表现决定，不平均成中庸的一个。")
     report = "\n".join(L)

@@ -22,7 +22,7 @@ from src.config import REPORTS_DIR, ensure_dirs
 from src.paper_trading import generate_signals, review_daily
 from src.paper_trading.generate_signals import PAPER_DIR
 
-DEFAULT_STRATEGIES = ("baseline_buffer", "layered_vol18_floor70", "rp_three", "dl_rp_blend")
+DEFAULT_STRATEGIES = ("baseline_buffer", "layered_vol18_floor70", "rp_three", "dl_dv_blend")
 
 
 def run(strategies: list[str] | None = None, capital: float = 100_000.0,
@@ -298,7 +298,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--strategies", nargs="+", default=list(DEFAULT_STRATEGIES),
                         choices=["baseline_buffer", "layered_ma60", "layered_vol18_floor70",
-                                 "rp_three", "dl_rp_blend"])
+                                 "rp_three", "dl_dv_blend"])
     parser.add_argument("--capital", default=100_000.0, type=float)
     parser.add_argument("--date", default=None)
     parser.add_argument("--fresh-start", action="store_true",
