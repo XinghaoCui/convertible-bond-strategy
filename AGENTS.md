@@ -254,17 +254,26 @@ akshare      免费，先跑通全流程
     口径 B 盯市：baseline +6.23% / layered +2.58% / rp_three +1.16%
     （口径 A/B 均按本轮修正口径，与旧日报数字不可比）。
 
-七、一个新的研究信号（未做决定，留给用户）：
-  真全域面板上重跑 run_filters，"仅到期过滤"的边际改善消失了
-  （15.37/1.11 对无过滤基线 15.65/1.13，20bp 无缓冲口径），数据驱动入选组合为空。
-  这动摇阶段 3 "到期过滤有效"的结论（它是在幸存者面板上得出的）。
-  主策略 baseline_buffer 含到期过滤的配置本轮未动（改配置是策略决策），
-  列为待重估：下轮可做"到期过滤 × 缓冲带"的真全域消融实验再定去留。
+七、到期过滤 × 缓冲带真全域消融（同日晚间应用户要求完成，结论已闭环）：
+  背景：真全域重跑 run_filters 后"仅到期过滤"边际消失（15.37/1.11 对 15.65/1.13），
+  阶段 3 结论待重估。新增 src/backtest/run_maturity_ablation.py：
+  {无过滤, 到期过滤} × {缓冲 1.0/1.5/2.0/3.0} × {10/20/50bp + 动态 30/50/80bp}。
+  结论（详见 docs/maturity_buffer_ablation.md 与 reports/maturity_buffer_ablation.*）：
+    - 到期过滤的边际随缓冲带单调走强：buffer x1.0 为负（-0.02/-0.05~-0.03，
+      复现单独口径的"无效"）；x2.0 四档成本一致为正（全样本 +0.06、OOS +0.13~0.14）；
+      x3.0 更强（+0.07/+0.16）。机制：无缓冲年化换手约 2250%，过滤价值被换手噪音
+      淹没；缓冲带压到 850% 以下后"不让临期弱券赖在组合里"的价值才显现。
+    - 到期过滤对最大回撤零影响（各档 mdd 边际 0.0），对换手几乎无影响。
+    - 主策略现行配置（maturity × buffer2.0）在 8 个变体中主口径与动态滑点下
+      夏普均为最高（18.51/1.37 与 15.23/1.15）。buffer x3.0 的 OOS 夏普更高
+      （0.85 对 0.77）但全样本收益与夏普下降，属取舍非一致优势，不构成变更依据。
+  决定：主策略配置维持不变；阶段 3 结论修正为"到期过滤有效的前提是低换手组合"。
 
 下一步优先级：
   1. 日常闭环照常（fetch_daily → run_daily）；本轮修复对日常流程透明。
   2. 聚宽 SECINFO 实测仍等用户（脚本本轮又改了费率配置与下单顺序，实测时一并看）。
-  3. 到期过滤真全域消融实验（见上）与信用尾部筛（07-05 上一接力点第 2 条）排队。
+  3. 信用尾部筛研究（07-05 上一接力点第 2 条）排队；buffer x3.0 的 OOS 优势
+     可作为低优先观察项（需先积累执行证据再谈更低换手）。
   4. 每月跑一次 fetch_history，让新退市券的日线定稿归档。
 ```
 
@@ -1419,6 +1428,7 @@ python -m src.backtest.run_diagnosis # 组合分散前提诊断（两腿相关�
 python -m src.backtest.run_signal_lab # 信号腿实验室（8 条腿单测 + 相关性矩阵）
 python -m src.backtest.run_portfolio_combo # 多腿组合验证（风险平价 RP_three）
 python -m src.backtest.run_rp_robustness # RP_three 稳健性检验（参数/配比/分年/滚动）
+python -m src.backtest.run_maturity_ablation # 到期过滤×缓冲带 真全域消融（2026-07-05）
 python -m src.reports.build_charts # 生成 docs/assets 下的可提交图表
 python -m src.paper_trading.generate_signals --strategy baseline_buffer # 模拟盘主策略信号
 python -m src.paper_trading.generate_signals --strategy layered_vol18_floor70 # 模拟盘回撤控制候选信号
