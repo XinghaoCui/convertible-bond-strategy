@@ -355,7 +355,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--strategy", default="baseline_buffer",
                         choices=["baseline_buffer", "layered_ma60", "layered_vol18_floor70",
-                                 "rp_three"])
+                                 "rp_three", "dl_rp_blend"])
     parser.add_argument("--date", default=None)
     parser.add_argument("--assume-paper-filled", action="store_true")
     parser.add_argument("--update-positions", action="store_true")

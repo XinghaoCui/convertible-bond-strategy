@@ -97,3 +97,34 @@ def build_rp_three_weights(
     weights = [topn_weights(leg_sigs[name], eligible_wide, n_hold, buffer_mult)
                for name in RP_THREE_LEGS]
     return combine_weights(weights, coeffs)
+
+
+def build_dl_rp_blend_weights(
+    dl_score: pd.DataFrame,
+    leg_sigs: dict,
+    eligible_wide: pd.DataFrame | None,
+    *,
+    dl_weight: float = 0.5,
+    n_hold: int = 20,
+    buffer_mult: float = 2.0,
+    coeffs: list | None = None,
+) -> pd.DataFrame:
+    """双低主腿 与 RP_three 组合的凸混合（默认各半），合成一张权重表走引擎一次。
+
+    动机（2026-07-05 组合层实验，见 docs/factor_scan_2026-07.md 第四节）：主策略偏进攻、
+    RP_three 偏防御，二者是收益/风险前沿上的两点。凸混合把双低的高收益与 RP_three 的
+    低回撤各取一半：真全域实测（20bp）相对纯双低把回撤从 -18% 砍到 -12%、样本外夏普
+    0.73→0.90、50bp 样本外 0.49→0.65，只让出约 1.7 个点年化。作为防御候选并行跟踪，
+    不替换主策略——它换的是收益、买的是稳，属策略性格选择而非免费增量。
+
+    dl_score  : 双低分 wide（越小越优），走 topn_weights 选券
+    leg_sigs  : leg_signals() 的输出，供 RP_three 用
+    dl_weight : 双低主腿占比（默认 0.5），RP_three 占 1-dl_weight
+    coeffs    : RP_three 的三腿配比（默认 RP_THREE_DEFAULT_COEFFS）
+    """
+    if coeffs is None:
+        coeffs = list(RP_THREE_DEFAULT_COEFFS)
+    dl_w = topn_weights(dl_score, eligible_wide, n_hold, buffer_mult)
+    rp3_w = build_rp_three_weights(leg_sigs, eligible_wide, coeffs=coeffs,
+                                   n_hold=n_hold, buffer_mult=buffer_mult)
+    return combine_weights([dl_w, rp3_w], [dl_weight, 1.0 - dl_weight])

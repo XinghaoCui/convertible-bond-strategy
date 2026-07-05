@@ -213,13 +213,24 @@ signal_lab 腿库加 amplitude。新增 tests/test_factor_scan.py 4 用例（正
   layered/rp_three 未纳入该筛、维持不变（0 换手）。仪表盘 dashboard_2026-07-05.html 已重建、
   口径标注更新为"正股质量筛(正股<2元)"、Edge headless 真渲染验证通过（主策略卡片 19.11/1.47）。
 
+同日再问"主策略能否加因子做组合优化"，实测组合层前沿（run_main_combo）：
+  加防御腿（cb_lowvol 低波）做组合能全面改善风险指标（夏普/回撤/样本外/抗成本），
+  但一律以降年化收益为代价，无免费午餐，是"用收益换安全"的滑块。组合层与 RP_three 族
+  同源，收敛到"主偏进攻 vs 防御组合"两条平行线。用户拍板：把最均衡的双低50%+RP_three50%
+  做成防御 blend 候选 dl_rp_blend（multi_leg.build_dl_rp_blend_weights），进纸面盘
+  并行跟踪、不替换主策略。真全域 20bp：回撤 -18%→-12%、样本外夏普 0.73→0.90、
+  50bp 样本外 0.49→0.65，只让约 1.7pp 年化。全链路加策略已扫齐（generate_signals 分支+
+  choices、run_daily DEFAULT_STRATEGIES+choices、review_daily/weekly_report choices、
+  dashboard._PAPER_STRATEGIES），新增 2 个 blend 测试，单测 126→128 全过。纸面盘现 4 套：
+  dl_rp_blend 首日建仓 59 只（双低20+RP_three腿的并集）、100% 换手属预期；其余 3 套 0 换手。
+  仪表盘重建、Paper NAV 现 4 条线、Edge headless 真渲染验证通过。
+
 下一步优先级：
-  1. 日常闭环照常（fetch_daily → run_daily），主策略现含正股质量筛，选券自动生效。
-     正股日线已全覆盖，建议 fetch_daily 把这批正股纳入常规增量维护（否则新券正股会缺）。
-  2. layered/rp_three 是否也纳入正股质量筛未测，可作低优先研究（本轮只验证并纳入了 baseline）。
-  3. 聚宽 SECINFO 实测仍等用户。每月 fetch_history 定稿新退市券。
-  4. 若继续找信用前置信号，只在正股基本面（质押率/商誉/现金流）方向，需补数据源；
-     那是防"非仙股化"突发爆雷的唯一路径，也是正股质量筛边界之外的部分。
+  1. 日常闭环照常（fetch_daily → run_daily），现跟踪 4 套纸面策略。主策略含正股质量筛、
+     dl_rp_blend 为防御候选。正股日线已全覆盖，建议 fetch_daily 纳入常规增量维护。
+  2. 攒 2~4 周执行证据后，比 baseline_buffer 与 dl_rp_blend 的真实回撤/换手，决定 blend 去留。
+  3. layered/rp_three 是否也纳入正股质量筛未测，低优先研究。聚宽 SECINFO 仍等用户。
+  4. 若继续找信用前置信号，只在正股基本面（质押率/商誉/现金流）方向，需补数据源。
 ```
 
 ## 2026-07-05 晚间：第二次全仓库逐行审查，修复 33 处接力点
@@ -1495,6 +1506,7 @@ python -m src.backtest.run_rp_robustness # RP_three 稳健性检验（参数/配
 python -m src.backtest.run_maturity_ablation # 到期过滤×缓冲带 真全域消融（2026-07-05）
 python -m src.backtest.run_tail_credit # 信用尾部/防爆雷：正股质量筛 vs 价格前置信号 vs 稀释（2026-07-05）
 python -m src.backtest.run_rp_four_leg # RP_four 第四腿 stk_mom（负面结论归档，2026-07-05）
+python -m src.backtest.run_main_combo # 主策略组合层前沿：双低+防御腿，产出 dl_rp_blend 候选（2026-07-05）
 python -m src.reports.build_charts # 生成 docs/assets 下的可提交图表
 python -m src.paper_trading.generate_signals --strategy baseline_buffer # 模拟盘主策略信号
 python -m src.paper_trading.generate_signals --strategy layered_vol18_floor70 # 模拟盘回撤控制候选信号

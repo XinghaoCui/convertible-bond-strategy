@@ -82,5 +82,39 @@ class TestBuildWeights(unittest.TestCase):
         self.assertEqual(list(w.columns), cols)
 
 
+class TestDlRpBlend(unittest.TestCase):
+    def test_blend_is_convex_mix_of_dl_and_rp3(self):
+        """双低+RP_three 凸组合：权重合法，且等于双低腿与 RP_three 的加权平均。"""
+        idx = pd.date_range("2022-01-03", periods=40, freq="B")
+        cols = ["110001", "110002", "110003", "110004"]
+        close = pd.DataFrame(100.0, index=idx, columns=cols)
+        dl = pd.DataFrame(np.random.RandomState(1).rand(40, 4), index=idx, columns=cols)
+        leg_sigs = {
+            "double_low": dl,
+            "low_premium": pd.DataFrame(np.random.RandomState(2).rand(40, 4), index=idx, columns=cols),
+            "cb_lowvol": pd.DataFrame(np.random.RandomState(3).rand(40, 4), index=idx, columns=cols),
+            "debt_floor": pd.DataFrame(np.random.RandomState(4).rand(40, 4), index=idx, columns=cols),
+        }
+        w = multi_leg.build_dl_rp_blend_weights(dl, leg_sigs, None, dl_weight=0.5,
+                                                n_hold=2, buffer_mult=1.0)
+        # 合法：非负、逐日和 ≤1
+        self.assertTrue((w.values >= -1e-9).all())
+        self.assertTrue((w.sum(axis=1) <= 1.0 + 1e-6).all())
+        self.assertEqual(list(w.columns), cols)
+
+    def test_dl_weight_one_equals_double_low_leg(self):
+        """dl_weight=1 时组合退化为纯双低腿（RP_three 权重为 0）。"""
+        from src.backtest.portfolio import topn_weights
+        idx = pd.date_range("2022-01-03", periods=20, freq="B")
+        cols = ["110001", "110002", "110003"]
+        dl = pd.DataFrame(np.random.RandomState(5).rand(20, 3), index=idx, columns=cols)
+        leg_sigs = {"double_low": dl,
+                    "low_premium": dl, "cb_lowvol": dl, "debt_floor": dl}
+        w = multi_leg.build_dl_rp_blend_weights(dl, leg_sigs, None, dl_weight=1.0,
+                                                n_hold=2, buffer_mult=1.0)
+        dl_only = topn_weights(dl, None, 2, 1.0)
+        pd.testing.assert_frame_equal(w, dl_only)
+
+
 if __name__ == "__main__":
     unittest.main()

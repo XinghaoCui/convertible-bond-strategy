@@ -103,6 +103,25 @@ def run(strategy: str = "baseline_buffer", capital: float = 100_000.0, date: str
         cash_weight = max(0.0, 1.0 - float(target.sum()))
         strategy_note = ("风险平价(low_premium 进攻 + cb_lowvol 防守 + debt_floor 价值)，"
                          "2026-06-29 组合候选，OOS 优于双低但 IS 偏弱/有 regime 依赖，与双低并行跟踪。")
+    elif strategy == "dl_rp_blend":
+        from src.strategy.filters import main_strategy_eligible
+        from src.strategy.multi_leg import build_dl_rp_blend_weights, leg_signals
+        # 防御 blend：双低主腿 50% + RP_three 50%，用主策略资格（到期+正股质量筛）
+        eligible_base = main_strategy_eligible(raw_score)
+        legs = leg_signals(raw_score.index, raw_score.columns, close_wide)
+        # 继承 RP_three 的 premium/floor 字段覆盖度护栏（blend 含 RP_three 腿）
+        rp_date = _rp_three_signal_date(legs["low_premium"], signal_date)
+        if rp_date != signal_date:
+            print(f"[paper] dl_rp_blend 依赖的 premium/floor 字段在 {signal_date.date()} 覆盖不足，"
+                  f"信号日回退到 {rp_date.date()}")
+            signal_date = rp_date
+            panel = _latest_panel(signal_date)
+        weights = build_dl_rp_blend_weights(raw_score, legs, eligible_base,
+                                            dl_weight=0.5, n_hold=20, buffer_mult=2.0)
+        target = _target_from_weights(weights, signal_date)
+        cash_weight = max(0.0, 1.0 - float(target.sum()))
+        strategy_note = ("双低50% + RP_three50% 凸组合（防御 blend），2026-07-05 组合层候选。"
+                         "拿部分收益换更低回撤/更高夏普，与主策略并行跟踪，不替换主策略。")
     else:
         raise ValueError(f"未知策略：{strategy}")
 
@@ -417,7 +436,8 @@ def _write_summary(path: Path, strategy: str, note: str, signal_date: pd.Timesta
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--strategy", default="baseline_buffer",
-                        choices=["baseline_buffer", "layered_ma60", "layered_vol18_floor70", "rp_three"])
+                        choices=["baseline_buffer", "layered_ma60", "layered_vol18_floor70",
+                                 "rp_three", "dl_rp_blend"])
     parser.add_argument("--capital", default=100_000.0, type=float)
     parser.add_argument("--date", default=None)
     parser.add_argument("--fresh-start", action="store_true",
