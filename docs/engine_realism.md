@@ -22,7 +22,7 @@
 | 涨跌停不可成交 | 开盘触及涨/跌停封板则该方向不成交，记 price_limit | engine `_blocked_by_limit` |
 | 停牌持仓不融资 | 停牌持仓市值不计入可调仓基数，避免用停牌券给新买融资 | engine alloc_base |
 | 退市清算 | 持仓长期无价（STALE_DAYS）按最后收盘价清算并记 risk_log | engine 退市段 |
-| 已摘牌券进样本 | 历史面板含已退市/违约券，回撤偏大属预期（防幸存者偏差） | 数据层 + 测试 |
+| 已摘牌券进样本 | 2026-07-05 起为真全历史面板：935 只含全部已知爆雷券与强赎退市赢家，逐年横截面 162~530 只（此前只回溯当前可交易券，2019 年中仅 1 只，早年数字系统性偏低） | fetch_history + build_double_low --include-historical |
 | 临近最后交易日告警 | 提供 last_trade_date 时，持仓临近最后交易日记 risk_log | engine `_flag_last_trade_risk` |
 | 降换手缓冲带 | 持仓仍在 top(buffer_mult×N) 内则保留 | engine 缓冲段 |
 | 多腿组合 | 合成逐日目标权重后走同一引擎执行一次，不做净值事后混合 | portfolio.combine_weights |

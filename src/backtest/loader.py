@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pandas as pd
 
-from src.config import DATA_DIR
+from src.config import DATA_DIR, PANEL_START
 from src.data.panel import load_all
 from src.data.quality import is_active
 from src.data.storage import load_latest_universe
@@ -30,11 +30,16 @@ def load_price_wide() -> tuple[pd.DataFrame, pd.DataFrame]:
 
 
 def aligned_wides() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """返回对齐到同一日历与券集合的 (score, open, close)。"""
+    """返回对齐到同一日历与券集合的 (score, open, close)。
+
+    日历统一从 PANEL_START 起：退市老券的日线可回溯到 2015，若不裁剪，
+    价格侧会把回测日历拖回横截面极薄的早年（前几年全空仓、年化被稀释）。
+    """
     score = load_score_wide()
     open_wide, close_wide = load_price_wide()
     cols = sorted(set(score.columns) & set(close_wide.columns))
     cal = close_wide.index.union(score.index).sort_values()
+    cal = cal[cal >= pd.Timestamp(PANEL_START)]
     score = score.reindex(index=cal, columns=cols)
     open_wide = open_wide.reindex(index=cal, columns=cols)
     close_wide = close_wide.reindex(index=cal, columns=cols)

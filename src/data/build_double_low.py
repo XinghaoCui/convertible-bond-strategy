@@ -20,8 +20,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import numpy as np
 import pandas as pd
 
-from src.config import DATA_DIR, REPORTS_DIR, ensure_dirs
+from src.config import DATA_DIR, PANEL_START, REPORTS_DIR, ensure_dirs
 from src.data.double_low import (
+    ADJ_CACHE_TTL_DAYS,
     fetch_adj_logs,
     fetch_value_analysis,
     polite_sleep,
@@ -31,13 +32,37 @@ from src.data.quality import is_active
 from src.data.storage import load_daily, load_latest_universe
 
 
-def _targets(limit):
+def _targets(limit, include_historical: bool = False):
+    """重算目标券。默认只取当前可交易券（老口径）。
+
+    include_historical=True 时把 universe 里的历史/退市券也并进来（is_hist=True）：
+    它们的快照没有 conv_price，校验口径无法重建，但主口径（东财价值序列）对退市券
+    完整可得，双低分照算。这是修复"早年只剩幸存者"反向偏差的关键（2026-07-04）。
+    """
     uni = load_latest_universe()
     a = uni[is_active(uni)].copy()
     a["conv_price"] = pd.to_numeric(a["conv_price"], errors="coerce")
-    a = a.dropna(subset=["conv_price", "stock_code"])
+    # 不再按 conv_price/stock_code dropna：主口径（东财价值序列）不需要转股价。
+    # 老实现把缺 conv_price 的"活跃"券静默丢弃，搜特转债（强退后新浪实时表仍挂着它、
+    # 判为活跃但 conv_price 空）就这样从面板消失，爆雷样本少一只，收益被高估
+    # （2026-07-05 发现，同病还有 110072/128114/128085）。conv_price 缺失只影响
+    # 校验口径，_build_one 会自动跳过重建。
     a = a.sort_values("double_low_score", na_position="last")
+    a["is_hist"] = False
+    if include_historical:
+        h = uni[~is_active(uni)].copy()
+        h["bond_code"] = h["bond_code"].astype(str).str.zfill(6)
+        h = h[h["bond_code"].str.match(r"1[12]")]   # 只留能映射沪深交易所的
+        h["conv_price"] = pd.to_numeric(h.get("conv_price"), errors="coerce")
+        h["is_hist"] = True
+        a = pd.concat([a, h], ignore_index=True)
     return a.head(limit) if limit else a
+
+
+def _clip_panel(panel: pd.DataFrame) -> pd.DataFrame:
+    """裁掉 PANEL_START 之前的行。退市老券的日线可回溯到 2015，不裁剪会把回测
+    日历拖回横截面更薄的早年，窗口与全部既有文档口径保持一致。"""
+    return panel[panel["date"] >= pd.Timestamp(PANEL_START)].copy()
 
 
 def _value_freshness_floor(targets, probe_n: int = 8) -> str | None:
@@ -76,37 +101,45 @@ def _prefetch_caches(targets, value_floor, workers: int = 4) -> None:
     主循环随后按原有串行逻辑从缓存读取，计算路径完全不变。
     4 个线程约等于 3 到 4 倍提速，同时把请求速率控制在礼貌范围内。
     """
-    codes = [str(c).zfill(6) for c in targets["bond_code"].dropna().astype(str)]
+    pairs = [(str(r.bond_code).zfill(6), bool(getattr(r, "is_hist", False)))
+             for r in targets.itertuples(index=False)]
 
-    def _warm(code: str) -> None:
+    def _warm(code: str, hist: bool) -> None:
         try:
-            fetch_value_analysis(code, min_last_date=value_floor)
+            # 历史券的序列是最终态，用永久缓存；活跃券按数据源新鲜度下限刷新
+            fetch_value_analysis(code, min_last_date=None if hist else value_floor)
         except Exception:  # noqa: BLE001 - 预热失败不致命，主循环还会再试
             pass
         try:
-            fetch_adj_logs(code)
+            fetch_adj_logs(code, max_age_days=None if hist else ADJ_CACHE_TTL_DAYS)
         except Exception:  # noqa: BLE001
             pass
 
     done = 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(_warm, c) for c in codes]
+        futures = [pool.submit(_warm, c, h) for c, h in pairs]
         for _ in as_completed(futures):
             done += 1
             if done % 50 == 0:
-                print(f"    [prefetch] 缓存预热 {done}/{len(codes)}")
+                print(f"    [prefetch] 缓存预热 {done}/{len(pairs)}")
 
 
-def _build_one(code, stock_code, conv_price, value_floor=None):
-    """拼单只券的历史双低，主口径 value_analysis + 校验口径自建。"""
+def _build_one(code, stock_code, conv_price, value_floor=None, is_hist=False):
+    """拼单只券的历史双低，主口径 value_analysis + 校验口径自建。
+
+    历史/退市券（is_hist=True）：序列是最终态，两类缓存永久有效；快照无转股价，
+    校验口径无法重建，主口径单腿走（东财价值序列对退市券完整可得，已实测）。
+    """
     cb = load_daily("cb", code)
     if cb is None or cb.empty:
         return None, None
     cb = cb[["date", "close"]].rename(columns={"close": "bond_price"})
 
-    va = fetch_value_analysis(code, min_last_date=value_floor)   # 主口径
-    adj = fetch_adj_logs(code)                 # 校验口径所需下修记录（mtime TTL 7 天）
-    recon = reconstruct_bond(code, stock_code, conv_price, adj)
+    va = fetch_value_analysis(code, min_last_date=None if is_hist else value_floor)
+    adj = fetch_adj_logs(code, max_age_days=None if is_hist else ADJ_CACHE_TTL_DAYS)
+    # 校验口径需要快照转股价：历史券没有；个别活跃券（搜特型强退遗留）也没有，跳过
+    can_recon = (not is_hist) and pd.notna(conv_price) and str(stock_code) not in ("", "nan")
+    recon = reconstruct_bond(code, stock_code, conv_price, adj) if can_recon else None
 
     df = cb.copy()
     if va is not None and not va.empty:
@@ -139,18 +172,19 @@ def _build_one(code, stock_code, conv_price, value_floor=None):
     return df[cols], n_rev > 0
 
 
-def run(limit=None) -> dict:
+def run(limit=None, include_historical: bool = False) -> dict:
     ensure_dirs()
-    targets = _targets(limit)
-    print(f"[build_double_low] 目标 {len(targets)} 只可交易券")
-    value_floor = _value_freshness_floor(targets)
+    targets = _targets(limit, include_historical=include_historical)
+    n_hist = int(targets["is_hist"].sum())
+    print(f"[build_double_low] 目标 {len(targets)} 只（可交易 {len(targets) - n_hist} + 历史 {n_hist}）")
+    value_floor = _value_freshness_floor(targets[~targets["is_hist"]])
     _prefetch_caches(targets, value_floor)
 
     frames, no_data, n_revised = [], [], 0
     for i, row in enumerate(targets.itertuples(index=False), 1):
         code = str(row.bond_code).zfill(6)
         df, revised = _build_one(code, str(row.stock_code).zfill(6), float(row.conv_price),
-                                 value_floor=value_floor)
+                                 value_floor=value_floor, is_hist=bool(row.is_hist))
         if df is None:
             no_data.append(code)
         else:
@@ -161,7 +195,7 @@ def run(limit=None) -> dict:
 
     if not frames:
         print("[build_double_low] 无可重算数据"); return {}
-    panel = pd.concat(frames, ignore_index=True).sort_values(["bond_code", "date"])
+    panel = _clip_panel(pd.concat(frames, ignore_index=True)).sort_values(["bond_code", "date"])
     out_csv = DATA_DIR / "daily" / "double_low_panel.csv"
     panel.to_csv(out_csv, index=False, encoding="utf-8-sig")
     try:
@@ -241,5 +275,7 @@ def _render(res) -> str:
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=None)
+    ap.add_argument("--include-historical", action="store_true",
+                    help="把 universe 里的退市/历史券也纳入面板（真全历史口径）。")
     args = ap.parse_args()
-    run(limit=args.limit)
+    run(limit=args.limit, include_historical=args.include_historical)
