@@ -84,6 +84,51 @@ def stock_quality_mask(idx, cols, min_stock_price: float = 2.0) -> pd.DataFrame:
     return (~(stock_close < min_stock_price)).reindex(index=idx, columns=cols).fillna(True)
 
 
+def earnings_distress_mask(idx, cols, active_days: int = 365, events=None, b2s=None) -> pd.DataFrame:
+    """无前视业绩预告困境筛：正股在 (T-active_days, T] 内有真恶化预告（首亏/续亏/增亏）则剔除该券。
+
+    无前视靠【公告日期】：某券在 T 日算困境，当且仅当其正股存在一条预告，公告日期 pub 满足
+    pub <= T < pub + active_days。公告日之前一律保留（不能用未来的预告去剔历史持仓），
+    active_days 之后过期恢复保留（困境标记不永久）。缺映射或无困境事件的券从宽保留。
+
+    events：困境事件长表（至少含 股票代码、公告日期），缺则从 data/earnings_warning 缓存加载。
+    b2s：bond_code(6位) -> stock_code(6位) 映射，缺则用 universe 最新快照构造（静态映射无前视）。
+
+    诚实边界：与 stock_quality_mask 同构（时点掩码、不需事件驱动引擎），但盈利亏损离可转债
+    违约很远（首亏不等于违约、债底托底），剔除面大、有误伤反弹券的风险，纳入前必须过完整
+    IS/OOS/成本检验，默认不进任何在用组合，仅供研究脚本显式启用。
+    """
+    keep = pd.DataFrame(True, index=idx, columns=cols)
+    if events is None:
+        from src.data.fetch_earnings_warning import load_distress_events
+        events = load_distress_events()
+    if events is None or len(events) == 0:
+        return keep
+    if b2s is None:
+        uni = load_latest_universe()
+        b2s = dict(zip(uni["bond_code"].astype(str).str.zfill(6),
+                       uni["stock_code"].astype(str).str.zfill(6)))
+    idx_ts = pd.DatetimeIndex(idx)
+    pubs_by_stock = (events.assign(公告日期=pd.to_datetime(events["公告日期"], errors="coerce"))
+                     .dropna(subset=["公告日期"])
+                     .groupby(events["股票代码"].astype(str).str.zfill(6))["公告日期"]
+                     .apply(list).to_dict())
+    active = pd.Timedelta(days=active_days)
+    for b in cols:
+        sc = b2s.get(str(b))
+        if not sc or sc in ("nan", "000nan"):
+            continue
+        pubs = pubs_by_stock.get(str(sc).zfill(6))
+        if not pubs:
+            continue
+        distressed = pd.Series(False, index=idx_ts)
+        for pub in pubs:
+            pub = pd.Timestamp(pub)
+            distressed |= (idx_ts >= pub) & (idx_ts < pub + active)
+        keep[b] = (~distressed).to_numpy()
+    return keep
+
+
 def _rating_rank(r) -> int:
     if not isinstance(r, str):
         return 0
