@@ -86,6 +86,28 @@ class TestAmplitudeSignal(unittest.TestCase):
         self.assertAlmostEqual(float(last["110002"]), 0.10, places=4)  # 10/100
 
 
+class TestDeepValueSignal(unittest.TestCase):
+    def test_prefers_low_convvalue_and_near_floor(self):
+        """深度价值篮子：低转股价值 + 价格贴近债底的券得低分（越小越优）。"""
+        from src.strategy import signals
+
+        idx = pd.date_range("2024-01-01", periods=2, freq="B")
+        cols = ["A", "B", "C"]
+        # A: 低 conv_value + 价贴债底(优)；C: 高 conv_value + 价远高于债底(劣)
+        panel = pd.DataFrame({
+            "date": list(idx) * 3,
+            "bond_code": ["A"] * 2 + ["B"] * 2 + ["C"] * 2,
+            "conv_value_em": [60, 60, 90, 90, 130, 130],
+            "bond_price": [101, 101, 110, 110, 140, 140],
+            "bond_floor": [100, 100, 100, 100, 100, 100],
+        })
+        with mock.patch.object(signals, "_panel", return_value=panel):
+            sig = signals.deep_value_signal(idx, cols)
+        last = sig.iloc[-1]
+        self.assertLess(float(last["A"]), float(last["C"]))  # A 更优（分更低）
+        self.assertLess(float(last["A"]), float(last["B"]))
+
+
 class TestCumulativeRevisionsCausal(unittest.TestCase):
     def test_only_counts_past_revisions(self):
         from src.strategy import downward

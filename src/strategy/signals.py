@@ -102,6 +102,29 @@ def make_score(kind: str = "raw", size_tilt: float = 0.0) -> pd.DataFrame:
     return apply_size_tilt(base, size_tilt)
 
 
+def deep_value_signal(index=None, columns=None) -> pd.DataFrame:
+    """深度偏债价值篮子（越小越优）：低转股价值(深度 OTM) + 价格贴近债底，两项截面 rank 各半。
+
+    机制：低 conv_value_em = 转股价值深度低于转股价 = 债性强、下修概率高；price/bond_floor
+    接近 1 = 债底保护实在、未被市场追高。二者都是"偏债价值"维度。此前项目用类似静态篮子做
+    下修 sleeve 判为"未稳健兑现"，那是幸存者面板结论；在真全域面板 + 正股质量筛 eligible 下
+    OOS 夏普 1.22、OOS CAGR 12.2%（2026-07-05 实验，见 docs/factor_scan_2026-07.md 第五节）。
+    与双低相关约 0.77（同向价值 tilt、非正交），与双低组合能抬样本外收益与夏普、控回撤，
+    但让出 IS 牛市段收益（全样本 CAGR 小降）——是"样本外推前沿的价值增强腿"，不是免费的两指标齐升。
+    无前视：全用当日面板值。喂 topn_weights/引擎时作 score（越小越优）。
+    """
+    p = _panel()
+    conv = _wide(p, "conv_value_em")
+    price = _wide(p, "bond_price")
+    floor = _wide(p, "bond_floor").where(lambda s: s != 0)
+    score = (0.5 * conv.rank(axis=1, pct=True)
+             + 0.5 * (price / floor).rank(axis=1, pct=True))
+    score = score.where(conv.notna() & floor.notna())
+    if index is not None:
+        score = score.reindex(index=index, columns=columns)
+    return score
+
+
 def amplitude_signal(index=None, columns=None, window: int = 20, min_periods: int = 10) -> pd.DataFrame:
     """低振幅信号（越小越优）：逐券 (high-low)/close 的 window 日均值。
 

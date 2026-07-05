@@ -35,7 +35,7 @@ from src.config import REPORTS_DIR, ensure_dirs
 from src.strategy.filters import main_strategy_eligible
 from src.strategy.multi_leg import (RP_THREE_DEFAULT_COEFFS, build_dl_rp_blend_weights,
                                     build_rp_three_weights, leg_signals)
-from src.strategy.signals import make_score
+from src.strategy.signals import deep_value_signal, make_score
 
 IS_END = "2022-12-30"
 OOS_START = "2023-01-03"
@@ -78,11 +78,14 @@ def run() -> dict:
 
     rp3 = build_rp_three_weights(legs, eligible, coeffs=list(RP_THREE_DEFAULT_COEFFS),
                                  n_hold=N_HOLD, buffer_mult=BUFFER)
+    dv_w = topn_weights(deep_value_signal(score.index, score.columns), eligible, N_HOLD, BUFFER)
     variants = {
         "双低单腿(对照)": leg_w["double_low"],
         "双低70+低波30": combine_weights([leg_w["double_low"], leg_w["cb_lowvol"]], [0.7, 0.3]),
         "双低50+RP_three50": build_dl_rp_blend_weights(raw, legs, eligible, dl_weight=0.5,
                                                        n_hold=N_HOLD, buffer_mult=BUFFER),
+        "双低50+深度价值50": combine_weights([leg_w["double_low"], dv_w], [0.5, 0.5]),
+        "双低60+深度价值40": combine_weights([leg_w["double_low"], dv_w], [0.6, 0.4]),
         "双低+低波 风险平价": combine_weights([leg_w["double_low"], leg_w["cb_lowvol"]],
                                         rp(["double_low", "cb_lowvol"])),
         "双低+低波+债底 风险平价": combine_weights(
