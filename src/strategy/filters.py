@@ -13,12 +13,60 @@ from __future__ import annotations
 
 import pandas as pd
 
-from src.config import THRESHOLDS
+from src.config import DATA_DIR, THRESHOLDS
 from src.data.panel import load_all
 from src.data.storage import load_latest_universe
 
 # 评级打分：AA- 及以上视为合格（min_rating=AA-）
 _RATING_RANK = {"AAA": 7, "AA+": 6, "AA": 5, "AA-": 4, "A+": 3, "A": 2, "A-": 1}
+
+
+def _stock_close_wide(idx, cols) -> pd.DataFrame:
+    """逐日正股 close（as-of t，ffill 到当日）的 date×bond_code 宽表。
+
+    用 universe 的 bond->stock 映射，从 data/daily/stock/<code>.csv 读收盘。
+    缺 stock daily 的券整列留 NaN，由调用方从宽处理（NaN 不参与阈值比较）。
+    ffill 用最近已知收盘（含停牌日），只用 ≤t 数据，无前视。
+    """
+    uni = load_latest_universe()
+    b2s = dict(zip(uni["bond_code"].astype(str).str.zfill(6),
+                   uni["stock_code"].astype(str).str.zfill(6)))
+    stock_dir = DATA_DIR / "daily" / "stock"
+    out = pd.DataFrame(index=idx, columns=cols, dtype=float)
+    for b in cols:
+        sc = b2s.get(str(b))
+        if not sc or sc in ("nan", "000nan"):
+            continue
+        path = stock_dir / f"{sc}.csv"
+        if not path.exists():
+            continue
+        try:
+            s = pd.read_csv(path, parse_dates=["date"]).set_index("date")["close"].sort_index()
+        except Exception:  # noqa: BLE001 - 损坏文件跳过，该券从宽
+            continue
+        s = s[~s.index.duplicated(keep="last")]
+        out[b] = s.reindex(idx, method="ffill")
+    return out
+
+
+def stock_quality_mask(idx, cols, min_stock_price: float = 2.0) -> pd.DataFrame:
+    """正股质量筛（信用尾部结构性过滤）：正股 close_t < min_stock_price 元的券剔除。
+
+    机制（2026-07-05 消融实验坐实，见 docs/tail_credit_guard.md）：可转债最大的
+    单券爆雷（如搜特 128100）几乎都走"正股先长期仙股化 → 面值退市 → 转债归零"的路径。
+    这不是对崩塌时点的价格预测（那类信号全部证伪），而是永久回避低价正股对应的信用
+    尾部券。搜于特正股 2020 年起就 <2 元，本筛早三年就把 128100 排除，且几乎不误伤主流券
+    （全窗口只剔约 18 只、日均 4 只）。真全域实测把 2023 从 -5.59% 修到 +1.6% 附近、
+    2024/2025 反而小增、OOS 夏普 +0.3、回撤收窄。
+
+    诚实边界：
+    - 依赖正股 daily 覆盖；缺 stock daily 的券从宽保留（NaN < K 为 False，经 ~ 变 True）。
+    - 只防"正股先仙股化"型爆雷，不覆盖高价强赎踩踏、流动性挤兑、突发信用事件。
+    - 静态用最新快照的 bond->stock 映射；映射本身无前视，正股价逐日 as-of t。
+    默认不进推荐组合（与评级过滤同属"需谨慎、要标注边界"一类），由使用者显式启用。
+    """
+    stock_close = _stock_close_wide(idx, cols)
+    return (~(stock_close < min_stock_price)).reindex(index=idx, columns=cols).fillna(True)
 
 
 def _rating_rank(r) -> int:

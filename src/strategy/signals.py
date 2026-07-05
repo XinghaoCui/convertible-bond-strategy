@@ -100,3 +100,28 @@ def make_score(kind: str = "raw", size_tilt: float = 0.0) -> pd.DataFrame:
         raise ValueError(f"未知信号类型：{kind!r}，可选 'raw' / 'zscore'")
     base = zscore_double_low() if kind == "zscore" else raw_double_low()
     return apply_size_tilt(base, size_tilt)
+
+
+def amplitude_signal(index=None, columns=None, window: int = 20, min_periods: int = 10) -> pd.DataFrame:
+    """低振幅信号（越小越优）：逐券 (high-low)/close 的 window 日均值。
+
+    低振幅券波动小、防御性强（2026-07-05 实验，见 docs/factor_scan_2026-07.md）。
+    与 cb_lowvol（收盘价 60 日波动）周收益相关约 0.89、同属低波动家族，作为独立腿
+    增量有限；作为 cb_lowvol 防御 sleeve 的等权搭档能把样本外夏普抬约 +0.15。
+    无前视：只用当日及之前的日内高低收；喂 topn_weights/引擎时作 score（越小越优）。
+    传 index/columns 时 reindex 到该坐标（通常是 close_wide 坐标）。
+    """
+    from src.data.panel import load_all
+
+    cb = load_all("cb")
+    if cb.empty or not {"high", "low", "close"}.issubset(cb.columns):
+        raise ValueError("转债日线缺 high/low/close，无法算振幅")
+    cb = cb.copy()
+    cb["bond_code"] = cb["bond_code"].astype(str).str.zfill(6)
+    cb = cb.sort_values(["bond_code", "date"])
+    cb["amp"] = (cb["high"] - cb["low"]) / cb["close"]
+    amp_wide = cb.pivot_table(index="date", columns="bond_code", values="amp")
+    sig = amp_wide.rolling(window, min_periods=min_periods).mean()
+    if index is not None:
+        sig = sig.reindex(index=index, columns=columns)
+    return sig

@@ -92,6 +92,12 @@ def build_legs(score, close_w):
     daily_ret = close_w.pct_change()
     legs["cb_lowvol"] = daily_ret.rolling(60, min_periods=30).std()
 
+    # 低振幅：20 日日内振幅 (high-low)/close 均值，低振幅优。与 cb_lowvol 同属低波家族
+    # （周收益相关约 0.89），独立性弱；作为 cb_lowvol 防御 sleeve 搭档可抬样本外夏普
+    # （2026-07-05 实验，见 docs/factor_scan_2026-07.md）。
+    from src.strategy.signals import amplitude_signal
+    legs["amplitude"] = amplitude_signal(score.index, score.columns)
+
     # --- 正股动量 ---
     stk_close = _stock_close_wide(score.columns, score.index)
     stk_ret60 = stk_close / stk_close.shift(60) - 1.0
