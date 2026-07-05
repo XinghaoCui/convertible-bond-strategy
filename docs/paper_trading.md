@@ -12,16 +12,17 @@
 3. 回测里的成本假设和真实观察到的滑点是否接近
 ```
 
-当前纸面并行跟踪三套策略，另保留一个观察版本：
+当前纸面并行跟踪四套策略，另保留一个观察版本：
 
 | 策略代码 | 含义 | 用途 |
 | --- | --- | --- |
-| baseline_buffer | 双低 + 到期过滤 + 缓冲带x2 | 当前稳健主线，纸面跟踪 |
+| baseline_buffer | 双低 + 到期过滤 + 正股质量筛(正股<2元剔除) + 缓冲带x2 | 当前稳健主线，纸面跟踪 |
 | layered_vol18_floor70 | 三层组合 + 层内缓冲 + 波动目标18%/底仓70% | 优化后回撤控制候选，纸面跟踪 |
 | rp_three | 风险平价(low_premium+cb_lowvol+debt_floor) | 组合候选，2026-07-01 接入纸面跟踪；2026-07-05 配比按真全历史重估为 (0.145, 0.458, 0.397)，下次调仓换手一次性放大属预期 |
+| dl_dv_blend | 双低50% + 深度价值篮子50%(低转股价值+价贴债底) 凸组合 | 防御 blend 候选，2026-07-05 接入纸面跟踪；拿部分收益换更低回撤和更高夏普，前身 dl_rp_blend(RP_three 版)已被它取代 |
 | layered_ma60 | 三层组合 + 层内缓冲 + 市场温度MA60降至70% | MA降仓观察策略，可选跟踪 |
 
-三套跟踪策略都不是主策略替换项，而是和主策略并行观察真实换手、滑点、未成交和持仓变化。
+四套跟踪策略都不是主策略替换项，而是和主策略并行观察真实换手、滑点、未成交和持仓变化。
 
 ## 外部模拟盘：聚宽
 
@@ -144,7 +145,7 @@ py -3.14 -B -m src.paper_trading.weekly_report
 
 ## 每日批量入口
 
-每天常规跟踪优先使用批量入口，它会依次处理 `baseline_buffer`、`layered_vol18_floor70` 和 `rp_three`：
+每天常规跟踪优先使用批量入口，它会依次处理 `baseline_buffer`、`layered_vol18_floor70`、`rp_three` 和 `dl_dv_blend`：
 
 ```bash
 python -m src.paper_trading.run_daily
@@ -159,7 +160,7 @@ py -3.14 -B -m src.paper_trading.run_daily
 这个命令会做：
 
 ```text
-1. 为三套纸面跟踪策略生成信号
+1. 为四套纸面跟踪策略生成信号
 2. 输出 orders/candidates/trades_template/summary
 3. 运行日终复盘
 4. 输出 daily_run.md
@@ -365,6 +366,74 @@ data/paper/trades.csv
 ```
 
 正数统一表示不利滑点。
+
+## 如何看到真实滑点
+
+纸面盘默认用 `--assume-paper-filled`，按计划价成交，滑点恒为 0，只用来验证链路是否通。要看真实滑点，得把真实（或人工模拟）的成交价填进 `data/paper/trades.csv`，再跑不带 `--assume-paper-filled` 的复盘和周报。整条链路已经就位，缺的只是真实成交价这一个输入。
+
+### 真实成交价从哪来
+
+现阶段两个来源，按可得性排序：
+
+```text
+手工模拟记录：每周调仓日在 09:35 前后（对应 t+1 开盘后的可成交时点），按券商行情或
+  聚宽行情记下每只调仓券的实际成交价和成交金额。当前立即可做、零依赖，也最贴近本地
+  回测的 t+1 开盘成交纪律。
+聚宽模拟盘导出：聚宽模拟交易的成交页可以导出逐笔成交价。这条通道目前还没打通，可转债
+  下单卡在被当股票撮合的问题上（报“100 整数倍”），要等聚宽端 SECINFO 诊断解决后才能
+  稳定产出成交（见 platforms/joinquant/README.md）。解决前先用手工模拟记录。
+```
+
+### trades.csv 要填哪几列
+
+`generate_signals` 在每套策略当天目录下生成 `trades_template.csv`，已经填好 order_id、signal_date、strategy、bond_code、action、planned_price、planned_amount，status 是 PLANNED。你要补的核心只有两列：
+
+```text
+actual_price   真实成交价，算滑点只需要这一列
+actual_amount  真实成交金额，更新持仓权重的成交比例要用这一列
+```
+
+另外把 status 改成 FILLED（全部成交）、PARTIAL（部分成交）或 SKIPPED（没买到）；未成交时在 reason 里写原因。slippage_bp 留空即可，复盘脚本会用计划价和实际价按上面成交日志一节的公式自己算。
+
+### 用 prepare_fills 降低填写门槛
+
+四套策略的模板分散在各自目录，手工逐个抄 order_id 很费事。`src.paper_trading.prepare_fills` 把这一步压成两条命令。
+
+第一步，汇总待填行：
+
+```powershell
+py -3.14 -B -m src.paper_trading.prepare_fills
+```
+
+它扫四套跟踪策略最新的 `trades_template.csv`，把所有待成交行汇到一张 `data/paper/fills_todo.csv`，自动跳过 `trades.csv` 里已经记过的订单。你只在这一个文件里填 actual_price、actual_amount，改 status。
+
+第二步，并入总台账：
+
+```powershell
+py -3.14 -B -m src.paper_trading.prepare_fills --commit
+```
+
+它把你填了成交价（或标了 SKIPPED 等未成交状态）的行并进 `data/paper/trades.csv`，按 order_id 去重替换，走临时文件原子写。只填了一半、还是 PLANNED 又没填价的行不会被并入，留着下次继续填。
+
+### 跑复盘和周报看滑点分布
+
+成交价并进 `trades.csv` 后，跑不带 `--assume-paper-filled` 的复盘：
+
+```powershell
+py -3.14 -B -m src.paper_trading.review_daily --date <信号日> --strategy <策略>
+```
+
+复盘会算每笔滑点，在 review.md 里报平均滑点和最大不利滑点，并出 `slippage.png` 滑点分布直方图。周报再汇总一段时间：
+
+```powershell
+py -3.14 -B -m src.paper_trading.weekly_report
+```
+
+在 `weekly_report.md` 的策略日汇总表里看每套策略每个信号日的平均滑点和最大不利滑点，`weekly_slippage.png` 画出周度平均滑点走势。确认要按真实成交更新持仓时，复盘加 `--update-positions`，它用实际成交金额算成交比例来更新 `positions.csv` 的权重。
+
+### 为什么这一步值得认真做
+
+执行成本对净年化几乎是线性的：每 10bp 单边成本约等于降 1pp 净年化。本地回测用的是 10 到 50bp 的保守 proxy 滑点。真实滑点每比模型低 10bp，就白捡约 1pp 净年化；把有效单边滑点从 30 到 50bp 压到 10 到 20bp，值 +1 到 3pp 净年化，且零策略风险。所以执行证据期最该盯的是真实成交价对计划价的滑点分布，而不是急着降换手（降换手省下的成本远小于损失的毛 alpha）。
 
 ## 图表
 
