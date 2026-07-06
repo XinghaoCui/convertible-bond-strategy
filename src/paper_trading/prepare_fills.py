@@ -102,9 +102,15 @@ def _is_ready(row: pd.Series) -> bool:
         return False
 
 
-def commit_fills(staging_path: Path, trades_path: Path = TRADES_PATH) -> int:
-    """把待填表里已定性的行并进 trades.csv：按 order_id 去重替换、原子写。返回并入行数。"""
-    staging = pd.read_csv(staging_path, dtype={"order_id": str, "bond_code": str})
+def commit_fills(staging_path, trades_path: Path = TRADES_PATH) -> int:
+    """把待填表里已定性的行并进 trades.csv：按 order_id 去重替换、原子写。返回并入行数。
+
+    staging_path 接受 CSV 路径或现成 DataFrame（auto_fills 直接传表、免中转文件）。
+    """
+    if isinstance(staging_path, pd.DataFrame):
+        staging = staging_path.copy()
+    else:
+        staging = pd.read_csv(staging_path, dtype={"order_id": str, "bond_code": str})
     if staging.empty:
         return 0
     ready = staging[staging.apply(_is_ready, axis=1)].reindex(columns=TRADE_COLUMNS)

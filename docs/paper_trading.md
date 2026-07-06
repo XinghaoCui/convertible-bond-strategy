@@ -373,7 +373,8 @@ data/paper/trades.csv
 
 ### 真实成交价从哪来
 
-原本有两个候选来源，2026-07-06 实测后只剩手工模拟记录一条可用：
+原本有两个候选来源，2026-07-06 实测后聚宽通道判死；同日起"手工模拟记录"由
+auto_fills 自动化（见下一小节），日常不再需要人工动手：
 
 ```text
 手工模拟记录：每周调仓日在 09:35 前后（对应 t+1 开盘后的可成交时点），按券商行情或
@@ -396,7 +397,33 @@ actual_amount  真实成交金额，更新持仓权重的成交比例要用这�
 
 另外把 status 改成 FILLED（全部成交）、PARTIAL（部分成交）或 SKIPPED（没买到）；未成交时在 reason 里写原因。slippage_bp 留空即可，复盘脚本会用计划价和实际价按上面成交日志一节的公式自己算。
 
-### 用 prepare_fills 降低填写门槛
+### 自动记录（推荐）：auto_fills + Windows 计划任务
+
+手工记录已经自动化。`src.paper_trading.auto_fills` 在交易日自动抓实时行情把成交价写进
+`trades.csv`，配一个 Windows 计划任务每天 09:35 触发，之后不用再手工记：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File platforms\windows\register_auto_fills.ps1
+```
+
+注册一次即可（卸载命令见该脚本头部注释）。日志在 `data/paper/auto_fills.log`。
+
+口径（写进每行 notes 供审计）：
+
+```text
+SPOT（09:30~10:15 窗口内跑）：买单取卖一价、卖单取买一价，把跨价差算进滑点，
+  盘口缺失退回最新价。这是当时真能成交的市场价，不是真实回报单。
+OPEN（当日窗口外补跑，如机器迟开机）：取今日开盘价，与回测引擎 t+1 开盘成交
+  同口径，标签区分、不假装是 09:35 的价。
+t+1 纪律：只执行信号日早于当天的订单，信号当日不执行。
+幂等：已记录的 order_id 不会重复写，一天跑多次、错过后补跑都安全。
+停牌券跳过并警告（绝不硬造价格），复牌日自动补记；长期停牌用 prepare_fills 手工标 SKIPPED。
+```
+
+2026-07-06 首日实测：dl_dv_blend 首日建仓 39 单里 38 单自动入账（AUTO_OPEN 口径，
+平均滑点 14.15bp），1 单（113644 当日停牌零成交）正确跳过留待复牌。
+
+### 用 prepare_fills 手工补录（例外情况用）
 
 四套策略的模板分散在各自目录，手工逐个抄 order_id 很费事。`src.paper_trading.prepare_fills` 把这一步压成两条命令。
 

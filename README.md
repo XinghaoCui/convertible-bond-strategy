@@ -371,10 +371,12 @@ data/paper/weekly/2026-06-03_2026-06-09/weekly_report.md
 日报含 Regime 信号灯小节（仅记录 regime 轨迹，其历史结论已在真全历史面板重校准中
 作废并降级，不用于任何调仓判断）。
 
-执行证据期要看真实滑点时，把真实或模拟成交价填进 `data/paper/trades.csv`，再跑不带
-`--assume-paper-filled` 的 `review_daily` 和 `weekly_report` 出滑点分布。`prepare_fills`
-工具可把四套策略的待成交行汇成一张待填表、填好后按 order_id 去重并回台账，把填写门槛
-降到两条命令（详见 `docs/paper_trading.md` 的“如何看到真实滑点”一节）。
+执行证据期的真实成交价记录已自动化（2026-07-06 起）：`auto_fills` 在交易日 09:35 由
+Windows 计划任务触发，自动抓实时盘口（买单取卖一、卖单取买一）写进 `data/paper/trades.csv`，
+错过窗口自动降级为今开价口径（与引擎 t+1 开盘纪律一致）、停牌券跳过不硬造价，幂等可重跑。
+`weekly_report` 与不带 `--assume-paper-filled` 的 `review_daily` 直接出真实滑点分布。
+首日实测 38 笔自动入账、平均滑点 14.15bp。手工例外（长期停牌标 SKIPPED、补正）用
+`prepare_fills`（详见 `docs/paper_trading.md` 的“如何看到真实滑点”一节）。
 
 外部模拟盘：
 

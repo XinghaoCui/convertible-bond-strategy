@@ -219,9 +219,15 @@ akshare      免费，先跑通全流程
      唯一悬着的策略方向决定，需先积累真实执行数据才能定。
 
 下一步优先级：
-  1. 日常闭环照常（fetch_daily 到 run_daily），四套纸面策略。执行证据期是当前最高价值项：
-     用 prepare_fills 记真实成交价、盯真实滑点分布，把有效单边滑点从模型 30~50bp 压到
-     10~20bp 值 +1~3pp 净年化、零策略风险。
+  1. 日常闭环照常（fetch_daily 到 run_daily），四套纸面策略。执行证据期已自动化
+     （2026-07-06，单测 150 到 161）：新增 src/paper_trading/auto_fills.py，交易日自动抓
+     新浪实时盘口记成交价进 trades.csv（SPOT 窗口内买单吃卖一/卖单砸买一；窗口外降级今开
+     AUTO_OPEN 与引擎 t+1 开盘同口径；t+1 纪律；幂等；停牌券跳过不硬造价）。首日实测：
+     dl_dv_blend 39 单里 38 单自动入账（AUTO_OPEN 平均滑点 14.15bp、最大 117.65bp，
+     周五收盘到周一开盘跳空），113644 当日停牌正确跳过、复牌自动补。
+     ★待用户跑一次★：注册计划任务（权限层拦截了代理注册，需用户本人执行一次）：
+       powershell -NoProfile -ExecutionPolicy Bypass -File platforms\windows\register_auto_fills.ps1
+     之后每交易日 09:35 全自动，日志 data/paper/auto_fills.log。手工例外用 prepare_fills。
   2. 聚宽两轮实测已闭环（2026-07-06，用户两次贴回日志）：第一轮定位 StockOrder 强制
      100 整数倍 + 分钟级假停牌；第二轮天级 + 1000 万资金复测，取整问题消失（lot_size=100
      修法有效）但 20 只依然全部"今日停牌"拒单，天级假设证伪。结合 06-10 get_price 对可转债
