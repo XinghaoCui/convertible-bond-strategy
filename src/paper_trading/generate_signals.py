@@ -46,8 +46,24 @@ TRADE_COLUMNS = [
 ]
 
 
+def _should_skip_existing(out_dir: Path, regenerate: bool) -> bool:
+    """同一 (信号日, 策略) 的订单已存在时跳过重新生成（regenerate=True 强制重出）。
+
+    纪律与引擎一致：一个信号日只调仓一次。价值字段（东财价值序列）日内会刷新，
+    同一信号日重跑会重新排序、生成第二版订单；若第一版已按 t+1 成交记账，第二版
+    订单号与已记账成交撞车，auto_fills 的幂等去重会把撞车单当"已记录"跳过，
+    滑点记录出现静默缺口（2026-07-06 实测发现）。数据源没出新交易日就按兵不动。
+    """
+    return (out_dir / "orders.csv").exists() and not regenerate
+
+
+def _existing_paths(out_dir: Path) -> dict[str, Path]:
+    return {"orders": out_dir / "orders.csv", "candidates": out_dir / "candidates.csv",
+            "trades_template": out_dir / "trades_template.csv", "summary": out_dir / "summary.md"}
+
+
 def run(strategy: str = "baseline_buffer", capital: float = 100_000.0, date: str | None = None,
-        fresh_start: bool = False) -> dict[str, Path]:
+        fresh_start: bool = False, regenerate: bool = False) -> dict[str, Path]:
     ensure_dirs()
     PAPER_DIR.mkdir(parents=True, exist_ok=True)
     _ensure_journals()
@@ -57,6 +73,11 @@ def run(strategy: str = "baseline_buffer", capital: float = 100_000.0, date: str
     eligible = combine(masks, ["maturity"])
 
     signal_date = _choose_date(raw_score, close_wide, date)
+    early_dir = PAPER_DIR / signal_date.strftime("%Y-%m-%d") / strategy
+    if _should_skip_existing(early_dir, regenerate):
+        print(f"[paper] strategy={strategy} signal_date={signal_date.date()} 的订单已生成过，"
+              "跳过重出（一个信号日只调仓一次；--regenerate 可强制）")
+        return _existing_paths(early_dir)
     panel = _latest_panel(signal_date)
     current = pd.Series(dtype=float) if fresh_start else _load_positions(strategy)
 
@@ -129,10 +150,16 @@ def run(strategy: str = "baseline_buffer", capital: float = 100_000.0, date: str
     else:
         raise ValueError(f"未知策略：{strategy}")
 
+    out_dir = PAPER_DIR / signal_date.strftime("%Y-%m-%d") / strategy
+    # rp_three/dl_dv_blend 的覆盖度护栏可能把 signal_date 回退到更早日期，
+    # 回退后的目录也要过同一道"只生成一次"守门
+    if _should_skip_existing(out_dir, regenerate):
+        print(f"[paper] strategy={strategy} signal_date={signal_date.date()} 的订单已生成过，"
+              "跳过重出（一个信号日只调仓一次；--regenerate 可强制）")
+        return _existing_paths(out_dir)
     orders = _orders(target, current, panel, capital, strategy, signal_date)
     candidates = _candidates(raw_score, eligible, signal_date, panel)
     trade_template = _trade_template(orders, signal_date, strategy)
-    out_dir = PAPER_DIR / signal_date.strftime("%Y-%m-%d") / strategy
     out_dir.mkdir(parents=True, exist_ok=True)
     orders_path = out_dir / "orders.csv"
     candidates_path = out_dir / "candidates.csv"
@@ -446,8 +473,11 @@ def main() -> None:
     parser.add_argument("--date", default=None)
     parser.add_argument("--fresh-start", action="store_true",
                         help="首日开跑时忽略既有 positions.csv，按空仓生成建仓订单。")
+    parser.add_argument("--regenerate", action="store_true",
+                        help="同一信号日已有订单时强制重出（默认跳过：一个信号日只调仓一次）。")
     args = parser.parse_args()
-    run(strategy=args.strategy, capital=args.capital, date=args.date, fresh_start=args.fresh_start)
+    run(strategy=args.strategy, capital=args.capital, date=args.date,
+        fresh_start=args.fresh_start, regenerate=args.regenerate)
 
 
 if __name__ == "__main__":

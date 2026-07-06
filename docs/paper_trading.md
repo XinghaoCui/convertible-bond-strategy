@@ -397,16 +397,35 @@ actual_amount  真实成交金额，更新持仓权重的成交比例要用这�
 
 另外把 status 改成 FILLED（全部成交）、PARTIAL（部分成交）或 SKIPPED（没买到）；未成交时在 reason 里写原因。slippage_bp 留空即可，复盘脚本会用计划价和实际价按上面成交日志一节的公式自己算。
 
-### 自动记录（推荐）：auto_fills + Windows 计划任务
+### 全自动闭环（推荐）：两个 Windows 计划任务
 
-手工记录已经自动化。`src.paper_trading.auto_fills` 在交易日自动抓实时行情把成交价写进
-`trades.csv`，配一个 Windows 计划任务每天 09:35 触发，之后不用再手工记：
+日常闭环已完全自动化，注册一次即可（卸载命令见脚本头部注释）：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File platforms\windows\register_auto_fills.ps1
 ```
 
-注册一次即可（卸载命令见该脚本头部注释）。日志在 `data/paper/auto_fills.log`。
+它注册两个任务：
+
+```text
+CB_EveningLoop  每天 20:00  晚间闭环 src.paper_trading.evening_loop：
+  完整五步链 fetch_cb_list -> fetch_daily -> build_panel ->
+  build_double_low --include-historical -> run_daily --assume-paper-filled
+  --update-positions（数据、面板、信号、日报、仪表盘）。
+  顺序即依赖：信号读的 double_low_panel.csv 只有 build_double_low 会写，缺重建步
+  信号就建在旧面板上。--include-historical 必带：不带就只用现存券重建，935 只的
+  真全历史面板会塌回 315 只、回测数字全假（2026-07-06 实测踩雷；历史券走永久缓存，
+  带上只是多读盘不重抓）。任何一步失败立即停链，坏数据不往下传，修复后重跑同一条
+  命令即可。另有一道守门：同一 (信号日, 策略) 的订单只生成一次（数据源没出新交易日
+  时重复跑不会重出订单，防订单号与已记账成交撞车），--regenerate 可强制重出。
+  日志 data/paper/evening_loop.log。
+CB_AutoFills    每天 09:35  自动记录真实成交价 src.paper_trading.auto_fills（见下）。
+  日志 data/paper/auto_fills.log。
+```
+
+两个脚本都自己判断交易日（日历本地缓存 30 天），非交易日静默退出。机器要求：到点
+处于开机或睡眠状态（睡眠会被唤醒；彻底关机则开机后补跑，auto_fills 补跑自动降级为
+今开价口径）。
 
 口径（写进每行 notes 供审计）：
 

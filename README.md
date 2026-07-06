@@ -92,6 +92,8 @@ py -3.14 -B -m src.data.fetch_earnings_warning         # 抓业绩预告（供�
 py -3.14 -B -m src.backtest.run_earnings_distress      # 业绩预告困境筛违约事件研究闸门（诚实证否）
 py -3.14 -B -m src.reports.build_charts
 py -3.14 -B -m src.paper_trading.run_daily --assume-paper-filled --update-positions
+py -3.14 -B -m src.paper_trading.evening_loop          # 晚间闭环一条龙（数据/面板/信号/日报/仪表盘）
+py -3.14 -B -m src.paper_trading.auto_fills            # 交易日自动记录真实成交价（配计划任务）
 py -3.14 -B -m src.paper_trading.weekly_report
 py -3.14 -B -m unittest discover -s tests
 ```

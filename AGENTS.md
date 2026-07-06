@@ -230,9 +230,26 @@ akshare      免费，先跑通全流程
      另外内联 cmd 长命令行引号太脆、ps1 无 BOM 中文乱码、bat 需 GBK+CRLF。已全部修复：
      改走 run_auto_fills.bat 包装（GBK+CRLF、路径自算、已端到端验证日志正常落盘）、
      ps1 加 AllowStartIfOnBatteries + BOM + 覆盖注册前先停旧实例。
-     ★待用户重跑一次★（覆盖旧任务）：
+     ★待用户重跑一次★（覆盖旧任务，一条命令注册两个任务）：
        powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Users\21696\Desktop\convertible bond\02_strategy_repo\platforms\windows\register_auto_fills.ps1"
-     之后每交易日 09:35 全自动，日志 data/paper/auto_fills.log。手工例外用 prepare_fills。
+     之后每交易日 09:35 记成交、20:00 跑闭环全自动，日志 data/paper/*.log。手工例外用 prepare_fills。
+
+  1b. 晚间闭环也已自动化（2026-07-06，单测 161 到 171）：新增 src/paper_trading/evening_loop.py，
+     完整五步链 fetch_cb_list → fetch_daily → build_panel → build_double_low --include-historical →
+     run_daily --assume-paper-filled --update-positions；交易日守门、失败停链；配 CB_EveningLoop
+     计划任务每天 20:00（注册脚本同上）。端到端实测通过（RC=0、四套信号、日报、仪表盘全出）。
+     实测抓出并修复两个真雷（都写进 12 号排错清单一类的教训）：
+     ① build_double_low 不带 --include-historical 会把 935 只真全历史面板塌回 315 只
+       （2019 年剩 1 只，幸存者灾难复发，仪表盘假数字 9.24/0.71），是 07-05 面板迁移漏改
+       日常调用点的同类病，被真渲染验证纪律当场抓住。已修 STEPS 加 flag + 面板重建回
+       935/702297 行 + 仪表盘重建验证 19.11/1.47 回归。
+     ② 同一信号日重跑会因价值字段日内刷新重新排序、生成第二版订单，订单号与已记账成交
+       撞车（滑点记录静默缺口）。已修 generate_signals 守门：一个 (信号日, 策略) 只生成
+       一次订单（--regenerate 强制重出），与引擎"一个信号日只调仓一次"纪律对齐。
+     遗留说明：2026-07-06 晚曾在残缺面板上重生成过一版 07-03 订单并按纸面口径入了持仓
+     （rp_three 换 8、dl_dv_blend 换 5、layered 换 2），保持现状不回滚（缓冲带纪律下次
+     信号日自会收敛）；其中 5 笔 dl_dv_blend 卖单订单号与当日已记账买单撞车、真实成交
+     不再补记，周报会如实显示该缺口。
   2. 聚宽两轮实测已闭环（2026-07-06，用户两次贴回日志）：第一轮定位 StockOrder 强制
      100 整数倍 + 分钟级假停牌；第二轮天级 + 1000 万资金复测，取整问题消失（lot_size=100
      修法有效）但 20 只依然全部"今日停牌"拒单，天级假设证伪。结合 06-10 get_price 对可转债
