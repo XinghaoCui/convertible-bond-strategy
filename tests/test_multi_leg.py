@@ -47,7 +47,7 @@ class TestRiskParityCoeffs(unittest.TestCase):
 
 class TestIsWindowVol(unittest.TestCase):
     def test_uses_only_is_window(self):
-        # OOS 段给极端波动，IS 段平静——is_window_vol 应只反映 IS 段，不被 OOS 污染
+        # OOS 段给极端波动，IS 段平静，is_window_vol 应只反映 IS 段，不被 OOS 污染
         is_idx = pd.date_range("2021-01-01", multi_leg.IS_END, freq="B")
         oos_idx = pd.date_range("2023-01-03", "2024-12-31", freq="B")
         calm = np.full(len(is_idx), 0.001)

@@ -93,7 +93,7 @@ def _source_freshness_floor(targets: pd.DataFrame, probe_n: int = 12) -> tuple[s
 
     旧逻辑用固定的"今天-7天"做下限：一旦数据源滞后几天，本地最后日期会持续
     落在这个窗口里被判定为"够新"而跳过，新数据永远补不进来（信号日因此冻住）。
-    改为探测若干只活跃券，取它们日线的最大日期当下限——既保留增量续传省时，
+    改为探测若干只活跃券，取它们日线的最大日期当下限，既保留增量续传省时，
     又能在数据源出新数据时自动补齐。探测全失败再回退到旧的 7 天窗口。
 
     探测券必须按成交额挑，不能按双低分挑（2026-06-24 的教训）：双低分最低的券
@@ -130,7 +130,7 @@ def _source_freshness_floor(targets: pd.DataFrame, probe_n: int = 12) -> tuple[s
         print(f"[fetch_daily] 数据源最新日期探测失败，回退新鲜度下限：{floor}")
         return floor, False
     floor = latest.date().isoformat()
-    # 注意措辞：floor 只用于"跳过已够新的标的"，不做任何裁剪——新券的领先日线照常入库
+    # 注意措辞：floor 只用于"跳过已够新的标的"，不做任何裁剪，新券的领先日线照常入库
     #（旧打印宣称"领先数据不入库"与实现不符，06-17 已决定 fetch 层不裁剪、护栏放信号层）。
     print(f"[fetch_daily] 数据源最新交易日：{floor}（本地未达此日期的标的将重抓）")
     return floor, True

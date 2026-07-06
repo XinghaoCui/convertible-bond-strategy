@@ -53,7 +53,7 @@ def _row(m):
 
 
 def _write_report(res, today):
-    L = ["# 双低分配比扫描 — score = 价格 + k×溢价率\n"]
+    L = ["# 双低分配比扫描 ， score = 价格 + k×溢价率\n"]
     L.append(f"口径 {res['params']} + 到期≥1年；k=1 标准双低，k=0 纯低价，k 大偏纯低溢价。"
              f"样本内 ≤{IS_END}，样本外 ≥{OOS_START}。每格 `CAGR% | 回撤% | 夏普`。\n")
     L.append("| k（溢价率权重） | 全样本 | 样本内 IS | 样本外 OOS |")

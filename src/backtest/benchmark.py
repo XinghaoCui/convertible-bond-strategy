@@ -9,7 +9,7 @@ import pandas as pd
 from src.config import DATA_DIR
 
 # 缓存 mtime 有效期（自然日）。旧实现文件存在就永久直读，基准从写入日起冻结
-# （2026-07-05 审查实测冻结在 06-04，超额收益对比全部静默失真）——与
+# （2026-07-05 审查实测冻结在 06-04，超额收益对比全部静默失真），与
 # fetch_value_analysis 曾经的永久缓存同类病。mtime 恒增长，过期必然重抓。
 CACHE_TTL_DAYS = 1.0
 

@@ -129,7 +129,7 @@ def _regime_snapshot_safe() -> dict | None:
 def _maybe_build_dashboard(enabled: bool = True) -> str | None:
     """日报跑完后顺手重建仪表盘，让它跟上最新数据。
 
-    enabled=False 时跳过。dashboard 生成失败不向上传播——日报此时已写好，
+    enabled=False 时跳过。dashboard 生成失败不向上传播，日报此时已写好，
     仪表盘只是附加产物，失败只降级警告，绝不拖垮每日流程。返回 HTML 路径或 None。
     """
     if not enabled:

@@ -223,7 +223,7 @@ class DelistingTest(unittest.TestCase):
     def test_delisted_bond_still_enters_backtest_then_settles(self):
         """已摘牌转债仍进入历史样本：先持有，长期无价后按最后价清算（防幸存者偏差）。
 
-        日历要足够长让 STALE_DAYS(10 个交易日) 真正触发清算——旧版日历太短，
+        日历要足够长让 STALE_DAYS(10 个交易日) 真正触发清算，旧版日历太短，
         清算根本不会发生，断言 isfinite 恒真，测试锁不住任何行为。
         """
         dates = list(pd.bdate_range("2024-01-01", periods=30).strftime("%Y-%m-%d"))
@@ -244,7 +244,7 @@ class DelistingTest(unittest.TestCase):
 
 
 class FormulaTest(unittest.TestCase):
-    """转股价值 / 转股溢价率 / 双低值公式校验——必须调用仓库真实实现。
+    """转股价值 / 转股溢价率 / 双低值公式校验，必须调用仓库真实实现。
 
     旧版三个测试全是本地算术的同义反复（不 import 任何 src 代码，数学恒真），
     公式实现改错时套件照样全绿（2026-07-05 审查发现的假测试）。

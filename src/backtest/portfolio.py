@@ -98,7 +98,7 @@ def combine_weights(weights: list[pd.DataFrame], coeffs: list[float]) -> pd.Data
     交给引擎执行一次，得到一个真实的组合净值，而不是两条净值的事后混合。
 
     注意：输入腿中的 NaN 会被当 0 处理。引擎"整行 NaN=无指令保持持仓"的语义
-    在合并后不保留——本函数只适合 topn_weights 这类显式 0 打底的稠密权重表，
+    在合并后不保留，本函数只适合 topn_weights 这类显式 0 打底的稠密权重表，
     想表达"持仓不动"的稀疏权重表不要走这里。
     """
     if not weights:

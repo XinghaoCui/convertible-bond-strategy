@@ -55,7 +55,7 @@ def leg_signals(index: pd.Index, columns: pd.Index, close_wide: pd.DataFrame) ->
 
 
 def is_window_vol(nav: pd.Series) -> float:
-    """IS 段（≤2022）周收益年化波动，用于风险平价配比——只用历史段，无前视。"""
+    """IS 段（≤2022）周收益年化波动，用于风险平价配比，只用历史段，无前视。"""
     is_nav = nav[nav.index <= IS_END]
     wk = is_nav.resample("W").last().dropna().pct_change().dropna()
     return float(wk.std() * np.sqrt(52)) if len(wk) > 5 else np.nan
@@ -67,7 +67,7 @@ def risk_parity_coeffs(leg_navs: dict, names=RP_THREE_LEGS) -> list:
     vols = np.array([is_window_vol(leg_navs[n]) for n in names])
     if not np.isfinite(vols).all() or (vols <= 0).any():
         # NaN/0 波动会顺着倒数归一化变成全 NaN 配比，再经 combine_weights 静默
-        # 变成全零权重表（引擎全程空仓）——必须在源头炸出来
+        # 变成全零权重表（引擎全程空仓），必须在源头炸出来
         raise ValueError(f"风险平价配比不可得：各腿 IS 段波动 {dict(zip(names, vols))}，"
                          "请检查净值序列是否覆盖 IS 段且长度足够（>5 周）")
     inv = 1.0 / vols
@@ -115,7 +115,7 @@ def build_dl_rp_blend_weights(
     RP_three 偏防御，二者是收益/风险前沿上的两点。凸混合把双低的高收益与 RP_three 的
     低回撤各取一半：真全域实测（20bp）相对纯双低把回撤从 -18% 砍到 -12%、样本外夏普
     0.73→0.90、50bp 样本外 0.49→0.65，只让出约 1.7 个点年化。作为防御候选并行跟踪，
-    不替换主策略——它换的是收益、买的是稳，属策略性格选择而非免费增量。
+    不替换主策略，它换的是收益、买的是稳，属策略性格选择而非免费增量。
 
     dl_score  : 双低分 wide（越小越优），走 topn_weights 选券
     leg_sigs  : leg_signals() 的输出，供 RP_three 用
@@ -143,7 +143,7 @@ def build_dl_dv_blend_weights(
 
     深度价值篮子 = 低转股价值(深度OTM) + 价格贴近债底（signals.deep_value_signal）。
     2026-07-05 组合层实验（docs/factor_scan_2026-07.md 第五节）：本 blend 全面优于
-    RP_three 版 dl_rp_blend——target-weight 路径全 14.5/夏普1.40、样本外夏普 1.01、
+    RP_three 版 dl_rp_blend，target-weight 路径全 14.5/夏普1.40、样本外夏普 1.01、
     50bp 样本外 0.80，对 dl_rp_blend 14.13/1.37/0.90/0.65，仅回撤略逊。作为更优的防御
     候选并行跟踪，不替换主策略（它抬夏普/样本外但让全样本年化，是滑块更优点、非两指标齐升）。
     注意：deep_value 依赖东财价值序列字段（conv_value_em/bond_floor），与 RP_three 同有

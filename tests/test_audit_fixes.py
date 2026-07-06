@@ -117,7 +117,7 @@ class BenchmarkFreshnessTest(unittest.TestCase):
         self.assertIsNotNone(s)
 
     def test_stale_cache_triggers_refetch(self):
-        """缓存 mtime 过期必须重抓——旧实现文件存在就永久直读，基准冻结在写入日。"""
+        """缓存 mtime 过期必须重抓，旧实现文件存在就永久直读，基准冻结在写入日。"""
         import os
         import time
 

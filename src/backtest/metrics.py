@@ -117,7 +117,7 @@ def trade_metrics(result) -> dict:
     fees = [t["fee"] for t in trades]
     slips = [t["slippage_cost"] for t in trades]
     # 按券配对买卖，估单笔已实现盈亏（均价成本近似）。部分减仓只按卖出份额
-    # 消耗成本台账，剩余持仓成本保留——旧实现一笔卖出就清空台账，后续减仓
+    # 消耗成本台账，剩余持仓成本保留，旧实现一笔卖出就清空台账，后续减仓
     # 因台账为空被静默丢弃，周频权重模式下已实现盈亏被系统性低计。
     pnl_by_bond: dict[str, float] = {}
     open_sh: dict[str, float] = {}

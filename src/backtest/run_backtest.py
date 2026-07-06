@@ -76,7 +76,7 @@ def _plot(nav, bench, today):
         b = bench.reindex(nav.index).ffill().dropna()
         if len(b):
             (b / b.iloc[0]).plot(ax=ax, label="中证转债指数", lw=1.2, alpha=0.8)
-    ax.set_title("Double-Low CB Rotation — Baseline NAV")
+    ax.set_title("Double-Low CB Rotation ， Baseline NAV")
     ax.set_ylabel("Net Value (start=1.0)")
     ax.legend()
     ax.grid(alpha=0.3)
@@ -87,7 +87,7 @@ def _plot(nav, bench, today):
 
 def _write_report(res, today):
     m = res["baseline"]
-    L = ["# 双低可转债轮动 — 基线回测报告\n"]
+    L = ["# 双低可转债轮动 ， 基线回测报告\n"]
     L.append(f"区间 {m['start']} ~ {m['end']}（{m['years']} 年），基线参数 {m['params']}\n")
     cov = res.get("coverage") or {}
     if cov:

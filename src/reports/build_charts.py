@@ -165,7 +165,7 @@ def _year_labels(variants: list[dict], cost_keys=("cost_20", "cost_50")) -> list
     """分年收益图的年份轴：取 JSON 里真实存在的年份并集，升序。
 
     旧实现硬编码 2021~2026，把 2018~2020（真全历史面板下收益最高的年份）
-    静默丢掉——图会撒谎。"""
+    静默丢掉，图会撒谎。"""
     years: set[str] = set()
     for v in variants:
         for ck in cost_keys:

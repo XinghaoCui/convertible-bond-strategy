@@ -111,7 +111,7 @@ def _plot(navs, bench, today):
             (b / b.iloc[0]).plot(ax=ax, lw=1.0, alpha=0.6, label="中证转债指数")
     ax.axvline(pd.Timestamp(OOS_START), color="grey", ls="--", lw=1, alpha=0.7)
     ax.text(pd.Timestamp(OOS_START), ax.get_ylim()[1] * 0.97, " OOS→", fontsize=9, color="grey")
-    ax.set_title("Double-Low Enhancements — IS/OOS")
+    ax.set_title("Double-Low Enhancements ， IS/OOS")
     ax.set_ylabel("Net Value (start=1.0)")
     ax.legend(fontsize=8)
     ax.grid(alpha=0.3)
@@ -125,7 +125,7 @@ def _row(m):
 
 
 def _write_report(res, today):
-    L = ["# 阶段 4 — 信号增强（样本内外验证）\n"]
+    L = ["# 阶段 4 ， 信号增强（样本内外验证）\n"]
     L.append(f"对比口径 {res['params']} + 到期≥1年过滤；样本内 ≤{res['is_end']}，样本外 ≥{res['oos_start']}。\n")
     L.append("每格为 `CAGR% | 最大回撤% | 夏普`。\n")
     base = res["variants"][0]

@@ -296,7 +296,7 @@ def query_close_prices(securities, signal_date):
             return merged
 
     # Fallback: slower but easier to diagnose when batch get_price shape changes.
-    # Iterate the FULL list — the old [:300] cap silently dropped the tail of the
+    # Iterate the FULL list ， the old [:300] cap silently dropped the tail of the
     # universe in DB row order, shifting the candidate pool by whatever the DB
     # happened to return first.
     log.warn("PRICE_FALLBACK one-by-one get_price for %d securities (slow path)" %
@@ -453,7 +453,7 @@ def rebalance(context):
     targets = set(g.target_weights)
 
     # Sell: anything held that is no longer a target. order_target(.,0) closes the
-    # full position regardless of lot rounding or value, so always clear — the old
+    # full position regardless of lot rounding or value, so always clear ， the old
     # min_order_value gate left sub-1000-yuan leftovers in the account forever.
     for security in list(account.positions.keys()):
         if security not in targets and is_cb_security(security):

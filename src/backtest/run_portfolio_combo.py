@@ -8,16 +8,16 @@ signal_lab 当时（2026-06-29 幸存者面板口径，具体数字已被 2026-0
   - cb_mom 动量：和双低相关性最低 0.66（正交腿，但单腿弱）
 
 组合做法（守铁律）：每条腿先用 topn_weights 生成等权 top-N 权重，再 combine_weights
-线性合并成一张逐日目标权重表，喂引擎执行一次得真实组合净值——不是两条净值事后混合。
+线性合并成一张逐日目标权重表，喂引擎执行一次得真实组合净值，不是两条净值事后混合。
 
 权重系数无前视：风险平价系数用 IS 段（≤2022）各腿波动的倒数估计，固定用于全程，
 所以 OOS 是真正的样本外检验。同时跑等权组合做对照。
 
 测试组合：
-  RP_atk_def      风险平价(low_premium + cb_lowvol)    —— 进攻+防守
+  RP_atk_def      风险平价(low_premium + cb_lowvol)    ， 进攻+防守
   EW_atk_def      等权(low_premium + cb_lowvol)
   RP_three        风险平价(low_premium + cb_lowvol + debt_floor)
-  RP_orthogonal   风险平价(low_premium + cb_lowvol + cb_mom) —— 加正交动量腿
+  RP_orthogonal   风险平价(low_premium + cb_lowvol + cb_mom) ， 加正交动量腿
   vs 单腿 double_low / low_premium / debt_floor 基准
 
 运行：py -3.14 -B -m src.backtest.run_portfolio_combo

@@ -422,7 +422,7 @@ def assemble_html(backtest: dict | None, optimization: list | None,
 def embed_plotlyjs(body: str) -> str:
     """把 plotly.js 完整库本体整段内嵌到 <head>，使整页离线自包含。
 
-    用官方 plotly.offline.get_plotlyjs() 取完整库源码整段嵌入；不要用字符串切片抽 <script>——
+    用官方 plotly.offline.get_plotlyjs() 取完整库源码整段嵌入；不要用字符串切片抽 <script>，
     to_html(include_plotlyjs=True) 会产出多段 script，切片只截到第一段（约 170KB），
     截不全约 3.5MB 的库本体，浏览器里 Plotly 对象不存在直接白屏（2026-06-24 踩过）。
     """

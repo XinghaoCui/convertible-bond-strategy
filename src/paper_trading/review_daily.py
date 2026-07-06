@@ -287,7 +287,7 @@ def _fill_ratio(row: pd.Series) -> float:
         status = str(row.get("status", "")).upper()
         if status == "PARTIAL":
             # PARTIAL 却没填 actual_amount 是矛盾数据：按未成交处理并提醒补录。
-            # 不能默认全额成交——那会把部分成交伪装成到位，悄悄污染持仓权重。
+            # 不能默认全额成交，那会把部分成交伪装成到位，悄悄污染持仓权重。
             print(f"[paper_review] 警告：订单 {row.get('order_id', '?')} 状态 PARTIAL "
                   f"但缺 actual_amount，本次按未成交处理，请补录成交金额后重跑复盘")
             return 0.0

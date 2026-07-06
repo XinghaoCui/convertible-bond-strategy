@@ -252,7 +252,7 @@ def _quality_and_validate(panel, n_revised, n_no_data) -> dict:
 
 
 def _render(res) -> str:
-    L = ["# 历史双低面板 — 重算与双口径互验报告\n"]
+    L = ["# 历史双低面板 ， 重算与双口径互验报告\n"]
     L.append(f"- 面板规模：**{res['n_rows']} 行 / {res['n_bonds']} 只**，区间 {res['date_range'][0]} ~ {res['date_range'][1]}")
     L.append(f"- 含下修历史的券：{res['n_revised_bonds']}，缺数据无法重算：{res['n_missing']}")
     L.append(f"- 主口径溢价率覆盖：{res['primary_premium_coverage_pct']}%，债底覆盖：{res['bond_floor_coverage_pct']}%，双低分覆盖：{res['double_low_coverage_pct']}%\n")
@@ -270,7 +270,7 @@ def _render(res) -> str:
             for y in sorted(by_year):
                 L.append(f"    - {y}：{by_year[y]}")
         L.append("")
-        L.append("> 自建口径在近年与官方几乎逐日精确吻合，越往早期偏差越大——因为它锚定的转股价"
+        L.append("> 自建口径在近年与官方几乎逐日精确吻合，越往早期偏差越大，因为它锚定的转股价"
                  "已吸收了多年分红微调，早期真实转股价更高。这是简单重建的已知局限，也正是主口径"
                  "采用官方序列的原因。两口径在回测关键区间高度一致，互证管线无 bug、近年数据可直接用。")
     return "\n".join(L)

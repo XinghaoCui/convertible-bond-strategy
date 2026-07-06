@@ -2,7 +2,7 @@
 并验证 cb_lowvol 防守腿 / RP_three 组合到底把尾部摁住了多少。
 
 RP_three 的第 3 条诚实边界写着：进攻腿 low_premium 单腿回撤 -31%，全靠 cb_lowvol 防守腿
-摁住。前面 run_lowvol_robustness 证明了防守力不挑窗口，但还有半句没坐实——进攻腿的尾部到底
+摁住。前面 run_lowvol_robustness 证明了防守力不挑窗口，但还有半句没坐实，进攻腿的尾部到底
 有多凶？组合相对单腿压下去了多少？光看一个"最大回撤 -31%"的数字不够，尾部风险要从几个角度看：
 
   1. 最大回撤 + 最长回撤持续期（跌得深 ≠ 趴得久，两件事都要命）。
@@ -235,7 +235,7 @@ def _report(out):
     lines += block("full", "全样本")
     lines += block("oos", "样本外（2023+）")
 
-    # 综合判断：全样本和 OOS 要分开讲——压尾部的机制不一样
+    # 综合判断：全样本和 OOS 要分开讲，压尾部的机制不一样
     f, o = out["full"], out["oos"]
     lp_f, rp_f, lv_f = f["low_premium"], f["RP_three"], f["cb_lowvol"]
     lp_o, rp_o, lv_o = o["low_premium"], o["RP_three"], o["cb_lowvol"]
@@ -247,16 +247,16 @@ def _report(out):
                  f"OOS 段也有 {lp_o['max_drawdown_pct']}%。这是它单独不能用的原因。")
     lines.append(f"- **全样本靠分散压尾部**：RP_three 全样本最大回撤 {rp_f['max_drawdown_pct']}%（比进攻腿"
                  f"压掉 {round(dd_cut_f,1)} 个点），但要注意这一段里 cb_lowvol 自己也吃过 "
-                 f"{lv_f['max_drawdown_pct']}% 回撤（2020-2021），并不比进攻腿轻多少——所以全样本组合回撤最浅"
+                 f"{lv_f['max_drawdown_pct']}% 回撤（2020-2021），并不比进攻腿轻多少，所以全样本组合回撤最浅"
                  f"主要靠三腿最深时点不重合的分散，不是某条腿单独托住的。")
-    lines.append(f"- **OOS 靠防守腿压尾部**：到了 2023+（RP_three 真正发挥期），cb_lowvol 才显防守本色——"
+    lines.append(f"- **OOS 靠防守腿压尾部**：到了 2023+（RP_three 真正发挥期），cb_lowvol 才显防守本色，"
                  f"OOS 最大回撤仅 {lv_o['max_drawdown_pct']}%、无 ≥10% 的回撤段、周 CVaR 仅 {lv_o['weekly_cvar5_pct']}%；"
                  f"它把组合 OOS 回撤从进攻腿的 {lp_o['max_drawdown_pct']}% 压到 {rp_o['max_drawdown_pct']}%"
                  f"（压掉 {round(dd_cut_o,1)} 个点）。")
     lines.append(f"- **结论**：进攻腿的尾部风险真实且可观，组合不是消灭它而是显著削平它。给老板讲 RP_three 时这条"
                  f"边界要配这张表讲：组合的回撤优势来自'进攻腿出力、防守腿托底 + 三腿分散'的结构，"
                  f"而防守腿的托底能力本身有 regime 性（它在 2020-2021 也失手过）。一旦低波因子在某种 regime 下失效，"
-                 f"进攻腿 -30% 级别的尾部会重新暴露——这正是不无条件替换主策略、要并行监控的理由。\n")
+                 f"进攻腿 -30% 级别的尾部会重新暴露，这正是不无条件替换主策略、要并行监控的理由。\n")
 
     report = "\n".join(lines)
     (REPORTS_DIR / "tail_risk.md").write_text(report, encoding="utf-8")

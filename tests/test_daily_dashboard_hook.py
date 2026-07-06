@@ -28,7 +28,7 @@ class TestMaybeBuildDashboard(unittest.TestCase):
 
     def test_failure_does_not_propagate(self):
         with mock.patch("src.reports.dashboard.run", side_effect=RuntimeError("boom")):
-            # 不该抛错——日报已经写好，仪表盘失败只能降级
+            # 不该抛错，日报已经写好，仪表盘失败只能降级
             path = run_daily._maybe_build_dashboard(enabled=True)
         self.assertIsNone(path)
 

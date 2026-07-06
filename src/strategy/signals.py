@@ -110,7 +110,7 @@ def deep_value_signal(index=None, columns=None) -> pd.DataFrame:
     下修 sleeve 判为"未稳健兑现"，那是幸存者面板结论；在真全域面板 + 正股质量筛 eligible 下
     OOS 夏普 1.22、OOS CAGR 12.2%（2026-07-05 实验，见 docs/factor_scan_2026-07.md 第五节）。
     与双低相关约 0.77（同向价值 tilt、非正交），与双低组合能抬样本外收益与夏普、控回撤，
-    但让出 IS 牛市段收益（全样本 CAGR 小降）——是"样本外推前沿的价值增强腿"，不是免费的两指标齐升。
+    但让出 IS 牛市段收益（全样本 CAGR 小降），是"样本外推前沿的价值增强腿"，不是免费的两指标齐升。
     无前视：全用当日面板值。喂 topn_weights/引擎时作 score（越小越优）。
     """
     p = _panel()

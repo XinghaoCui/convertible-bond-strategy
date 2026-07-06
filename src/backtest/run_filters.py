@@ -102,7 +102,7 @@ def _plot(navs: dict, bench, today):
         b = bench.reindex(list(navs.values())[0].index).ffill().dropna()
         if len(b):
             (b / b.iloc[0]).plot(ax=ax, lw=1.1, alpha=0.7, label="中证转债指数")
-    ax.set_title("Double-Low CB Rotation — Risk Filters & Turnover Buffer")
+    ax.set_title("Double-Low CB Rotation ， Risk Filters & Turnover Buffer")
     ax.set_ylabel("Net Value (start=1.0)")
     ax.legend()
     ax.grid(alpha=0.3)
@@ -112,7 +112,7 @@ def _plot(navs: dict, bench, today):
 
 
 def _write_report(res, today):
-    L = ["# 阶段 3 — 风控过滤与降换手对比\n"]
+    L = ["# 阶段 3 ， 风控过滤与降换手对比\n"]
     L.append(f"基线参数 {res['params']}（成本用 20bp 贴近实盘）\n")
     baseline = res["baseline"]
     maturity = next((r for r in res["individual"] if r["label"].startswith("仅 maturity")), None)

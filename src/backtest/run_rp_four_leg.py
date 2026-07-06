@@ -144,7 +144,7 @@ def _f(m):
 
 def _report(out, today):
     c = out["combos"]
-    L = ["# RP_four 第四腿实验（stk_mom 正股动量）——负面结论\n"]
+    L = ["# RP_four 第四腿实验（stk_mom 正股动量），负面结论\n"]
     L.append(f"口径 N={N_HOLD} 周度 缓冲带x2；IS ≤{IS_END}，OOS ≥{OOS_START}。每格 CAGR%/回撤%/夏普。\n")
     L.append(f"风险平价配比：RP_three {out['coeffs_RP_three']}；RP_four {out['coeffs_RP_four']}。")
     L.append("（stk_mom 因 IS 段周波动最低 + 早年覆盖率低，倒数配比给它最高权重，挤压已验证债性腿。）\n")
@@ -171,14 +171,14 @@ def _report(out, today):
     L.append("")
     L.append("## 结论：reject")
     if d20 >= 0.1:
-        oos_txt = f"OOS 夏普明显抬升（20bp {d20:+}）——本轮意外为正，需配比/稳健性复核后再判"
+        oos_txt = f"OOS 夏普明显抬升（20bp {d20:+}），本轮意外为正，需配比/稳健性复核后再判"
     elif d20 <= -0.05:
         oos_txt = f"OOS 夏普不升反降（20bp {d20:+}、50bp {d50:+}），是净损"
     else:
         oos_txt = f"OOS 夏普零增量（20bp {d20:+} 噪音级、50bp {d50:+}）"
     L.append(f"- {oos_txt}，代价是全样本夏普退化 {full_d:+}、50bp OOS 回撤变化 {mdd50_d:+}pp。")
     L.append("- 分年归因：stk_mom 收益全部集中在 2025/2026 股性年，2018-2024 连年负贡献，单一 regime 依赖。")
-    L.append("- 等权对照（RP_three_plus_stkmom_ew）同样退化，排除配比失误——问题在腿本身。")
+    L.append("- 等权对照（RP_three_plus_stkmom_ew）同样退化，排除配比失误，问题在腿本身。")
     L.append("- 风险平价被这条 IS 低波（叠加正股 daily 早年覆盖不均）的腿超配，机制上不可靠。")
     L.append("\n> 归档为负面结论：不进 RP 组合。正股动量若要用，只可能在明确的股性 regime 择时下，"
              "而 regime 择时本身已被证伪（信号灯降级为仅记录），故不推进。")

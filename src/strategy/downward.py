@@ -82,7 +82,7 @@ def event_study(anchor: str = "eff_date", bench: pd.Series | None = None,
                 else:
                     abn = cb_ret
                 if pd.notna(abn) and np.isfinite(abn):
-                    # 基准在窗口起点缺数据时 abn 为 NaN：不能 append——
+                    # 基准在窗口起点缺数据时 abn 为 NaN：不能 append，
                     # 命中率把 NaN 当未命中、n 被虚增，与均值口径打架
                     per_window[(a, b)].append(float(abn))
             except Exception:  # noqa: BLE001
