@@ -218,7 +218,7 @@ final_candidates>20 但没有 ORDER_BUY：交易函数、交易时间或模拟�
 ## 2026-06-29 候选池跑通后撞到假停牌全拦
 
 ```text
-进展：候选池终于跑通——日志出现 final_candidates=310、target_count=20、TOP10/TARGET 都正确。
+进展：候选池终于跑通，日志出现 final_candidates=310、target_count=20、TOP10/TARGET 都正确。
   困扰多轮的 close 全 nan / merged_candidates=0 已解决。
 
 新症状：09:35 下单时 20 只目标券全部 SKIP_PAUSED（判为停牌）被跳过，账户仍全现金。
@@ -244,19 +244,19 @@ final_candidates>20 但没有 ORDER_BUY：交易函数、交易时间或模拟�
   "下单失败，证券(xxx)今日停牌: StockOrder..." → 0 股空单被拒（个别报"未上市或已退市"）
   结果还是全现金。
 
-根因（StockOrder 类名是铁证）：聚宽默认是股票账户，可转债打到股票账户会被当股票撮合——
+根因（StockOrder 类名是铁证）：聚宽默认是股票账户，可转债打到股票账户会被当股票撮合，
   要求 100 股整数倍（可转债真实是 10 张一手）、误报 StockOrder 停牌。我们按 10 张算出的
   40/50 张被股票规则砍成 0。而且 10万÷20只=每只5000元，连 100 张一手（约1.2万）都买不起，
-  就算改 100 整数倍也照样取整成 0——这本身就说明"被当股票"了，不是仓位问题。
+  就算改 100 整数倍也照样取整成 0，这本身就说明"被当股票"了，不是仓位问题。
   停牌依旧是假的：akshare 已证实这些券当天巨量成交。
 
 修复尝试（已证伪，保留记录）：initialize 用 set_subportfolios 配
   [SubPortfolioConfig(cash=0, type='stock'), SubPortfolioConfig(cash=本金, type='bond')]。
-  ——这一版错了：'bond' 不是聚宽合法的 SubPortfolioConfig type，set_subportfolios 抛空异常、
+  这一版错了：'bond' 不是聚宽合法的 SubPortfolioConfig type，set_subportfolios 抛空异常、
   回退单账户，日志只剩一行 "set_subportfolios skipped, fallback to single account:"（异常消息为空），
   问题原样还在。教训：又一次凭综合来源（非官方原文）下结论，没核实 type 合法值就改。
 
-正解（已核实 type 合法值）：可转债在聚宽里就用 'stock' 类型账户——它和股票一样在交易所挂牌、
+正解（已核实 type 合法值）：可转债在聚宽里就用 'stock' 类型账户，它和股票一样在交易所挂牌、
   走股票子账户结算，没有单独的可转债/bond type。合法 type 只有 stock / stock_margin /
   index_futures / futures / open_fund / bond_fund / mmf 等，bond_fund 是债券基金不是可转债。
   所以根本不需要配子账户，默认主组合（pindex=0）就是 stock 账户。已回退掉 SubPortfolioConfig，
