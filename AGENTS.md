@@ -225,8 +225,13 @@ akshare      免费，先跑通全流程
      AUTO_OPEN 与引擎 t+1 开盘同口径；t+1 纪律；幂等；停牌券跳过不硬造价）。首日实测：
      dl_dv_blend 39 单里 38 单自动入账（AUTO_OPEN 平均滑点 14.15bp、最大 117.65bp，
      周五收盘到周一开盘跳空），113644 当日停牌正确跳过、复牌自动补。
-     ★待用户跑一次★：注册计划任务（权限层拦截了代理注册，需用户本人执行一次）：
-       powershell -NoProfile -ExecutionPolicy Bypass -File platforms\windows\register_auto_fills.ps1
+     计划任务：用户已注册过第一版，但实测发现 PowerShell 建任务的隐藏默认值
+     DisallowStartIfOnBatteries=True 会让笔记本用电池时 09:35 静默不启动（任务卡 Queued）；
+     另外内联 cmd 长命令行引号太脆、ps1 无 BOM 中文乱码、bat 需 GBK+CRLF。已全部修复：
+     改走 run_auto_fills.bat 包装（GBK+CRLF、路径自算、已端到端验证日志正常落盘）、
+     ps1 加 AllowStartIfOnBatteries + BOM + 覆盖注册前先停旧实例。
+     ★待用户重跑一次★（覆盖旧任务）：
+       powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Users\21696\Desktop\convertible bond\02_strategy_repo\platforms\windows\register_auto_fills.ps1"
      之后每交易日 09:35 全自动，日志 data/paper/auto_fills.log。手工例外用 prepare_fills。
   2. 聚宽两轮实测已闭环（2026-07-06，用户两次贴回日志）：第一轮定位 StockOrder 强制
      100 整数倍 + 分钟级假停牌；第二轮天级 + 1000 万资金复测，取整问题消失（lot_size=100
