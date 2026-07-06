@@ -15,6 +15,23 @@ Important difference:
     The local repo also has a maturity>=1Y filter. This JoinQuant version does
     not add it yet. After the simulation account can build positions reliably,
     add stronger risk filters step by step.
+
+2026-07-06 SECINFO 实测结论（用户聚宽端跑短回测取回日志）：
+    1. get_security_info 返回 type='conbond'，标的识别正确，不是代码格式问题；
+       但 Security 对象没有任何交易单位属性（min_volume/lot/trade_unit/round_lot 全无），
+       10 张还是 100 股的规则藏在撮合引擎里，元数据查不到。
+    2. 撮合引擎把可转债订单包装成 StockOrder、强制"开仓数量必须是 100 的整数倍"：
+       按真实市场 10 张一手算出的 30~50 张全被砍成 0。所以 g.lot_size 改为 100
+       （聚宽回测引擎的规则），真实市场仍是 10 张一手，实盘迁移时要改回来。
+    3. 分钟级回测里可转债没有分钟行情（bond 数据库只有日线），09:35 撮合引擎拿不到
+       报价就把全部 20 只判成"今日停牌"拒单，与 akshare 核实的真实成交矛盾。
+       所以聚宽回测必须用【天级频率】。
+
+推荐回测设置（下一轮实测用）：
+    频率：天级（分钟级必然全员假停牌）
+    初始资金：>= 1,000,000（100 整数倍 + 20 只等权，每只 5% 仓位要买得起一手：
+      10 万资金每只 5 千连一手约 1.2 万都不够，100 万每只 5 万可买 3~4 手）
+    时间：2026-05-01 到 2026-06-05
 """
 
 from jqdata import *  # noqa: F401,F403
@@ -34,7 +51,6 @@ def initialize(context):
     # 可转债在聚宽里走 'stock' 类型账户（它和股票一样在交易所挂牌、走股票子账户结算，
     # 没有单独的可转债 type；之前误用 type='bond' 会让 set_subportfolios 抛异常回退）。
     # 默认主组合（pindex=0）就是 stock 账户，可转债直接打到主组合即可，无需额外配子账户。
-    # 可转债最小交易单位是 10 张一手（g.lot_size=10），不是股票的 100 股。
     g.bond_pindex = 0
 
     try:
@@ -61,7 +77,10 @@ def initialize(context):
     g.n_hold = 20
     g.buffer_mult = 2.0
     g.min_order_value = 1000.0
-    g.lot_size = 10  # 可转债二级市场最小交易单位是 10 张一手
+    # 2026-07-06 SECINFO 实测：聚宽回测撮合引擎把可转债当 StockOrder、强制 100 整数倍，
+    # 按真实市场 10 张一手下单会被引擎砍成 0。这里迁就引擎设 100；真实市场规则仍是
+    # 10 张一手，迁移到真实盘/其他平台时改回 10。
+    g.lot_size = 100
     g.diagnostic_only = False
     g.target_weights = {}
     g.candidate_prices = {}
@@ -466,6 +485,7 @@ def rebalance(context):
     # bond (early in code order) is bought before an overweight one is trimmed,
     # the buy gets cut by insufficient cash and the freed cash idles for a week.
     planned = []
+    n_tiny = 0
     for security, weight in sorted(g.target_weights.items()):
         target_value = total_value * weight
         cur_value = position_value(context, security)
@@ -484,11 +504,18 @@ def rebalance(context):
             continue
         target_shares = _round_lot(target_value / price, g.lot_size)
         if target_shares <= 0:
+            n_tiny += 1
             log.info("SKIP_TINY %s target_value=%.2f price=%.3f -> 0 lots" %
                      (security, target_value, price))
             continue
         cur_shares = current_shares(context, security)
         planned.append((security, weight, target_value, price, target_shares, cur_shares))
+
+    if n_tiny and not planned:
+        # 全部目标都被 lot 取整砍成 0：不是策略问题，是初始资金买不起一手（lot_size × 价格）。
+        # 聚宽引擎按 100 整数倍时，10 万资金 20 只等权每只 5 千连一手约 1.2 万都不够。
+        log.warn("ALL_SKIP_TINY %d 只目标全部不足一手（lot_size=%d），初始资金买不起最小交易单位，"
+                 "建议把回测初始资金提高到 1,000,000 以上再测" % (n_tiny, g.lot_size))
 
     reductions = [p for p in planned if p[4] < p[5]]
     additions = [p for p in planned if p[4] >= p[5]]

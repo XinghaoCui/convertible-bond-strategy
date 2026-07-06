@@ -300,13 +300,16 @@ stk_mom 正股动量第四腿（RP_four）：reject。OOS 夏普不升反降（-
 原因：
 
 ```text
-1. 回测引擎已做到跨进程逐位可复现，数据为真全历史口径，但年化换手 848% 意味着
-   执行成本敏感度高（主策略年化换手 852%），必须先积累真实成交与滑点证据。
+1. 回测引擎已做到跨进程逐位可复现，数据为真全历史口径，但主策略年化换手 852% 意味着
+   执行成本敏感度高，必须先积累真实成交与滑点证据。
 2. 主策略规则简单、成本韧性最好，适合做模拟盘主线。
 3. layered_vol18_floor70 在真全域口径下相对优势基本消失，候选地位待重估。
 4. 动态滑点只是成交额 proxy，不能替代真实成交记录。
-5. 聚宽外部模拟盘候选池已跑通（final_candidates=310/target_count=20），当前卡在下单环节：
-   聚宽对可转债报"开仓数量必须是100的整数倍"、疑似按股票撮合，正用 SECINFO 诊断标的识别情况。
+5. 聚宽外部模拟盘候选池已跑通（final_candidates=310/target_count=20）。2026-07-06 SECINFO
+   实测定位下单卡点：标的识别正确（type='conbond'），但回测撮合引擎按股票规则处理
+   （StockOrder 强制 100 整数倍 + 分钟级无可转债行情判假停牌）。脚本已迁就引擎调整，
+   下一轮实测用天级频率 + 100 万初始资金；若仍拒单则聚宽降级为候选池对照，
+   执行证据全部走本地手工记录（prepare_fills）。
 ```
 
 ### 多腿组合策略 RP_three（2026-06-29 新增候选）
@@ -384,7 +387,7 @@ platforms/joinquant/baseline_buffer_v5.py    历史调试版
 platforms/joinquant/README.md                聚宽接入说明
 ```
 
-聚宽当前只用于验证云端定时、可转债候选池、订单和持仓观察，不替代本地研究结果。现在只维护 `platforms/joinquant/baseline_buffer.py` 一个主脚本；v3/v4/v5 只作为历史调试记录。候选池已跑通（`CONVERT_TABLE`、`CANDIDATE_BUILD final_candidates=310`、`TARGET_READY target_count=20`、`ORDER_BUY` 都已出现）；当前卡在下单：聚宽对可转债报“开仓数量必须是100的整数倍”、疑似按股票撮合，已在 `prepare_targets` 加 `SECINFO`（`get_security_info`）诊断标的 type 和交易单位，待用户聚宽端实测后对症修下单取整。详细排错链见 `platforms/joinquant/README.md`。
+聚宽当前只用于验证云端定时、可转债候选池、订单和持仓观察，不替代本地研究结果。现在只维护 `platforms/joinquant/baseline_buffer.py` 一个主脚本；v3/v4/v5 只作为历史调试记录。候选池已跑通（`CONVERT_TABLE`、`CANDIDATE_BUILD final_candidates=310`、`TARGET_READY target_count=20`、`ORDER_BUY` 都已出现）。2026-07-06 SECINFO 实测把下单卡点定位到聚宽引擎侧：标的识别正确（type='conbond'）但撮合按股票规则（StockOrder 强制 100 整数倍），且分钟级回测没有可转债分钟行情、目标券全被判假停牌。脚本已迁就引擎把 lot_size 改 100，下一轮实测改用天级频率 + 100 万初始资金；若仍拒单则聚宽降级为候选池对照。详细排错链与实测日志结论见 `platforms/joinquant/README.md`。
 
 ## 文档索引
 
