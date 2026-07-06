@@ -16,22 +16,21 @@ Important difference:
     not add it yet. After the simulation account can build positions reliably,
     add stronger risk filters step by step.
 
-2026-07-06 SECINFO 实测结论（用户聚宽端跑短回测取回日志）：
-    1. get_security_info 返回 type='conbond'，标的识别正确，不是代码格式问题；
-       但 Security 对象没有任何交易单位属性（min_volume/lot/trade_unit/round_lot 全无），
-       10 张还是 100 股的规则藏在撮合引擎里，元数据查不到。
-    2. 撮合引擎把可转债订单包装成 StockOrder、强制"开仓数量必须是 100 的整数倍"：
-       按真实市场 10 张一手算出的 30~50 张全被砍成 0。所以 g.lot_size 改为 100
-       （聚宽回测引擎的规则），真实市场仍是 10 张一手，实盘迁移时要改回来。
-    3. 分钟级回测里可转债没有分钟行情（bond 数据库只有日线），09:35 撮合引擎拿不到
-       报价就把全部 20 只判成"今日停牌"拒单，与 akshare 核实的真实成交矛盾。
-       所以聚宽回测必须用【天级频率】。
-
-推荐回测设置（下一轮实测用）：
-    频率：天级（分钟级必然全员假停牌）
-    初始资金：>= 1,000,000（100 整数倍 + 20 只等权，每只 5% 仓位要买得起一手：
-      10 万资金每只 5 千连一手约 1.2 万都不够，100 万每只 5 万可买 3~4 手）
-    时间：2026-05-01 到 2026-06-05
+2026-07-06 两轮实测最终结论：聚宽回测不支持可转债成交，本脚本降级为候选池对照。
+    第一轮（分钟级、10 万资金）：SECINFO 证实 type='conbond' 识别正确、Security 无
+      交易单位属性；下单被包装成 StockOrder 强制 100 整数倍（10 张一手的张数全砍成 0）；
+      20 只全报"今日停牌"（akshare 核实当天巨量成交）。
+    第二轮（天级、1000 万资金）：取整问题消失（4000~5300 张、100 整数倍全被接受），
+      但 20 只依然全部"今日停牌"拒单。"天级绕开假停牌"假设证伪。
+    证据链闭合：结合 2026-06-10 的旧发现（get_price 对可转债返回全 NaN，被迫改用
+      bond 研究库取价），聚宽撮合引擎的行情库里没有可转债数据，研究库
+      CONBOND_DAILY_PRICE 有数据但引擎不读它，引擎拿不到报价就把一切可转债判停牌，
+      与频率无关。这不是本方代码问题，是平台能力边界。
+    处置（按 2026-07-06 预先写死的决策规则）：g.diagnostic_only 默认 True，
+      本脚本只跑 09:05 候选池与目标生成（与本地信号交叉对照），不再发注定失败的订单；
+      执行证据全部走本地手工记录（src/paper_trading/prepare_fills，见
+      docs/paper_trading.md）。若将来要试聚宽模拟交易（实时行情、与回测不同数据路径），
+      把 diagnostic_only 改回 False 一试即可，预期不高。
 """
 
 from jqdata import *  # noqa: F401,F403
@@ -81,7 +80,10 @@ def initialize(context):
     # 按真实市场 10 张一手下单会被引擎砍成 0。这里迁就引擎设 100；真实市场规则仍是
     # 10 张一手，迁移到真实盘/其他平台时改回 10。
     g.lot_size = 100
-    g.diagnostic_only = False
+    # 2026-07-06 起默认只做诊断：两轮实测（分钟级+天级）证实聚宽回测引擎无可转债行情、
+    # 一切可转债订单被判"今日停牌"拒单，发单只会刷屏失败日志。候选池/TOP10/TARGET 日志
+    # 照常输出，用于和本地信号交叉对照。要试模拟交易实时路径时改回 False。
+    g.diagnostic_only = True
     g.target_weights = {}
     g.candidate_prices = {}
     g.should_trade = False
