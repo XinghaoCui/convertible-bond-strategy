@@ -113,6 +113,18 @@ class TestBuildFills(unittest.TestCase):
         self.assertEqual(missing, ["999999"])
 
 
+    def test_skips_rows_without_planned_price(self):
+        pending = _pending([
+            {"order_id": "a", "signal_date": "2026-07-03", "strategy": "baseline_buffer",
+             "bond_code": "113644", "action": "SELL", "planned_price": "",
+             "planned_amount": 5000.0},
+        ])
+        quotes = {"113644": {"buy": 147.2, "sell": 147.3, "trade": 147.25,
+                             "open": 147.1, "ticktime": "09:35:03"}}
+        fills, missing = auto_fills._build_fills(
+            pending, quotes, mode="SPOT", today=dt.date(2026, 7, 7))
+        self.assertTrue(fills.empty)
+        self.assertEqual(missing, ["113644"])
 class TestCommitFillsDataFrame(unittest.TestCase):
     def test_commit_accepts_dataframe(self):
         from src.paper_trading import prepare_fills

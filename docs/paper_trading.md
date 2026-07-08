@@ -215,6 +215,7 @@ data/paper/weekly/YYYY-MM-DD_YYYY-MM-DD/weekly_report.md
 data/paper/weekly/YYYY-MM-DD_YYYY-MM-DD/weekly_turnover.png
 data/paper/weekly/YYYY-MM-DD_YYYY-MM-DD/weekly_trade_amount.png
 data/paper/weekly/YYYY-MM-DD_YYYY-MM-DD/weekly_order_status.png
+data/paper/weekly/YYYY-MM-DD_YYYY-MM-DD/weekly_slippage.png
 reports/paper_weekly_YYYY-MM-DD_YYYY-MM-DD.md
 ```
 
@@ -252,20 +253,19 @@ python -m src.paper_trading.review_daily --date 2026-06-03 --strategy layered_vo
 
 ## 当前开跑记录
 
-2026-06-09 已执行数据更新、报告重跑与模拟盘日报/周报：
+2026-07-08 状态：执行证据期已经开始，不再停留在“纸面流程能不能跑通”。
 
 ```text
-fetch_cb_list：横截面更新到 2026-06-09，全域 1019 只，可交易口径 337 只
-fetch_daily/build_panel/build_double_low：转债日线最新仍为 2026-06-03，正股日线到 2026-06-08
-历史双低面板：323 只 / 260357 行，覆盖当前可交易口径 95.85%
-baseline_buffer：2026-06-03 信号，首日纸面买入 20 只，目标仓位 100%
-layered_vol18_floor70：2026-06-03 信号，首日纸面买入 21 只，目标仓位 100%
-positions.csv 已同时保留两套策略持仓
-run_daily：已用 --assume-paper-filled --update-positions 重跑两套策略日报
-weekly_report：已生成 2026-05-28 至 2026-06-03 周报
+自动任务：CB_AutoFills 和 CB_EveningLoop 已注册，最近运行结果均为 0。
+数据与信号：晚间闭环已把数据、真全历史双低面板、四套策略日报和仪表盘推进到 2026-07-07。
+持仓：positions.csv 当前保留四套策略，baseline 20 只，layered 20 只，rp_three 50 只，dl_dv_blend 39 只。
+成交台账：trades.csv 已有 81 笔 FILLED，2026-07-06 为 38 笔，2026-07-07 为 36 笔，2026-07-08 为 7 笔。
+第一份周报：data/paper/weekly/2026-07-01_2026-07-07/weekly_report.md，镜像到 reports/paper_weekly_2026-07-01_2026-07-07.md。
+历史修补：2026-07-06 信号里的 113644 艾迪转债四笔卖出曾缺 planned_price，已按 2026-07-03 最近有效面板价 147.219 补齐。
+仍需盯：2026-07-03 layered 和 rp_three 是历史 REVIEW_ONLY 缺口；2026-07-07 rp_three 仍有 1 笔 128108 待处理。
 ```
 
-注意：由于数据源没有给到 2026-06-09 转债日线，当前信号日仍是 2026-06-03。后续每天先更新数据，若信号日推进，再生成新订单并复盘。
+旧的 2026-06-09 开跑记录保留在 Git 历史里。现在日常只看最新信号日、自动任务日志、周报和成交台账完整性。
 
 ## 输出目录
 
@@ -462,6 +462,13 @@ py -3.14 -B -m src.paper_trading.prepare_fills --commit
 
 它把你填了成交价（或标了 SKIPPED 等未成交状态）的行并进 `data/paper/trades.csv`，按 order_id 去重替换，走临时文件原子写。只填了一半、还是 PLANNED 又没填价的行不会被并入，留着下次继续填。
 
+### 计划价不能为空
+
+滑点是用计划价和实际价相减算出来的。计划价为空时，哪怕 auto_fills 抓到了实际盘口价，也不能判断这笔交易是好还是坏。
+
+2026-07-08 修过一次这类问题：113644 艾迪转债在 2026-07-06 信号日没有当日面板行，旧持仓卖出订单的 planned_price 为空。现在 `generate_signals._latest_panel` 会给订单描述取“不晚于信号日的最近一条面板记录”，候选排序仍用信号日数据，但卖出旧持仓能拿到计划价。`auto_fills` 也加了防线：如果待成交行没有正的 planned_price，就跳过并报警，不写入 FILLED。
+
+遇到类似情况，先不要硬填实际价。先查订单模板的 planned_price 是否缺失，再决定是补最近有效面板价，还是把该单标为 SKIPPED。
 ### 跑复盘和周报看滑点分布
 
 成交价并进 `trades.csv` 后，跑不带 `--assume-paper-filled` 的复盘：

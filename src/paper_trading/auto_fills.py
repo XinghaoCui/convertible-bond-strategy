@@ -91,6 +91,9 @@ def _build_fills(pending: pd.DataFrame, quotes: dict[str, dict], mode: str,
         if price is None:
             missing.append(code)
             continue
+        if _to_pos_float(r.get("planned_price")) is None:
+            missing.append(code)
+            continue
         row = {c: r.get(c, "") for c in TRADE_COLUMNS}
         row.update({
             "execution_date": today.isoformat(),

@@ -327,5 +327,38 @@ class OrdersEmptyFrameTest(unittest.TestCase):
         self.assertIn("action", out.columns)
 
 
+class PaperLatestPanelFallbackTest(unittest.TestCase):
+    def test_latest_panel_keeps_last_known_row_for_missing_holding(self):
+        from src.paper_trading import generate_signals
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            daily = base / "daily"
+            daily.mkdir()
+            pd.DataFrame([
+                {"date": "2026-07-03", "bond_code": "113644", "bond_price": 147.219,
+                 "premium_em_pct": -2.1, "conv_value_em": 150.4, "bond_floor": 100.4},
+                {"date": "2026-07-06", "bond_code": "110001", "bond_price": 101.0,
+                 "premium_em_pct": 10.0, "conv_value_em": 92.0, "bond_floor": 99.0},
+            ]).to_csv(daily / "double_low_panel.csv", index=False, encoding="utf-8-sig")
+
+            with mock.patch.object(generate_signals, "DATA_DIR", base):
+                panel = generate_signals._latest_panel(pd.Timestamp("2026-07-06"))
+
+        self.assertIn("113644", panel.index)
+        self.assertAlmostEqual(float(panel.loc["113644", "bond_price"]), 147.219)
+
+
+class OrdersMissingSignalDayPriceFallbackTest(unittest.TestCase):
+    def test_sell_order_uses_fallback_panel_price(self):
+        from src.paper_trading.generate_signals import _orders
+
+        panel = pd.DataFrame([
+            {"bond_code": "113644", "bond_price": 147.219},
+        ]).set_index("bond_code")
+        out = _orders(pd.Series(dtype=float), pd.Series({"113644": 0.05}), panel,
+                      100000.0, "baseline_buffer", pd.Timestamp("2026-07-06"))
+        self.assertEqual(out.iloc[0]["action"], "SELL")
+        self.assertAlmostEqual(float(out.iloc[0]["planned_price"]), 147.219)
 if __name__ == "__main__":
     unittest.main()

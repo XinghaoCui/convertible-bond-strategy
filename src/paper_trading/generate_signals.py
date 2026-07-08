@@ -248,7 +248,14 @@ def _rp_three_signal_date(premium_wide: pd.DataFrame, prefer: pd.Timestamp) -> p
 
 def _latest_panel(signal_date: pd.Timestamp) -> pd.DataFrame:
     panel = pd.read_csv(DATA_DIR / "daily" / "double_low_panel.csv", dtype={"bond_code": str}, parse_dates=["date"])
-    day = panel[panel["date"] == signal_date].copy()
+    # Orders may include old holdings that are missing on the signal date, for example
+    # a suspended or temporarily absent bond being sold out. Keep the signal date as
+    # the ranking source, but describe orders with the latest known row up to that day
+    # so planned_price is still available for slippage accounting.
+    day = (panel[panel["date"] <= signal_date]
+           .sort_values(["bond_code", "date"])
+           .drop_duplicates("bond_code", keep="last")
+           .copy())
     uni_path = DATA_DIR / "cb_universe" / "cb_universe_latest.csv"
     if uni_path.exists():
         uni = pd.read_csv(uni_path, dtype={"bond_code": str, "stock_code": str})
