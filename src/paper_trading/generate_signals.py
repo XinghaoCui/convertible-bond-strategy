@@ -58,8 +58,12 @@ def _should_skip_existing(out_dir: Path, regenerate: bool) -> bool:
 
 
 def _existing_paths(out_dir: Path) -> dict[str, Path]:
-    return {"orders": out_dir / "orders.csv", "candidates": out_dir / "candidates.csv",
-            "trades_template": out_dir / "trades_template.csv", "summary": out_dir / "summary.md"}
+    paths = {"orders": out_dir / "orders.csv", "candidates": out_dir / "candidates.csv",
+             "trades_template": out_dir / "trades_template.csv", "summary": out_dir / "summary.md"}
+    realistic = out_dir / "orders_realistic.csv"
+    if realistic.exists():
+        paths["orders_realistic"] = realistic
+    return paths
 
 
 def run(strategy: str = "baseline_buffer", capital: float = 100_000.0, date: str | None = None,
@@ -80,6 +84,14 @@ def run(strategy: str = "baseline_buffer", capital: float = 100_000.0, date: str
         return _existing_paths(early_dir)
     panel = _latest_panel(signal_date)
     current = pd.Series(dtype=float) if fresh_start else _load_positions(strategy)
+    if not fresh_start:
+        try:
+            from src.paper_trading import realistic_account
+
+            if realistic_account.is_initialized():
+                current = realistic_account.current_weights(strategy)
+        except Exception as exc:  # noqa: BLE001 - legacy position journal remains fallback
+            print(f"[paper] 现实账户持仓读取失败，退回旧权重持仓：{exc!r}")
 
     if strategy == "baseline_buffer":
         # 主策略 2026-07-05 起纳入正股质量筛（<2元剔除），选券口径与仪表盘回测一致
@@ -170,12 +182,32 @@ def run(strategy: str = "baseline_buffer", capital: float = 100_000.0, date: str
     trade_template.to_csv(trades_template_path, index=False, encoding="utf-8-sig")
     charts = _plot_signal(out_dir, strategy, orders, candidates)
     _write_summary(md_path, strategy, strategy_note, signal_date, cash_weight, orders, candidates, charts)
+
+    # The executable sidecar freezes the same signal into whole-lot orders against
+    # actual account cash and shares. Legacy weight journals remain untouched.
+    realistic_orders_path = out_dir / "orders_realistic.csv"
+    try:
+        from src.paper_trading import realistic_account
+
+        if realistic_account.is_initialized():
+            prices = pd.to_numeric(panel["bond_price"], errors="coerce").dropna().to_dict()
+            names = panel.get("bond_name", pd.Series(index=panel.index, dtype=object)).fillna("").to_dict()
+            realistic_orders = realistic_account.stage_orders(
+                strategy, signal_date.date().isoformat(), target, prices, names,
+            )
+            realistic_orders.to_csv(realistic_orders_path, index=False, encoding="utf-8-sig")
+    except Exception as exc:  # noqa: BLE001 - legacy signal output must still survive
+        print(f"[paper] 可执行账户订单生成失败，旧权重订单已保留：{exc!r}")
+
     print(f"[paper] strategy={strategy} signal_date={signal_date.date()}")
     print(f"[paper] orders: {orders_path}")
     print(f"[paper] candidates: {candidates_path}")
     print(f"[paper] trades template: {trades_template_path}")
-    return {"orders": orders_path, "candidates": candidates_path,
-            "trades_template": trades_template_path, "summary": md_path}
+    result = {"orders": orders_path, "candidates": candidates_path,
+              "trades_template": trades_template_path, "summary": md_path}
+    if realistic_orders_path.exists():
+        result["orders_realistic"] = realistic_orders_path
+    return result
 
 
 def _ensure_journals() -> None:

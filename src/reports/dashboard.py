@@ -177,7 +177,8 @@ def collect_paper() -> dict:
         return {}
     latest = day_dirs[-1]
     signal_date = os.path.basename(latest)
-    out: dict = {"signal_date": signal_date, "holdings": {}, "nav": {}, "periods": {}}
+    out: dict = {"signal_date": signal_date, "holdings": {}, "nav": {}, "periods": {},
+                 "actual_accounts": {}, "actual_holdings": {}, "actual_nav": {}}
     try:
         from src.paper_trading import pnl
     except ImportError:
@@ -204,9 +205,20 @@ def collect_paper() -> dict:
             periods = pnl.holding_period_pnl(strat)
             if periods:
                 out["periods"][strat] = periods
-    # periods 也算有效数据：只有口径 A 区间盈亏时（持仓/净值暂缺）也要显示，
-    # 不能整块退化成"暂无数据"
-    return out if (out["holdings"] or out["nav"] or out["periods"]) else {}
+    try:
+        from src.paper_trading import realistic_account
+
+        actual = realistic_account.account_summary()
+        out["actual_accounts"] = actual.get("accounts", {})
+        out["actual_holdings"] = actual.get("holdings", {})
+        out["actual_nav"] = actual.get("nav", {})
+    except Exception as exc:  # noqa: BLE001 - legacy estimates remain visible
+        print(f"[dashboard] 现实纸面账户读取失败，保留旧估算：{exc!r}")
+
+    # Actual account data is preferred. Legacy target-weight estimates remain as an
+    # explicitly labelled comparison and preserve the pre-migration audit history.
+    useful = (out["actual_accounts"] or out["holdings"] or out["nav"] or out["periods"])
+    return out if useful else {}
 
 
 # ---------------------------------------------------------------------------
@@ -293,9 +305,36 @@ def _paper_nav_figure(nav_by_strat: dict) -> go.Figure:
     for strat, nav in nav_by_strat.items():
         base = nav / nav.iloc[0]
         fig.add_trace(go.Scatter(x=base.index, y=base.values, name=strat, mode="lines"))
-    fig.update_layout(title="Paper NAV (mark-to-market, not real fills)",
+    fig.update_layout(title="Legacy Target-Weight NAV (estimate, not executable fills)",
                       xaxis_title="Date", yaxis_title="NAV (start=1.0)",
                       hovermode="x unified")
+    return fig
+
+
+def _actual_paper_nav_figure(nav_by_strat: dict) -> go.Figure:
+    """Executable account NAV from actual shares, cash, fees and constrained fills."""
+    fig = go.Figure()
+    for strat, nav in nav_by_strat.items():
+        base = nav / nav.iloc[0]
+        fig.add_trace(go.Scatter(x=base.index, y=base.values, name=strat,
+                                 mode="lines+markers"))
+    fig.update_layout(title="Executable Paper Account NAV (post-migration actual ledger)",
+                      xaxis_title="Date", yaxis_title="NAV (start=1.0)",
+                      hovermode="x unified")
+    return fig
+
+
+def _actual_holdings_figure(strat: str, held: pd.DataFrame) -> go.Figure:
+    names = held["bond_name"].fillna("").astype(str) if "bond_name" in held.columns else ""
+    labels = held["bond_code"].astype(str) + " " + names
+    weights = pd.to_numeric(held["current_weight"], errors="coerce") * 100
+    shares = pd.to_numeric(held["shares"], errors="coerce")
+    fig = go.Figure(go.Bar(
+        x=labels, y=weights, customdata=shares,
+        marker_color="#0f766e",
+        hovertemplate="%{x}<br>实际权重 %{y:.2f}%<br>持有 %{customdata:.0f} 张<extra></extra>"))
+    fig.update_layout(title=f"{strat} Executable Holdings",
+                      xaxis_title="转债", yaxis_title="实际权重 %")
     return fig
 
 
@@ -363,18 +402,36 @@ def _optimization_section_html(optimization: list | None) -> str:
 def _paper_section_html(paper: dict | None) -> str:
     if not paper:
         return _placeholder("模拟盘数据不可用（data/paper 下无信号产物）")
-    parts = [f'<div class="cards">最新信号日：{paper.get("signal_date", "?")} '
-             f'｜ P&L 为纸面盯市估算，非真实成交（paper mark-to-market, not real fills）</div>']
+    parts = [f'<div class="cards">最新信号日：{paper.get("signal_date", "?")} ｜ '
+             '优先展示可执行账户；旧权重净值仅保留为迁移前审计参照</div>']
+
+    accounts = paper.get("actual_accounts", {})
+    if accounts:
+        account_text = []
+        for strat, item in accounts.items():
+            account_text.append(
+                f'{strat}: 资产 {item["nav"]:,.2f} 元 ｜ 现金 {item["cash"]:,.2f} 元 '
+                f'({item["cash_pct"]:.2f}%)'
+            )
+        parts.append('<div class="cards">可执行纸面账户（真实张数/现金/费用）：<br>'
+                     + '<br>'.join(account_text) + '</div>')
+    actual_nav = paper.get("actual_nav", {})
+    if actual_nav:
+        parts.append(_fig_div(_actual_paper_nav_figure(actual_nav)))
+    for strat, held in paper.get("actual_holdings", {}).items():
+        parts.append(_fig_div(_actual_holdings_figure(strat, held)))
+
     nav_by_strat = paper.get("nav", {})
     if nav_by_strat:
+        parts.append('<div class="meta">以下为旧目标权重连续盯市估算，不代表整手、现金约束或真实成交。</div>')
         parts.append(_fig_div(_paper_nav_figure(nav_by_strat)))
     periods_by_strat = paper.get("periods", {})
     if periods_by_strat:
         parts.append(_fig_div(_period_pnl_figure(periods_by_strat)))
-    for strat, held in paper.get("holdings", {}).items():
-        parts.append(_fig_div(_holdings_figure(strat, held)))
+    if not paper.get("actual_holdings"):
+        for strat, held in paper.get("holdings", {}).items():
+            parts.append(_fig_div(_holdings_figure(strat, held)))
     return "\n".join(parts)
-
 
 # ---------------------------------------------------------------------------
 # 单页组装与入口

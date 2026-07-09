@@ -114,7 +114,7 @@ def _fetch_quotes() -> dict[str, dict]:
     out: dict[str, dict] = {}
     for _, r in df.iterrows():
         code = normalize_bond_code(r.get("code", r.get("symbol", "")))
-        out[code] = {k: r.get(k) for k in ("buy", "sell", "trade", "open", "ticktime")}
+        out[code] = {k: r.get(k) for k in ("buy", "sell", "trade", "open", "volume", "ticktime")}
     return out
 
 
@@ -156,9 +156,20 @@ def run(dry_run: bool = False, now: dt.datetime | None = None) -> dict:
 
     pending = gather_pending()
     todo = _executable(pending, today)
-    if todo.empty:
-        print("[auto_fills] 没有可执行的待成交单（未到 t+1 或全部已记录），退出")
-        return {"committed": 0, "reason": "no_pending"}
+    realistic = None
+    real_todo = pd.DataFrame()
+    try:
+        from src.paper_trading import realistic_account as realistic
+
+        if realistic.is_initialized():
+            real_todo = realistic.pending_orders(today)
+    except Exception as exc:  # noqa: BLE001 - legacy evidence journal remains available
+        print(f"[auto_fills] 现实账户读取失败，继续旧台账：{exc!r}")
+        realistic = None
+
+    if todo.empty and real_todo.empty:
+        print("[auto_fills] 没有可执行的待成交单（未到下一交易日或全部已记录），退出")
+        return {"committed": 0, "realistic": {"fills": 0}, "reason": "no_pending"}
 
     calendar = _load_calendar()
     if calendar is None:
@@ -173,31 +184,40 @@ def run(dry_run: bool = False, now: dt.datetime | None = None) -> dict:
         return {"committed": 0, "reason": "before_open"}
 
     quotes = _fetch_quotes()
-    fills, missing = _build_fills(todo, quotes, mode, today)
+    fills, missing = _build_fills(todo, quotes, mode, today) if not todo.empty else (
+        pd.DataFrame(columns=TRADE_COLUMNS), []
+    )
     if missing:
         print(f"[auto_fills] 警告：{len(missing)} 只券无可用报价被跳过（留待下次或手工补）：{missing}")
-    if fills.empty:
-        print("[auto_fills] 没有可入账的成交行，退出")
-        return {"committed": 0, "reason": "no_quotes"}
 
-    slip = (pd.to_numeric(fills["actual_price"]) - pd.to_numeric(fills["planned_price"])
-            ) / pd.to_numeric(fills["planned_price"]) * 10000
-    sign = fills["action"].astype(str).str.upper().map({"SELL": -1}).fillna(1)
-    adverse = (slip * sign).round(1)
-    print(f"[auto_fills] 模式={mode} 待记 {len(fills)} 笔，不利滑点中位 {adverse.median():.1f}bp / "
-          f"均值 {adverse.mean():.1f}bp（按 {'盘口' if mode == 'SPOT' else '今开'} 口径）")
+    if not fills.empty:
+        slip = (pd.to_numeric(fills["actual_price"]) - pd.to_numeric(fills["planned_price"])
+                ) / pd.to_numeric(fills["planned_price"]) * 10000
+        sign = fills["action"].astype(str).str.upper().map({"SELL": -1}).fillna(1)
+        adverse = (slip * sign).round(1)
+        print(f"[auto_fills] 模式={mode} 旧台账待记 {len(fills)} 笔，不利滑点中位 "
+              f"{adverse.median():.1f}bp / 均值 {adverse.mean():.1f}bp")
 
     if dry_run:
-        cols = ["order_id", "action", "planned_price", "actual_price", "notes"]
-        print(fills[cols].to_string(index=False))
-        print("[auto_fills] --dry-run：未写入台账")
-        return {"committed": 0, "reason": "dry_run", "would_commit": len(fills)}
+        if not fills.empty:
+            cols = ["order_id", "action", "planned_price", "actual_price", "notes"]
+            print(fills[cols].to_string(index=False))
+        print(f"[auto_fills] --dry-run：旧台账 {len(fills)} 笔，现实账户 {len(real_todo)} 笔，均未写入")
+        return {"committed": 0, "reason": "dry_run", "would_commit": len(fills),
+                "would_execute_realistic": len(real_todo)}
 
-    n = commit_fills(fills, trades_path=TRADES_PATH)
-    print(f"[auto_fills] 已并入 {TRADES_PATH}：{n} 行。"
-          f"跑 review_daily（不带 --assume-paper-filled）或 weekly_report 看滑点分布。")
-    return {"committed": n, "mode": mode, "missing": missing}
-
+    committed = commit_fills(fills, trades_path=TRADES_PATH) if not fills.empty else 0
+    real_result = {"fills": 0, "remaining": len(real_todo), "failed": 0}
+    if realistic is not None and not real_todo.empty:
+        real_result = realistic.execute_pending(quotes, mode, today)
+        print(f"[auto_fills] 现实账户成交 {real_result['fills']} 笔，"
+              f"待重试 {real_result['remaining']} 笔，失败 {real_result['failed']} 笔")
+    if committed:
+        print(f"[auto_fills] 旧证据台账已并入 {TRADES_PATH}：{committed} 行")
+    if not committed and not real_result.get("fills"):
+        print("[auto_fills] 本次没有可成交订单；原因已保留在现实账户待成交台账")
+    return {"committed": committed, "mode": mode, "missing": missing,
+            "realistic": real_result}
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="交易日自动记录纸面盘成交价（真实盘口/今开）")

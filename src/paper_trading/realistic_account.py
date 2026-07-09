@@ -1,0 +1,559 @@
+"""可执行纸面账户：真实张数、现金、部分成交与重试。
+
+这是旧 positions/trades 权重台账的旁路升级。旧文件保持不变，新账本从迁移日开始，
+避免把历史目标权重伪装成真实成交账户。
+"""
+from __future__ import annotations
+
+import datetime as dt
+import uuid
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from src.config import DATA_DIR
+
+PAPER_DIR = DATA_DIR / "paper"
+ACCOUNTS_PATH = PAPER_DIR / "accounts_realistic.csv"
+POSITIONS_PATH = PAPER_DIR / "positions_realistic.csv"
+PENDING_PATH = PAPER_DIR / "pending_realistic.csv"
+FILLS_PATH = PAPER_DIR / "fills_realistic.csv"
+NAV_PATH = PAPER_DIR / "nav_realistic.csv"
+ACTIONS_PATH = PAPER_DIR / "corporate_actions_realistic.csv"
+LEGACY_POSITIONS_PATH = PAPER_DIR / "positions.csv"
+
+CAPITAL = 100_000.0
+LOT = 10
+FEE_RATE = 0.00026
+OPEN_SLIPPAGE_BPS = 12.0
+VOLUME_CAP_PCT = 0.01
+MAX_ATTEMPTS = 2
+
+ACCOUNT_COLUMNS = ["strategy", "cash", "initial_capital", "updated_at", "source"]
+POSITION_COLUMNS = [
+    "strategy", "bond_code", "bond_name", "shares", "last_price", "market_value",
+    "current_weight", "target_weight", "updated_at",
+]
+PENDING_COLUMNS = [
+    "order_id", "signal_date", "strategy", "bond_code", "bond_name", "action",
+    "planned_price", "current_shares", "target_shares", "target_weight", "planned_shares",
+    "remaining_shares", "attempts", "last_attempt_date", "status", "last_reason",
+    "created_at", "updated_at",
+]
+FILL_COLUMNS = [
+    "fill_id", "order_id", "signal_date", "execution_date", "strategy", "bond_code",
+    "bond_name", "action", "price", "shares", "gross_amount", "fee", "price_source",
+    "status", "reason", "notes",
+]
+NAV_COLUMNS = ["date", "strategy", "nav", "cash", "market_value", "source"]
+ACTION_COLUMNS = [
+    "event_id", "date", "strategy", "bond_code", "event_type", "cash_per_share",
+    "status", "notes", "applied_at",
+]
+
+
+def _read(path: Path, columns: list[str]) -> pd.DataFrame:
+    if not path.exists():
+        return pd.DataFrame(columns=columns)
+    text_names = {
+        "strategy", "bond_code", "bond_name", "order_id", "fill_id", "event_id", "signal_date",
+        "execution_date", "action", "last_attempt_date", "status", "last_reason",
+        "created_at", "updated_at", "applied_at", "price_source", "reason", "notes",
+        "source", "date", "event_type",
+    }
+    text_columns = [column for column in columns if column in text_names]
+    frame = pd.read_csv(path, dtype={column: str for column in text_columns}).reindex(columns=columns)
+    for column in text_columns:
+        frame[column] = frame[column].fillna("")
+    return frame
+
+
+def _write(path: Path, frame: pd.DataFrame, columns: list[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    frame.reindex(columns=columns).to_csv(tmp, index=False, encoding="utf-8-sig")
+    tmp.replace(path)
+
+
+def _floor_lot(value: float) -> int:
+    return int(np.floor(max(float(value), 0.0) / LOT) * LOT)
+
+
+def is_initialized() -> bool:
+    return ACCOUNTS_PATH.exists() and POSITIONS_PATH.exists()
+
+
+def migrate_from_legacy(capital: float = CAPITAL, overwrite: bool = False,
+                        as_of: str | None = None) -> dict:
+    """把旧权重持仓按最后价格离散成真实张数，剩余作为现金。
+
+    这是迁移快照，不追认历史真实成交。默认已有新账本时拒绝覆盖。
+    """
+    if is_initialized() and not overwrite:
+        return {"migrated": False, "reason": "already_initialized"}
+    legacy = pd.read_csv(LEGACY_POSITIONS_PATH, dtype={"bond_code": str})
+    day = as_of or dt.date.today().isoformat()
+    name_map: dict[str, str] = {}
+    universe_path = DATA_DIR / "cb_universe" / "cb_universe_latest.csv"
+    if universe_path.exists():
+        universe = pd.read_csv(universe_path, dtype={"bond_code": str})
+        if {"bond_code", "bond_name"}.issubset(universe.columns):
+            name_map = dict(zip(universe["bond_code"].astype(str).str.zfill(6),
+                                universe["bond_name"].fillna("").astype(str)))
+    accounts, positions = [], []
+    for strategy, group in legacy.groupby("strategy"):
+        spent = 0.0
+        rows = []
+        for _, row in group.iterrows():
+            price = pd.to_numeric(row.get("last_price"), errors="coerce")
+            weight = pd.to_numeric(row.get("current_weight"), errors="coerce")
+            if pd.isna(price) or price <= 0 or pd.isna(weight) or weight <= 0:
+                continue
+            shares = _floor_lot(capital * float(weight) / float(price))
+            if shares <= 0:
+                continue
+            value = shares * float(price)
+            spent += value
+            rows.append({
+                "strategy": strategy, "bond_code": str(row["bond_code"]).zfill(6),
+                "bond_name": name_map.get(str(row["bond_code"]).zfill(6), ""),
+                "shares": shares, "last_price": float(price),
+                "market_value": value, "current_weight": value / capital,
+                "target_weight": float(row.get("target_weight", weight)),
+                "updated_at": day,
+            })
+        cash = max(capital - spent, 0.0)
+        accounts.append({
+            "strategy": strategy, "cash": cash, "initial_capital": capital,
+            "updated_at": day, "source": "MIGRATED_WEIGHT_SNAPSHOT",
+        })
+        positions.extend(rows)
+    _write(ACCOUNTS_PATH, pd.DataFrame(accounts), ACCOUNT_COLUMNS)
+    _write(POSITIONS_PATH, pd.DataFrame(positions), POSITION_COLUMNS)
+    _write(PENDING_PATH, pd.DataFrame(columns=PENDING_COLUMNS), PENDING_COLUMNS)
+    _write(FILLS_PATH, pd.DataFrame(columns=FILL_COLUMNS), FILL_COLUMNS)
+    _write(NAV_PATH, pd.DataFrame(columns=NAV_COLUMNS), NAV_COLUMNS)
+    _write(ACTIONS_PATH, pd.DataFrame(columns=ACTION_COLUMNS), ACTION_COLUMNS)
+    snapshot_nav(day, source="MIGRATED_WEIGHT_SNAPSHOT")
+    return {"migrated": True, "strategies": len(accounts), "positions": len(positions)}
+
+
+def _strategy_state(strategy: str) -> tuple[pd.Series, pd.DataFrame]:
+    accounts = _read(ACCOUNTS_PATH, ACCOUNT_COLUMNS)
+    positions = _read(POSITIONS_PATH, POSITION_COLUMNS)
+    account = accounts[accounts["strategy"] == strategy]
+    if account.empty:
+        raise ValueError(f"现实纸面账户未初始化：{strategy}")
+    return account.iloc[0].copy(), positions[positions["strategy"] == strategy].copy()
+
+
+def stage_orders(strategy: str, signal_date: str, target: pd.Series,
+                 price_map: dict[str, float], name_map: dict[str, str] | None = None) -> pd.DataFrame:
+    """冻结目标并生成整手订单，旧未完成指令由新信号覆盖。"""
+    if not is_initialized():
+        return pd.DataFrame(columns=PENDING_COLUMNS)
+    account, positions = _strategy_state(strategy)
+    cash = float(account["cash"])
+    pos = positions.set_index("bond_code") if len(positions) else pd.DataFrame()
+    current_value = 0.0
+    for code, row in positions.iterrows():
+        px = float(price_map.get(str(row["bond_code"]), row["last_price"]))
+        current_value += float(row["shares"]) * px
+    nav = cash + current_value
+    codes = sorted(set(map(str, target.index)) | set(positions["bond_code"].astype(str)))
+    now = dt.datetime.now().isoformat(timespec="seconds")
+    rows = []
+    for code in codes:
+        price = float(price_map.get(code, np.nan))
+        if not np.isfinite(price) or price <= 0:
+            continue
+        current_shares = int(float(pos.loc[code, "shares"])) if code in pos.index else 0
+        target_weight = float(target.get(code, 0.0))
+        target_shares = _floor_lot(nav * target_weight / price)
+        delta = target_shares - current_shares
+        if delta == 0:
+            continue
+        action = "BUY" if delta > 0 else "SELL"
+        planned = abs(delta)
+        rows.append({
+            "order_id": f"{signal_date}_{strategy}_{code}",
+            "signal_date": signal_date, "strategy": strategy, "bond_code": code,
+            "bond_name": (name_map or {}).get(code, ""), "action": action,
+            "planned_price": price, "current_shares": current_shares,
+            "target_shares": target_shares, "target_weight": target_weight, "planned_shares": planned,
+            "remaining_shares": planned, "attempts": 0, "last_attempt_date": "",
+            "status": "PLANNED",
+            "last_reason": "", "created_at": now, "updated_at": now,
+        })
+    all_positions = _read(POSITIONS_PATH, POSITION_COLUMNS)
+    strategy_mask = all_positions["strategy"].eq(strategy)
+    all_positions.loc[strategy_mask, "target_weight"] = 0.0
+    for code, weight in target.items():
+        mask = strategy_mask & all_positions["bond_code"].astype(str).eq(str(code))
+        if mask.any():
+            all_positions.loc[mask, "target_weight"] = float(weight)
+    _write(POSITIONS_PATH, all_positions, POSITION_COLUMNS)
+
+    pending = _read(PENDING_PATH, PENDING_COLUMNS)
+    active = pending["status"].isin(["PLANNED", "PARTIAL"])
+    pending.loc[active & pending["strategy"].eq(strategy), ["status", "last_reason"]] = [
+        "CANCELLED", "superseded_by_new_signal",
+    ]
+    pending = pd.concat([pending, pd.DataFrame(rows)], ignore_index=True)
+    _write(PENDING_PATH, pending, PENDING_COLUMNS)
+    return pd.DataFrame(rows, columns=PENDING_COLUMNS)
+
+
+def pending_orders(today: dt.date | None = None) -> pd.DataFrame:
+    pending = _read(PENDING_PATH, PENDING_COLUMNS)
+    if pending.empty:
+        return pending
+    out = pending[pending["status"].isin(["PLANNED", "PARTIAL"])].copy()
+    if today is not None:
+        signal_day = pd.to_datetime(out["signal_date"], errors="coerce").dt.date
+        out = out[signal_day < today]
+    order = pd.Categorical(out["action"], categories=["SELL", "BUY"], ordered=True)
+    return out.assign(_order=order).sort_values(["strategy", "_order", "order_id"]).drop(columns="_order")
+
+
+def _previous_close_map(today: dt.date) -> dict[str, float]:
+    """Load one prior close per bond once for the whole execution batch."""
+    from src.data.panel import load_all
+
+    cb = load_all("cb")
+    rows = cb[cb["date"] < pd.Timestamp(today)].copy()
+    if rows.empty:
+        return {}
+    rows["bond_code"] = rows["bond_code"].astype(str).str.zfill(6)
+    rows = rows.sort_values("date").groupby("bond_code", as_index=False).tail(1)
+    values = pd.to_numeric(rows["close"], errors="coerce")
+    return {
+        code: float(value)
+        for code, value in zip(rows["bond_code"], values)
+        if pd.notna(value) and value > 0
+    }
+
+
+def _quote_price(action: str, quote: dict, mode: str) -> tuple[float | None, float | None, str]:
+    """Return raw market price, conservative execution price and source."""
+    candidates = [("open", "open")] if mode == "OPEN" else (
+        [("sell", "ask"), ("trade", "last")] if action == "BUY"
+        else [("buy", "bid"), ("trade", "last")]
+    )
+    market_price, source = None, "none"
+    for field, label in candidates:
+        try:
+            value = float(quote.get(field))
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(value) and value > 0:
+            market_price, source = value, label
+            break
+    if market_price is None:
+        return None, None, "none"
+    execution_price = market_price
+    if mode == "OPEN":
+        slip = OPEN_SLIPPAGE_BPS / 10_000
+        execution_price *= 1 + slip if action == "BUY" else 1 - slip
+    return market_price, execution_price, source
+
+def execute_pending(quotes: dict[str, dict], mode: str, today: dt.date | None = None) -> dict:
+    """按卖出优先、现金约束、整手和容量限制执行待处理订单。"""
+    today = today or dt.date.today()
+    todo = pending_orders(today)
+    if todo.empty:
+        return {"fills": 0, "remaining": 0, "failed": 0}
+    accounts = _read(ACCOUNTS_PATH, ACCOUNT_COLUMNS)
+    positions = _read(POSITIONS_PATH, POSITION_COLUMNS)
+    pending = _read(PENDING_PATH, PENDING_COLUMNS)
+    fills = _read(FILLS_PATH, FILL_COLUMNS)
+    previous_closes = _previous_close_map(today)
+    new_fills = []
+    for _, order in todo.iterrows():
+        strategy, code, action = order["strategy"], str(order["bond_code"]).zfill(6), order["action"]
+        pidx = pending.index[pending["order_id"].eq(order["order_id"])][-1]
+        quote = quotes.get(code, {})
+        market_price, price, source = _quote_price(action, quote, mode)
+        already_attempted = str(order.get("last_attempt_date", "")) == today.isoformat()
+        if already_attempted:
+            continue
+        attempts = int(float(order["attempts"])) + 1
+        reason = ""
+        fill_shares = 0
+        if market_price is None or price is None:
+            reason = "no_quote_or_suspended"
+        else:
+            prev = previous_closes.get(code)
+            if prev and ((action == "BUY" and market_price >= prev * 1.20 - 1e-9)
+                         or (action == "SELL" and market_price <= prev * 0.80 + 1e-9)):
+                reason = "price_limit"
+            else:
+                remaining = int(float(order["remaining_shares"]))
+                volume = pd.to_numeric(quote.get("volume"), errors="coerce")
+                capacity = 0
+                if pd.notna(volume) and volume > 0:
+                    capacity = min(remaining, _floor_lot(float(volume) * VOLUME_CAP_PCT))
+                else:
+                    reason = "no_reliable_volume"
+                if action == "SELL":
+                    held = positions[(positions["strategy"] == strategy)
+                                     & (positions["bond_code"].astype(str) == code)]
+                    available = int(float(held.iloc[0]["shares"])) if len(held) else 0
+                    fill_shares = _floor_lot(min(remaining, capacity, available))
+                else:
+                    aidx = accounts.index[accounts["strategy"] == strategy][0]
+                    cash = float(accounts.loc[aidx, "cash"])
+                    affordable = _floor_lot(cash / (price * (1 + FEE_RATE)))
+                    fill_shares = _floor_lot(min(remaining, capacity, affordable))
+                if fill_shares <= 0:
+                    reason = "cash_or_capacity"
+        if fill_shares > 0:
+            gross = fill_shares * price
+            fee = gross * FEE_RATE
+            aidx = accounts.index[accounts["strategy"] == strategy][0]
+            signed = fill_shares if action == "BUY" else -fill_shares
+            accounts.loc[aidx, "cash"] = float(accounts.loc[aidx, "cash"]) - signed * price - fee
+            mask = positions["strategy"].eq(strategy) & positions["bond_code"].astype(str).eq(code)
+            if mask.any():
+                ridx = positions.index[mask][0]
+                new_shares = int(float(positions.loc[ridx, "shares"])) + signed
+                if new_shares <= 0:
+                    positions = positions.drop(index=ridx)
+                else:
+                    positions.loc[ridx, ["shares", "last_price", "updated_at"]] = [
+                        new_shares, price, today.isoformat(),
+                    ]
+            elif action == "BUY":
+                positions = pd.concat([positions, pd.DataFrame([{
+                    "strategy": strategy, "bond_code": code, "bond_name": order["bond_name"],
+                    "shares": fill_shares, "last_price": price, "market_value": fill_shares * price,
+                    "current_weight": 0.0, "target_weight": float(order["target_weight"]),
+                    "updated_at": today.isoformat(),
+                }])], ignore_index=True)
+            remaining = int(float(order["remaining_shares"])) - fill_shares
+            fill_status = "FILLED" if remaining <= 0 else "PARTIAL"
+            if remaining <= 0:
+                status = "FILLED"
+                reason = "filled"
+            elif attempts >= MAX_ATTEMPTS:
+                status = "FAILED"
+                reason = "retry_exhausted_after_partial"
+            else:
+                status = "PARTIAL"
+                reason = "capacity_or_cash_partial"
+            new_fills.append({
+                "fill_id": uuid.uuid4().hex, "order_id": order["order_id"],
+                "signal_date": order["signal_date"], "execution_date": today.isoformat(),
+                "strategy": strategy, "bond_code": code, "bond_name": order["bond_name"],
+                "action": action, "price": price, "shares": fill_shares,
+                "gross_amount": gross, "fee": fee, "price_source": source,
+                "status": fill_status, "reason": reason,
+                "notes": f"REALISTIC_PAPER_{mode}",
+            })
+        else:
+            remaining = int(float(order["remaining_shares"]))
+            status = "FAILED" if attempts >= MAX_ATTEMPTS else "PLANNED"
+        pending.loc[pidx, [
+            "remaining_shares", "attempts", "last_attempt_date", "status",
+            "last_reason", "updated_at",
+        ]] = [
+            remaining, attempts, today.isoformat(), status, reason,
+            dt.datetime.now().isoformat(timespec="seconds"),
+        ]
+    if new_fills:
+        fills = pd.concat([fills, pd.DataFrame(new_fills)], ignore_index=True)
+    accounts["updated_at"] = today.isoformat()
+    _write(ACCOUNTS_PATH, accounts, ACCOUNT_COLUMNS)
+    _write(POSITIONS_PATH, positions, POSITION_COLUMNS)
+    _write(PENDING_PATH, pending, PENDING_COLUMNS)
+    _write(FILLS_PATH, fills, FILL_COLUMNS)
+    snapshot_nav(today.isoformat(), quotes=quotes, source=f"REALISTIC_PAPER_{mode}")
+    active = pending["status"].isin(["PLANNED", "PARTIAL"])
+    return {
+        "fills": len(new_fills), "remaining": int(active.sum()),
+        "failed": int((pending["status"] == "FAILED").sum()),
+    }
+
+
+def snapshot_nav(date: str, quotes: dict[str, dict] | None = None,
+                 source: str = "DAILY_CLOSE") -> pd.DataFrame:
+    accounts = _read(ACCOUNTS_PATH, ACCOUNT_COLUMNS)
+    positions = _read(POSITIONS_PATH, POSITION_COLUMNS)
+    rows = []
+    for _, account in accounts.iterrows():
+        strategy = account["strategy"]
+        group = positions[positions["strategy"] == strategy].copy()
+        market = 0.0
+        for ridx, row in group.iterrows():
+            code = str(row["bond_code"]).zfill(6)
+            quote = (quotes or {}).get(code, {})
+            price = quote.get("trade", row["last_price"])
+            try:
+                price = float(price)
+            except (TypeError, ValueError):
+                price = float(row["last_price"])
+            if not np.isfinite(price) or price <= 0:
+                price = float(row["last_price"])
+            value = float(row["shares"]) * price
+            market += value
+            positions.loc[ridx, ["last_price", "market_value"]] = [price, value]
+        cash = float(account["cash"])
+        nav = cash + market
+        if nav > 0 and len(group):
+            mask = positions["strategy"] == strategy
+            positions.loc[mask, "current_weight"] = (
+                pd.to_numeric(positions.loc[mask, "market_value"]) / nav
+            )
+        rows.append({
+            "date": date, "strategy": strategy, "nav": nav, "cash": cash,
+            "market_value": market, "source": source,
+        })
+    nav_log = _read(NAV_PATH, NAV_COLUMNS)
+    keys = {(str(r["date"]), r["strategy"]) for r in rows}
+    if len(nav_log):
+        keep = ~nav_log.apply(lambda r: (str(r["date"]), r["strategy"]) in keys, axis=1)
+        nav_log = nav_log[keep]
+    nav_log = pd.concat([nav_log, pd.DataFrame(rows)], ignore_index=True)
+    _write(POSITIONS_PATH, positions, POSITION_COLUMNS)
+    _write(NAV_PATH, nav_log, NAV_COLUMNS)
+    return pd.DataFrame(rows)
+
+
+def apply_corporate_actions(as_of: str) -> dict:
+    """Apply explicit, auditable cash events; never infer a default from missing prices."""
+    actions = _read(ACTIONS_PATH, ACTION_COLUMNS)
+    if actions.empty:
+        return {"applied": 0, "failed": 0}
+    accounts = _read(ACCOUNTS_PATH, ACCOUNT_COLUMNS)
+    positions = _read(POSITIONS_PATH, POSITION_COLUMNS)
+    event_dates = pd.to_datetime(actions["date"], errors="coerce")
+    due = actions["status"].isin(["", "PLANNED"]) & (event_dates <= pd.Timestamp(as_of))
+    applied = failed = 0
+    close_types = {"REDEMPTION", "MATURITY", "PUT", "DELIST", "DEFAULT_RECOVERY", "DEFAULT_ZERO"}
+    due_actions = actions[due].copy()
+    due_actions["_event_date"] = pd.to_datetime(due_actions["date"], errors="coerce")
+    due_actions["_priority"] = due_actions["event_type"].astype(str).str.upper().ne("COUPON").astype(int)
+    due_actions = due_actions.sort_values(["_event_date", "_priority", "event_id"])
+    for idx, event in due_actions.iterrows():
+        strategy = event["strategy"]
+        code = str(event["bond_code"]).zfill(6)
+        event_type = str(event["event_type"]).upper()
+        pmask = positions["strategy"].eq(strategy) & positions["bond_code"].astype(str).eq(code)
+        amask = accounts["strategy"].eq(strategy)
+        if not pmask.any() or not amask.any() or event_type not in close_types | {"COUPON"}:
+            actions.loc[idx, ["status", "notes", "applied_at"]] = [
+                "FAILED", f"{event.get('notes', '')}|position_or_event_missing".strip("|"),
+                dt.datetime.now().isoformat(timespec="seconds"),
+            ]
+            failed += 1
+            continue
+        cash_per_share = pd.to_numeric(event["cash_per_share"], errors="coerce")
+        if pd.isna(cash_per_share) or cash_per_share < 0:
+            actions.loc[idx, ["status", "notes", "applied_at"]] = [
+                "FAILED", f"{event.get('notes', '')}|invalid_cash_per_share".strip("|"),
+                dt.datetime.now().isoformat(timespec="seconds"),
+            ]
+            failed += 1
+            continue
+        shares = float(positions.loc[pmask, "shares"].iloc[0])
+        aidx = accounts.index[amask][0]
+        accounts.loc[aidx, "cash"] = float(accounts.loc[aidx, "cash"]) + shares * float(cash_per_share)
+        accounts.loc[aidx, "updated_at"] = as_of
+        if event_type in close_types:
+            positions = positions.loc[~pmask].copy()
+        actions.loc[idx, ["status", "applied_at"]] = [
+            "APPLIED", dt.datetime.now().isoformat(timespec="seconds"),
+        ]
+        applied += 1
+    _write(ACCOUNTS_PATH, accounts, ACCOUNT_COLUMNS)
+    _write(POSITIONS_PATH, positions, POSITION_COLUMNS)
+    _write(ACTIONS_PATH, actions, ACTION_COLUMNS)
+    return {"applied": applied, "failed": failed}
+
+
+def snapshot_from_panel(as_of: str | None = None) -> pd.DataFrame:
+    """Mark executable accounts once per panel day, even when there are no orders."""
+    panel_path = DATA_DIR / "daily" / "double_low_panel.csv"
+    if not is_initialized() or not panel_path.exists():
+        return pd.DataFrame(columns=NAV_COLUMNS)
+    panel = pd.read_csv(panel_path, dtype={"bond_code": str}, parse_dates=["date"])
+    if as_of is not None:
+        panel = panel[panel["date"] <= pd.Timestamp(as_of)]
+    if panel.empty:
+        return pd.DataFrame(columns=NAV_COLUMNS)
+    mark_date = pd.Timestamp(panel["date"].max()).date().isoformat()
+    apply_corporate_actions(mark_date)
+    existing_nav = _read(NAV_PATH, NAV_COLUMNS)
+    migration_same_day = existing_nav[
+        existing_nav["date"].eq(mark_date)
+        & existing_nav["source"].eq("MIGRATED_WEIGHT_SNAPSHOT")
+    ]
+    if not migration_same_day.empty:
+        return migration_same_day.copy()
+    migration_dates = existing_nav.loc[
+        existing_nav["source"].eq("MIGRATED_WEIGHT_SNAPSHOT"), "date"
+    ]
+    if len(migration_dates) and mark_date < migration_dates.min():
+        return pd.DataFrame(columns=NAV_COLUMNS)
+    apply_corporate_actions(mark_date)
+    latest = (panel.sort_values(["bond_code", "date"])
+              .drop_duplicates("bond_code", keep="last"))
+    quotes = {}
+    for _, row in latest.iterrows():
+        price = pd.to_numeric(row.get("bond_price"), errors="coerce")
+        if pd.notna(price) and price > 0:
+            quotes[str(row["bond_code"]).zfill(6)] = {"trade": float(price)}
+    return snapshot_nav(mark_date, quotes=quotes, source="PANEL_CLOSE")
+
+
+def current_weights(strategy: str) -> pd.Series:
+    """Actual current weights used by the next signal's holding buffer."""
+    if not is_initialized():
+        return pd.Series(dtype=float)
+    positions = _read(POSITIONS_PATH, POSITION_COLUMNS)
+    held = positions[positions["strategy"].eq(strategy)].copy()
+    if held.empty:
+        return pd.Series(dtype=float)
+    weights = pd.to_numeric(held["current_weight"], errors="coerce").fillna(0.0)
+    return pd.Series(weights.values, index=held["bond_code"].astype(str)).groupby(level=0).sum()
+
+
+def account_summary() -> dict:
+    if not is_initialized():
+        return {}
+    accounts = _read(ACCOUNTS_PATH, ACCOUNT_COLUMNS)
+    positions = _read(POSITIONS_PATH, POSITION_COLUMNS)
+    nav = _read(NAV_PATH, NAV_COLUMNS)
+    out = {"accounts": {}, "holdings": {}, "nav": {}}
+    for _, account in accounts.iterrows():
+        strategy = account["strategy"]
+        latest = nav[nav["strategy"] == strategy].sort_values("date").tail(1)
+        nav_value = float(latest.iloc[0]["nav"]) if len(latest) else float(account["initial_capital"])
+        cash = float(account["cash"])
+        out["accounts"][strategy] = {
+            "nav": nav_value, "cash": cash,
+            "cash_pct": round(cash / nav_value * 100, 2) if nav_value > 0 else None,
+        }
+        held = positions[positions["strategy"] == strategy].copy()
+        if len(held):
+            out["holdings"][strategy] = held.sort_values("market_value", ascending=False)
+        hist = nav[nav["strategy"] == strategy].copy()
+        if len(hist):
+            hist["date"] = pd.to_datetime(hist["date"])
+            out["nav"][strategy] = hist.set_index("date")["nav"].sort_index()
+    return out
+
+
+def main() -> None:
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--migrate", action="store_true")
+    parser.add_argument("--overwrite", action="store_true")
+    args = parser.parse_args()
+    if args.migrate:
+        print(migrate_from_legacy(overwrite=args.overwrite))
+
+
+if __name__ == "__main__":
+    main()

@@ -153,9 +153,9 @@ py -3.14 -B -m unittest discover -s tests
 ```text
 入口    py -3.14 -B -m src.reports.dashboard
 产物    reports/dashboard_<日期>.html（Plotly 交互式单页，双击浏览器打开，离线自包含）
-内容    净值曲线（双低主策略 + RP_three 组合候选 + 中证转债指数）/ 回撤水位（双低 vs RP_three 叠加）/ 分年收益 / 策略风险收益散点 / 四套策略持仓权重 / 纸面盘 P&L，全中文标签（P&L 图用英文）
+内容    历史净值/回撤/分年收益/风险收益散点 + 四套可执行纸面账户卡片、实际张数持仓、迁移后净值 + 旧权重 P&L 审计参照
 交互    悬停看数值、框选缩放、图例点击开关曲线
-数据流  回测实时调 runner.run_cb_backtest，优化读 reports JSON 缓存，模拟盘读 data/paper csv
+数据流  回测实时调 runner.run_cb_backtest；模拟盘优先读 *_realistic.csv 实际账户账本，旧 orders/positions/paper_nav 只作历史参照
 口径    上方历史回测曲线只展示已接入实时回测采集的策略；下方持仓区展示四套纸面跟踪策略，所以 layered_vol18_floor70 和 dl_dv_blend 可能只在持仓/Paper NAV 区出现
 降级    任一数据缺失显示"暂无数据"占位，不让整页崩
 自包含  embed_plotlyjs() 用官方 plotly.offline.get_plotlyjs() 把完整库本体整段内嵌 <head>，
@@ -169,10 +169,28 @@ py -3.14 -B -m unittest discover -s tests
 模块    src/paper_trading/pnl.py（盈亏逻辑独立于展示，纯函数可测）
 口径A   holding_period_pnl：相邻信号日区间的组合收益 + 每只券贡献排名（买入持有口径）
 口径B   paper_nav：纸面目标权重喂 runner.run_cb_backtest 连续逐日盯市，出净值曲线（走引擎，不自己累乘）
-展示    仪表盘新增 Paper NAV 曲线 + Holding-Period P&L 柱状；run_daily 日报新增 P&L 摘要行
-诚实边界 纸面盘无真实成交（按计划价成交、滑点恒0），P&L 为盯市估算，全部标注 paper mark-to-market, not real fills
+展示    仪表盘优先显示 Executable Paper Account NAV 和实际张数持仓；旧 Paper NAV 与区间 P&L 保留为审计参照
+诚实边界 口径A/B仍是旧权重盯市估算；2026-07-09 起另有整手、现金、费用、成交量和余单约束的可执行账户，但仍不是券商真实回报
 ```
 
+
+### 可执行纸面账户（2026-07-09 起）
+
+`src/paper_trading/realistic_account.py` 从迁移日开始旁路维护真实张数和现金，不改写旧历史：
+
+```text
+初始资金  每个策略 100,000 元
+最小单位  10 张整手，目标张数向下取整
+执行纪律  下一信号读取实际持仓作缓冲基准；信号日冻结、下一交易日；同策略卖出优先，买入不得透支现金
+成交价格  09:35 买取卖一/卖取买一；迟到补跑取今开并加 12bp 不利滑点
+流动性    常规 ±20% 涨跌停检查；最多吃实时累计成交量 1%；无量不成交
+未成交    次一交易日重试一次；同日重跑幂等；第二次仍失败则留 FAILED 审计
+盯市      晚间闭环无论有无订单，都按最新面板收盘价记录实际账户净值
+公司行为  只按 corporate_actions_realistic.csv 的显式净回收事件入账；不从缺价自动猜违约
+费用      成交金额万分之 2.6
+```
+
+迁移快照显示，整手约束下 `baseline_buffer` 实际投入约 83,686 元、现金约 16,314 元；`rp_three` 因许多小权重不足一手，实际投入约 64,413 元、现金约 35,587 元。复杂分散策略在 10 万元资金量下的现金拖累现在会真实留在账户里，不再归一化成满仓。
 ## 数据口径
 
 2026-07-03 数据状态（真全历史口径）：
@@ -374,10 +392,10 @@ dl_dv_blend              防御 blend 候选：双低50% + 深度价值篮子50%
 真全域 20bp 全 14.5/夏普1.40、样本外夏普 1.01、50bp 样本外 0.80，全面优于早先的 RP_three 版。
 已做成 dl_dv_blend 候选并行跟踪，**不替换主策略**，主偏进攻、blend 偏防御，由真实表现决定。
 
-当前信号日为 2026-07-03，四套策略信号、日报与仪表盘由 run_daily 一条命令产出：
+当前最新信号目录为 2026-07-09；四套策略的新信号、日报、整手订单和仪表盘由 run_daily/auto_fills 闭环产出：
 
 ```text
-data/paper/2026-07-03/daily_run.md
+data/paper/2026-07-09/daily_run.md
 data/paper/weekly/2026-06-03_2026-06-09/weekly_report.md
 ```
 

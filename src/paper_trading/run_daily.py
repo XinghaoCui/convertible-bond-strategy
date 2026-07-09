@@ -52,6 +52,14 @@ def run(strategies: list[str] | None = None, capital: float = 100_000.0,
             )
         rows.append(_strategy_row(strategy, signal_date, signal_paths, review_paths))
 
+    try:
+        from src.paper_trading import realistic_account
+
+        if realistic_account.is_initialized():
+            realistic_account.snapshot_from_panel(as_of=date)
+    except Exception as exc:  # noqa: BLE001 - legacy daily report remains available
+        print(f"[paper_daily] 现实账户收盘盯市失败，继续生成旧日报：{exc!r}")
+
     summary_date = max(r["signal_date"] for r in rows)
     out_dir = PAPER_DIR / summary_date
     out_dir.mkdir(parents=True, exist_ok=True)
