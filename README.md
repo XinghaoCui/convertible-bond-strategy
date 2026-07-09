@@ -90,6 +90,7 @@ py -3.14 -B -m src.backtest.run_portfolio_combo        # 多腿组合验证（�
 py -3.14 -B -m src.backtest.run_rp_robustness          # RP_three 稳健性检验
 py -3.14 -B -m src.data.fetch_earnings_warning         # 抓业绩预告（供困境筛，无前视困境掩码用）
 py -3.14 -B -m src.backtest.run_earnings_distress      # 业绩预告困境筛违约事件研究闸门（诚实证否）
+py -3.14 -B -m src.backtest.run_stoploss              # 主策略单券止损实验
 py -3.14 -B -m src.reports.build_charts
 py -3.14 -B -m src.paper_trading.run_daily --assume-paper-filled --update-positions
 py -3.14 -B -m src.paper_trading.evening_loop          # 晚间闭环一条龙（数据/面板/信号/日报/仪表盘）
@@ -128,7 +129,7 @@ py -3.14 -B -m unittest discover -s tests
 多方向优化、第二层重点优化、第三层收益/回撤优化、参数稳健性检查
 实盘前执行可行性统一实验、高优先级执行/数据/组合优化补测
 纸面模拟日报、周报、可视化仪表盘、聚宽外部模拟盘脚本
-两次全仓库逐行审查（2026-07-03 三轮、2026-07-05 复审 33 处修复），当前 174 个单元测试
+两次全仓库逐行审查（2026-07-03 三轮、2026-07-05 复审 33 处修复），当前 176 个单元测试
 ```
 
 最近三个里程碑：
@@ -151,9 +152,10 @@ py -3.14 -B -m unittest discover -s tests
 ```text
 入口    py -3.14 -B -m src.reports.dashboard
 产物    reports/dashboard_<日期>.html（Plotly 交互式单页，双击浏览器打开，离线自包含）
-内容    净值曲线（双低主策略 + RP_three 组合候选 + 中证转债指数）/ 回撤水位（双低 vs RP_three 叠加）/ 分年收益 / 策略风险收益散点 / 两套策略持仓权重 / 纸面盘 P&L，全中文标签（P&L 图用英文）
+内容    净值曲线（双低主策略 + 10%止损实验 + RP_three 组合候选 + 中证转债指数）/ 回撤水位（双低 vs 止损 vs RP_three 叠加）/ 分年收益 / 策略风险收益散点 / 四套策略持仓权重 / 纸面盘 P&L，全中文标签（P&L 图用英文）
 交互    悬停看数值、框选缩放、图例点击开关曲线
 数据流  回测实时调 runner.run_cb_backtest，优化读 reports JSON 缓存，模拟盘读 data/paper csv
+口径    上方历史回测曲线只展示已接入实时回测采集的策略；下方持仓区展示四套纸面跟踪策略，所以 layered_vol18_floor70 和 dl_dv_blend 可能只在持仓/Paper NAV 区出现
 降级    任一数据缺失显示"暂无数据"占位，不让整页崩
 自包含  embed_plotlyjs() 用官方 plotly.offline.get_plotlyjs() 把完整库本体整段内嵌 <head>，
         断网也能打开（不依赖 CDN）；TestEmbedPlotlyjs 锁住库本体完整嵌入，防止退回脆弱字符串切片
@@ -295,6 +297,8 @@ stk_mom 正股动量第四腿（RP_four）：reject。OOS 夏普不升反降（-
 
 ## 策略判断
 
+止损实验（2026-07-08）：主策略单券追踪止损已接入统一回测引擎并跑完 8%/10%/15% 三档。8% 和 10% 显著变差；15% 只小幅降低全样本回撤，但 CAGR、夏普和 OOS 夏普都低于无止损。结论是不把价格止损并入 baseline_buffer，详见 `docs/stoploss.md`。
+
 当前不直接上实盘。更准确的判断是：
 
 ```text
@@ -414,6 +418,7 @@ docs/practical_optimizations.md   实盘前执行可行性
 docs/maturity_buffer_ablation.md  到期过滤×缓冲带真全域消融（阶段 3 结论重估）
 docs/tail_credit_guard.md         信用尾部/防爆雷：正股质量筛（唯一通过判据的手段）
 docs/factor_scan_2026-07.md       因子扫描 + 前沿外推诚实结论（含业绩预告困境筛大工程到闸门证否）
+docs/stoploss.md                  主策略单券止损实验（2026-07-08，结论为不纳入主策略）
 docs/multi_leg_research.md        多腿组合研究（RP_three：从双低瓶颈到风险平价组合）
 docs/charts.md                    图表索引
 docs/paper_trading.md             模拟盘环境

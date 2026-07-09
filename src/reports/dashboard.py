@@ -34,7 +34,7 @@ _PAPER_STRATEGIES = ["baseline_buffer", "layered_vol18_floor70", "rp_three", "dl
 # ---------------------------------------------------------------------------
 
 def collect_backtest() -> dict | None:
-    """实时跑主策略 baseline_buffer 与组合候选 RP_three，返回净值/基准/指标，供曲线对比。
+    """实时跑主策略、主策略止损变体与 RP_three，返回净值/基准/指标，供曲线对比。
 
     净值序列在引擎里算出，老脚本画完图即丢弃、JSON 里没有；这里直接调引擎门面
     拿 result.nav，自然得到净值曲线数据，且不污染既有脚本。面板缺失返回 None。
@@ -54,8 +54,12 @@ def collect_backtest() -> dict | None:
         eligible = main_strategy_eligible(raw)
         result = run_cb_backtest(raw, open_w, close_w, n_hold=20, freq="W",
                                  cost_bps=10.0, eligible_wide=eligible, buffer_mult=2.0)
+        stop = run_cb_backtest(raw, open_w, close_w, n_hold=20, freq="W",
+                               cost_bps=10.0, eligible_wide=eligible, buffer_mult=2.0,
+                               stop_loss_pct=0.10)
         bench = load_cbond_index()
         metrics = compute_metrics(result.nav, result.turnover, bench)
+        stop_metrics = compute_metrics(stop.nav, stop.turnover, bench)
     except Exception as exc:  # noqa: BLE001 - 回测区块失败降级为占位，不拖垮整页
         # try 必须罩住全流程：只护 import/aligned_wides 时，后半段任何异常都会
         # 让整个 run() 崩掉，违背"任一数据缺失显示占位不崩"的承诺
@@ -64,7 +68,8 @@ def collect_backtest() -> dict | None:
     bench_aligned = None
     if bench is not None:
         bench_aligned = bench.reindex(result.nav.index).ffill().dropna()
-    out = {"nav": result.nav, "benchmark": bench_aligned, "metrics": metrics}
+    out = {"nav": result.nav, "benchmark": bench_aligned, "metrics": metrics,
+           "stoploss_nav": stop.nav, "stoploss_metrics": stop_metrics}
 
     # 叠加组合候选 RP_three 净值（同口径 10bp），用于和双低主策略对比曲线。
     rp = _collect_rp_three(score, open_w, close_w)
@@ -214,10 +219,14 @@ def collect_paper() -> dict:
 # ---------------------------------------------------------------------------
 
 def _nav_figure(nav: pd.Series, benchmark: pd.Series | None,
-                rp_nav: pd.Series | None = None) -> go.Figure:
+                rp_nav: pd.Series | None = None,
+                stoploss_nav: pd.Series | None = None) -> go.Figure:
     fig = go.Figure()
     base = nav / nav.iloc[0]
     fig.add_trace(go.Scatter(x=base.index, y=base.values, name="双低主策略", mode="lines"))
+    if stoploss_nav is not None and len(stoploss_nav):
+        s = stoploss_nav / stoploss_nav.iloc[0]
+        fig.add_trace(go.Scatter(x=s.index, y=s.values, name="双低主策略+10%止损", mode="lines"))
     if rp_nav is not None and len(rp_nav):
         r = rp_nav / rp_nav.iloc[0]
         fig.add_trace(go.Scatter(x=r.index, y=r.values, name="RP_three 组合候选", mode="lines"))
@@ -229,12 +238,18 @@ def _nav_figure(nav: pd.Series, benchmark: pd.Series | None,
     return fig
 
 
-def _drawdown_figure(nav: pd.Series, rp_nav: pd.Series | None = None) -> go.Figure:
+def _drawdown_figure(nav: pd.Series, rp_nav: pd.Series | None = None,
+                     stoploss_nav: pd.Series | None = None) -> go.Figure:
     fig = go.Figure()
     base = nav / nav.iloc[0]
     dd = (base / base.cummax() - 1.0) * 100
     fig.add_trace(go.Scatter(x=dd.index, y=dd.values, name="双低主策略", fill="tozeroy",
                              line=dict(color="#dc2626")))
+    if stoploss_nav is not None and len(stoploss_nav):
+        s = stoploss_nav / stoploss_nav.iloc[0]
+        sdd = (s / s.cummax() - 1.0) * 100
+        fig.add_trace(go.Scatter(x=sdd.index, y=sdd.values, name="双低主策略+10%止损",
+                                 line=dict(color="#f59e0b")))
     if rp_nav is not None and len(rp_nav):
         r = rp_nav / rp_nav.iloc[0]
         rdd = (r / r.cummax() - 1.0) * 100
@@ -245,14 +260,20 @@ def _drawdown_figure(nav: pd.Series, rp_nav: pd.Series | None = None) -> go.Figu
     return fig
 
 
-def _year_figure(by_year_pct: dict, rp_by_year: dict | None = None) -> go.Figure:
+def _year_figure(by_year_pct: dict, rp_by_year: dict | None = None,
+                 stoploss_by_year: dict | None = None) -> go.Figure:
     years = list(by_year_pct.keys())
     vals = [float(by_year_pct[y]) for y in years]
     fig = go.Figure(go.Bar(x=years, y=vals, name="双低主策略", marker_color="#2563eb"))
+    if stoploss_by_year:
+        stop_vals = [float(stoploss_by_year.get(y, 0.0)) for y in years]
+        fig.add_trace(go.Bar(x=years, y=stop_vals, name="双低主策略+10%止损",
+                             marker_color="#f59e0b"))
     if rp_by_year:
         rp_vals = [float(rp_by_year.get(y, 0.0)) for y in years]
         fig.add_trace(go.Bar(x=years, y=rp_vals, name="RP_three 组合候选",
                              marker_color="#dc2626"))
+    if stoploss_by_year or rp_by_year:
         fig.update_layout(barmode="group")
     fig.update_layout(title="分年收益", xaxis_title="年份", yaxis_title="收益 %")
     return fig
@@ -335,6 +356,15 @@ def _backtest_section_html(backtest: dict | None) -> str:
     cards += (f'<div class="cards">双低主策略：CAGR {m.get("cagr_pct")}% ｜ '
               f'最大回撤 {m.get("max_drawdown_pct")}% ｜ 夏普 {m.get("sharpe")} ｜ '
               f'年化换手 {m.get("annual_turnover_pct")}%{ex_txt}</div>')
+    stop_nav = backtest.get("stoploss_nav")
+    stopm = backtest.get("stoploss_metrics")
+    if stopm is not None:
+        cards += (f'<div class="cards">双低主策略+10%止损：CAGR {stopm.get("cagr_pct")}% ｜ '
+                  f'最大回撤 {stopm.get("max_drawdown_pct")}% ｜ 夏普 {stopm.get("sharpe")} ｜ '
+                  f'年化换手 {stopm.get("annual_turnover_pct")}%</div>')
+    cards += ('<div class="meta">说明：上方历史回测曲线只展示已经接入实时回测采集的策略；'
+              '下方模拟盘持仓展示四套纸面跟踪策略。因此 layered_vol18_floor70 和 dl_dv_blend '
+              '可能只出现在持仓或 Paper NAV 区，不出现在上方历史回测曲线里。</div>')
     rp_nav = backtest.get("rp_three_nav")
     rpm = backtest.get("rp_three_metrics")
     if rpm is not None:
@@ -342,10 +372,11 @@ def _backtest_section_html(backtest: dict | None) -> str:
                   f'最大回撤 {rpm.get("max_drawdown_pct")}% ｜ 夏普 {rpm.get("sharpe")} '
                   f'（与双低并行跟踪，详见 docs/multi_leg_research.md）</div>')
     divs = [
-        _fig_div(_nav_figure(backtest["nav"], backtest.get("benchmark"), rp_nav)),
-        _fig_div(_drawdown_figure(backtest["nav"], rp_nav)),
+        _fig_div(_nav_figure(backtest["nav"], backtest.get("benchmark"), rp_nav, stop_nav)),
+        _fig_div(_drawdown_figure(backtest["nav"], rp_nav, stop_nav)),
         _fig_div(_year_figure(m.get("by_year_pct", {}),
-                              rp_by_year=(rpm or {}).get("by_year_pct"))),
+                              rp_by_year=(rpm or {}).get("by_year_pct"),
+                              stoploss_by_year=(stopm or {}).get("by_year_pct"))),
     ]
     return cards + "\n".join(divs)
 
@@ -398,7 +429,7 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
 {backtest}
 <h2>策略风险收益对比</h2>
 {optimization}
-<h2>模拟盘：持仓</h2>
+<h2>模拟盘：持仓与纸面 P&L</h2>
 {paper}
 </body>
 </html>"""

@@ -92,6 +92,23 @@ class NoLookAheadTest(unittest.TestCase):
         self.assertAlmostEqual(result.nav.loc[pd.Timestamp("2024-01-02")], 1.0)
 
 
+class StopLossTest(unittest.TestCase):
+    def test_stop_loss_triggers_after_close_and_sells_next_open(self):
+        """单券止损不能偷看盘中：收盘确认，下一交易日开盘卖出。"""
+        dates = ["2024-01-01", "2024-01-02", "2024-01-08",
+                 "2024-01-09", "2024-01-10", "2024-01-15"]
+        score = _frame(dates, {"A": [1, 1, 1, 1, 1, 1]})
+        open_w = _frame(dates, {"A": [100, 100, 100, 100, 80, 100]})
+        close_w = _frame(dates, {"A": [100, 100, 100, 89, 80, 200]})
+        result = run_backtest(score, open_w, close_w, n_hold=1, freq="W", cost_bps=0,
+                              stop_loss_pct=0.10)
+        # 01-09 收盘从 100 高水位跌到 89，01-10 开盘按 80 卖出，收盘净值为现金 0.8。
+        self.assertAlmostEqual(result.nav.loc[pd.Timestamp("2024-01-10")], 0.8)
+        self.assertGreater(result.turnover.loc[pd.Timestamp("2024-01-10")], 0.0)
+        events = [e["event"] for e in result.risk_log]
+        self.assertIn("stop_loss_triggered", events)
+        self.assertIn("stop_loss_executed", events)
+
 class TPlusZeroTest(unittest.TestCase):
     def test_cb_t_plus_zero_full_round_trip_within_engine(self):
         """可转债 T+0：调仓日可在同一执行日完成卖旧买新，不受 T+1 限制。
