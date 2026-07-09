@@ -103,12 +103,12 @@ class TestNavFigure(unittest.TestCase):
         # 给一段净值序列，应能产出一个 plotly Figure（有 data trace）
         idx = pd.date_range("2024-01-01", periods=10, freq="D")
         nav = pd.Series(range(100, 110), index=idx, dtype=float)
-        fig = dashboard._nav_figure(nav, benchmark=None, stoploss_nav=nav)
-        self.assertGreaterEqual(len(fig.data), 2)
+        fig = dashboard._nav_figure(nav, benchmark=None)
+        self.assertEqual(len(fig.data), 1)
 
 
-class TestBacktestSectionWithStopLoss(unittest.TestCase):
-    def test_backtest_section_shows_stoploss_and_scope_note(self):
+class TestBacktestSectionScope(unittest.TestCase):
+    def test_backtest_section_shows_scope_note_without_stoploss(self):
         idx = pd.date_range("2024-01-01", periods=4, freq="D")
         nav = pd.Series([1.0, 1.01, 1.02, 1.03], index=idx)
         metrics = {"cagr_pct": 10.0, "max_drawdown_pct": -2.0, "sharpe": 1.2,
@@ -117,10 +117,8 @@ class TestBacktestSectionWithStopLoss(unittest.TestCase):
             "nav": nav,
             "benchmark": None,
             "metrics": metrics,
-            "stoploss_nav": nav,
-            "stoploss_metrics": metrics,
         })
-        self.assertIn("10%止损", html)
+        self.assertNotIn("10%止损", html)
         self.assertIn("历史回测曲线只展示", html)
         self.assertIn("dl_dv_blend", html)
 

@@ -165,8 +165,9 @@ akshare      免费，先跑通全流程
 - 新增 src/backtest/run_stoploss.py，跑 baseline_buffer 无止损、8%、10%、15% 三档，报告在 reports/stoploss_2026-07-08.md/json（reports 不进 Git）。
 - 结果：无止损 18.54%/-16.61%/夏普1.43，OOS 夏普0.97；8% 为 15.21%/-18.10%/1.22，OOS 0.68；10% 为 16.15%/-18.35%/1.28，OOS 0.75；15% 为 17.53%/-15.69%/1.36，OOS 0.85。
 - 判断：价格止损不纳入 baseline_buffer。8%/10% 明显伤害，15% 只是用约 1pp CAGR 和夏普下降换来约 0.9pp 回撤改善，仍弱于无止损。正股质量筛继续作为信用尾部主防线，执行证据期继续优先盯真实滑点。
-- 仪表盘已更新：上方历史回测区新增 双低主策略+10%止损 曲线和指标卡；同时写明上方历史回测曲线只展示已接入实时回测采集的策略，下方持仓区展示四套纸面跟踪策略，所以 layered_vol18_floor70 和 dl_dv_blend 可能只在持仓/Paper NAV 区出现。已生成 reports/dashboard_2026-07-08.html。
-- 新增 docs/stoploss.md；README 增加 run_stoploss 命令、仪表盘口径说明和止损结论。新增 StopLossTest 与 dashboard stoploss 文案测试，单测计数 176。
+- 止损实验曲线曾短暂接入仪表盘，2026-07-09 按用户要求移除。仪表盘不再实时运行或展示10%止损变体，只保留双低主策略、RP_three 与基准；止损研究仍保留在独立脚本和 docs/stoploss.md。
+- 仪表盘继续写明：上方历史回测曲线只展示已接入实时回测采集的策略，下方持仓区展示四套纸面跟踪策略，所以 layered_vol18_floor70 和 dl_dv_blend 可能只在持仓/Paper NAV 区出现。
+- 新增 docs/stoploss.md；README 增加 run_stoploss 命令、仪表盘口径说明和止损结论。新增 StopLossTest，单测计数 176。
 
 ## 2026-07-08：执行证据期第一轮周报 + 计划价兜底修复
 

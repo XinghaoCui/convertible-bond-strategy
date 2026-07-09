@@ -152,7 +152,7 @@ py -3.14 -B -m unittest discover -s tests
 ```text
 入口    py -3.14 -B -m src.reports.dashboard
 产物    reports/dashboard_<日期>.html（Plotly 交互式单页，双击浏览器打开，离线自包含）
-内容    净值曲线（双低主策略 + 10%止损实验 + RP_three 组合候选 + 中证转债指数）/ 回撤水位（双低 vs 止损 vs RP_three 叠加）/ 分年收益 / 策略风险收益散点 / 四套策略持仓权重 / 纸面盘 P&L，全中文标签（P&L 图用英文）
+内容    净值曲线（双低主策略 + RP_three 组合候选 + 中证转债指数）/ 回撤水位（双低 vs RP_three 叠加）/ 分年收益 / 策略风险收益散点 / 四套策略持仓权重 / 纸面盘 P&L，全中文标签（P&L 图用英文）
 交互    悬停看数值、框选缩放、图例点击开关曲线
 数据流  回测实时调 runner.run_cb_backtest，优化读 reports JSON 缓存，模拟盘读 data/paper csv
 口径    上方历史回测曲线只展示已接入实时回测采集的策略；下方持仓区展示四套纸面跟踪策略，所以 layered_vol18_floor70 和 dl_dv_blend 可能只在持仓/Paper NAV 区出现
