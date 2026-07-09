@@ -144,7 +144,8 @@ def trade_metrics(result) -> dict:
     reasons: dict[str, int] = {}
     for e in exec_log:
         reasons[e["reason"]] = reasons.get(e["reason"], 0) + 1
-    n_failed = sum(v for k, v in reasons.items() if k != "volume_cap_partial_fill")
+    partial_reasons = {"volume_cap_partial_fill", "cash_constraint_partial_fill"}
+    n_failed = sum(v for k, v in reasons.items() if k not in partial_reasons)
     attempted = len(trades) + n_failed
     return {
         "n_trades": len(trades),
@@ -158,7 +159,7 @@ def trade_metrics(result) -> dict:
         "total_slippage_cost": round(float(sum(slips)), 6),
         "fill_rate_pct": round(len(trades) / attempted * 100, 2) if attempted else None,
         "n_failed_fills": int(n_failed),
-        "n_partial_fills": int(reasons.get("volume_cap_partial_fill", 0)),
+        "n_partial_fills": int(sum(reasons.get(k, 0) for k in partial_reasons)),
         "unfilled_reasons": reasons,
     }
 

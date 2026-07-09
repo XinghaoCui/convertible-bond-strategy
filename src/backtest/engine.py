@@ -74,6 +74,11 @@ def run_backtest(
     initial_capital: float | None = None,
     last_trade_date: dict | pd.Series | None = None,
     stop_loss_pct: float | None = None,
+    freeze_targets: bool = False,
+    retry_unfilled_days: int = 0,
+    terminal_value_policy: str = "last_close",
+    distress_terminal_threshold: float = 90.0,
+    distress_recovery_pct: float = 0.0,
 ) -> BacktestResult:
     """跑一次回测。三张 wide 表均为 date(index) × bond_code(columns)。
 
@@ -93,7 +98,21 @@ def run_backtest(
     stop_loss_pct 传入时启用单券收盘追踪止损：持仓后的最高有效收盘价回撤达到阈值，
     在下一交易日开盘卖出并留现金，直到下一次正常调仓再允许买回。止损信号只用已收盘数据，
     不做盘中触发，也不假装能在停牌或跌停时成交。
+
+    freeze_targets=True 用于现实执行实验：信号日的 target_weight_wide 名单原样冻结，
+    执行日缺开盘价的目标券不临时换入候补；配合 retry_unfilled_days 可把停牌、涨跌停
+    和容量不足的未成交目标顺延重试。该模式应传显式 target_weight_wide。
+
+    terminal_value_policy="distress_zero" 时，长期无新价且最后有效价格低于
+    distress_terminal_threshold 的券按 distress_recovery_pct 回收；这是公司行为时间线
+    不完整时的保守压力情景，不是对真实清偿率的断言。默认仍按最后收盘价清算。
     """
+    if freeze_targets and target_weight_wide is None:
+        raise ValueError("freeze_targets=True 必须传 target_weight_wide，避免执行日重新选券")
+    if retry_unfilled_days < 0:
+        raise ValueError("retry_unfilled_days 不能为负")
+    if terminal_value_policy not in {"last_close", "distress_zero"}:
+        raise ValueError(f"未知 terminal_value_policy：{terminal_value_policy}")
     calendar = close_wide.index
     if start:
         calendar = calendar[calendar >= pd.Timestamp(start)]
@@ -130,6 +149,8 @@ def run_backtest(
         if ed is not None:
             exec_map[ed] = sd
     exec_days = sorted(exec_map)
+    regular_exec_days = set(exec_days)
+    retry_counts: dict[pd.Timestamp, int] = {}
 
     bonds = close_wide.columns
     shares = pd.Series(0.0, index=bonds)
@@ -146,13 +167,13 @@ def run_backtest(
     trades, exec_log, risk_log = [], [], []
     cash_ledger, fee_ledger = {}, {}
 
-    exec_set = set(exec_days)
     pos_to_day = {d: i for i, d in enumerate(calendar)}
 
     for d in calendar:
         stop_exclude = stop_pending.pop(d, set()) if stop_loss_pct is not None else set()
-        if d in exec_set:
+        if d in exec_map:
             sd = exec_map[d]
+            log_start = len(exec_log)
             ctx = _ExecContext(
                 rules=rules, vol_w=vol_w, lim_up_w=lim_up_w, lim_dn_w=lim_dn_w,
                 initial_capital=initial_capital, last_trade_date=ltd,
@@ -163,6 +184,10 @@ def run_backtest(
                 score, last_valid, n_hold, cost_rate, eligible_wide, calendar, pos_to_day,
                 buffer_mult, cost_rate_wide, target_weights, ctx,
                 stop_exclude=stop_exclude,
+                freeze_targets=freeze_targets,
+                terminal_value_policy=terminal_value_policy,
+                distress_terminal_threshold=distress_terminal_threshold,
+                distress_recovery_pct=distress_recovery_pct,
             )
             hold_counts[d] = n_sel
             turnovers[d] = turn
@@ -172,6 +197,25 @@ def run_backtest(
             rebs.append(d)
             unresolved = {b for b in stop_exclude if b in shares.index and shares[b] != 0.0}
             _reschedule_stops(d, unresolved, calendar, stop_pending)
+            if freeze_targets and retry_unfilled_days:
+                retryable = {
+                    "suspended", "price_limit", "volume_cap_partial_fill",
+                }
+                needs_retry = any(
+                    e.get("reason") in retryable for e in exec_log[log_start:]
+                )
+                used = retry_counts.get(sd, 0)
+                nd = next_trading_day(calendar, d)
+                if needs_retry and used < retry_unfilled_days and nd is not None:
+                    # 新一轮正式调仓优先，旧指令不跨过新的信号覆盖。
+                    if nd not in regular_exec_days:
+                        exec_map[nd] = sd
+                        retry_counts[sd] = used + 1
+                        risk_log.append({
+                            "date": str(d.date()), "event": "rebalance_retry_scheduled",
+                            "signal_date": str(sd.date()), "execute_date": str(nd.date()),
+                            "attempt": used + 1,
+                        })
         elif stop_exclude:
             ctx = _ExecContext(
                 rules=rules, vol_w=vol_w, lim_up_w=lim_up_w, lim_dn_w=lim_dn_w,
@@ -213,6 +257,11 @@ def run_backtest(
                 "dynamic_cost": cost_bps_wide is not None,
                 "custom_weights": target_weight_wide is not None,
                 "stop_loss_pct": stop_loss_pct,
+                "freeze_targets": freeze_targets,
+                "retry_unfilled_days": retry_unfilled_days,
+                "terminal_value_policy": terminal_value_policy,
+                "distress_terminal_threshold": distress_terminal_threshold,
+                "distress_recovery_pct": distress_recovery_pct,
                 "realistic_rules": rules is not None,
                 "volume_cap": rules.volume_cap_pct if rules is not None else None,
                 "initial_capital": initial_capital,
@@ -250,7 +299,11 @@ def _normalize_last_trade_date(ltd) -> dict:
 def _rebalance(d, sd, shares, cash, open_px, close_ff, prev_close_ff, raw_close, score,
                last_valid, n_hold, cost_rate, eligible_wide, calendar, pos_to_day,
                buffer_mult=1.0, cost_rate_wide=None, target_weight_wide=None,
-               ctx: _ExecContext | None = None, stop_exclude: set[str] | None = None):
+               ctx: _ExecContext | None = None, stop_exclude: set[str] | None = None,
+               freeze_targets: bool = False,
+               terminal_value_policy: str = "last_close",
+               distress_terminal_threshold: float = 90.0,
+               distress_recovery_pct: float = 0.0):
     """在执行日 d 的开盘，把组合调成等权 top N（信号取自 sd 收盘）。"""
     o = open_px.loc[d]
     sc = score.loc[sd]
@@ -261,12 +314,20 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, prev_close_ff, raw_close,
     for b in held:
         lv = last_valid.get(b)
         if lv is None or pos_to_day.get(lv, -1) < pos_d - STALE_DAYS:
-            cash += float(shares[b] * close_ff.loc[d, b])
+            settle_px = float(close_ff.loc[d, b])
+            event = "delisting_settled"
+            if (terminal_value_policy == "distress_zero"
+                    and np.isfinite(settle_px)
+                    and settle_px < distress_terminal_threshold):
+                settle_px *= distress_recovery_pct
+                event = "distress_terminal_settled"
+            cash += float(shares[b] * settle_px)
             shares[b] = 0.0
             if ctx is not None:
                 ctx.risk_log.append({"date": str(d.date()), "bond": str(b),
-                                     "event": "delisting_settled",
-                                     "note": "长期无新价，按最后收盘价清算"})
+                                     "event": event,
+                                     "settlement_price": settle_px,
+                                     "note": "长期无新价，按配置的终值政策清算"})
 
     # 候选：次日有开盘价、有双低分、价格为正，再叠加可选的静态过滤
     tradable = o[o.notna() & (o > 0)].index
@@ -294,7 +355,10 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, prev_close_ff, raw_close,
         # 已经做过选券与过滤，这里再按当日分数筛会把"分数恰好缺失的持仓券"静默
         # 当成 0 权重卖出，topn_weights 的塌缩护栏日恰恰给分数缺失的券保留权重，
         # 旧写法等于把护栏在引擎口再击穿一次（2026-07-05 审查发现）。
-        tw = row.reindex(tradable).fillna(0.0)
+        # 现实模式在信号日已经冻结名单。执行日停牌的目标券必须保留在目标中，
+        # 留作未成交/重试，不能看完开盘结果后瞬间换入候补券。
+        tw = (row.reindex(row.index).fillna(0.0) if freeze_targets
+              else row.reindex(tradable).fillna(0.0))
         if stop_exclude:
             tw.loc[[b for b in stop_exclude if b in tw.index]] = 0.0
         tw = tw[tw > 0]
@@ -341,22 +405,45 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, prev_close_ff, raw_close,
     cost = 0.0
     tw_sum = sum(target_weights.values()) if target_weights is not None else 0.0
     union = set(map(str, target)) | {b for b in shares[shares != 0].index if b in tradable_set}
-    # 按排序遍历：set 迭代顺序随 PYTHONHASHSEED 变，现金按不同顺序累加会产生
-    # 末位浮点噪音，跨进程结果不可复现（2026-07-03 实测同数据基线差 0.65% 净值，
-    # 放大机制见下方尘埃归零注释）。排序后全程逐位可复现。
-    for b in sorted(union):
-        op = o.get(b)
-        if op is None or not np.isfinite(op) or op <= 0:
-            continue  # 停牌：无法成交，保持持有
+    target_set = set(map(str, target))
+
+    def _desired_value(code: str, op: float) -> float:
         if target_weights is not None:
             scale = 1.0
             if port_val > 0 and tw_sum > 0:
                 desired_total = port_val * tw_sum
                 if desired_total > alloc_base:
                     scale = alloc_base / desired_total if desired_total > 0 else 0.0
-            tgt_val = port_val * float(target_weights.get(str(b), 0.0)) * scale
-        else:
-            tgt_val = tgt_each if b in set(map(str, target)) else 0.0
+            value = port_val * float(target_weights.get(str(code), 0.0)) * scale
+            if freeze_targets and rules is not None:
+                # 满仓目标必须先给本次成交的滑点和显式费用留现金，否则最后一只
+                # 会因费用产生机械性“部分成交”，并被误判为真实流动性失败。
+                value /= 1.0 + slip + rules.total_fee_rate
+            return value
+        return tgt_each if code in target_set else 0.0
+
+    # 现实模式必须先卖后买，买入只能使用实际卖出后到账的现金。
+    # 旧基线保持按代码排序，避免改变既有研究结果。
+    ordered = sorted(union)
+    if freeze_targets:
+        def _order_key(code: str):
+            op = o.get(code)
+            if op is None or not np.isfinite(op) or op <= 0:
+                return (2, code)
+            delta = _desired_value(code, float(op)) - shares[code] * float(op)
+            return (0 if delta < 0 else 1, code)
+        ordered = sorted(union, key=_order_key)
+    # 按排序遍历：set 迭代顺序随 PYTHONHASHSEED 变，现金按不同顺序累加会产生
+    # 末位浮点噪音，跨进程结果不可复现（2026-07-03 实测同数据基线差 0.65% 净值，
+    # 放大机制见下方尘埃归零注释）。排序后全程逐位可复现。
+    for b in ordered:
+        op = o.get(b)
+        if op is None or not np.isfinite(op) or op <= 0:
+            if freeze_targets and ctx is not None and (b in target_set or shares[b] != 0.0):
+                ctx.exec_log.append({"date": str(d.date()), "bond": str(b),
+                                     "reason": "suspended"})
+            continue  # 停牌：无法成交，保持持有
+        tgt_val = _desired_value(b, float(op))
 
         cur_val = shares[b] * op
         delta_value = tgt_val - cur_val          # 想交易的市值（按公平开盘价，含正负方向）
@@ -388,6 +475,23 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, prev_close_ff, raw_close,
         # --- 滑点：买入抬价、卖出压价，作为真实现金漏损 ---
         side = "buy" if delta_shares > 0 else "sell"
         exec_px = op * (1 + slip) if side == "buy" else op * (1 - slip)
+        if freeze_targets and rules is not None and delta_shares > 0:
+            unit_cash = exec_px + op * rules.total_fee_rate
+            max_shares = max(cash, 0.0) / unit_cash if unit_cash > 0 else 0.0
+            if delta_shares > max_shares:
+                intended = delta_shares
+                delta_shares = max_shares
+                delta_shares = _round_to_lot(
+                    delta_shares, op, rules, ctx.initial_capital,
+                )
+                ctx.exec_log.append({
+                    "date": str(d.date()), "bond": str(b),
+                    "reason": "cash_constraint_partial_fill",
+                    "intended_shares": float(intended),
+                    "filled_shares": float(delta_shares),
+                })
+                if delta_shares == 0.0:
+                    continue
         cash_flow = -delta_shares * exec_px       # 买入现金流出（负），卖出流入（正）
         gross = abs(delta_shares) * op            # 公平成交额，用于计费
         slip_cost = abs(delta_shares) * abs(exec_px - op)

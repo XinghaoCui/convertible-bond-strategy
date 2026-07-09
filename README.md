@@ -91,6 +91,7 @@ py -3.14 -B -m src.backtest.run_rp_robustness          # RP_three 稳健性检�
 py -3.14 -B -m src.data.fetch_earnings_warning         # 抓业绩预告（供困境筛，无前视困境掩码用）
 py -3.14 -B -m src.backtest.run_earnings_distress      # 业绩预告困境筛违约事件研究闸门（诚实证否）
 py -3.14 -B -m src.backtest.run_stoploss              # 主策略单券止损实验
+py -3.14 -B -m src.reports.realistic_dashboard        # 10万元现实执行私人预览
 py -3.14 -B -m src.reports.build_charts
 py -3.14 -B -m src.paper_trading.run_daily --assume-paper-filled --update-positions
 py -3.14 -B -m src.paper_trading.evening_loop          # 晚间闭环一条龙（数据/面板/信号/日报/仪表盘）
@@ -129,7 +130,7 @@ py -3.14 -B -m unittest discover -s tests
 多方向优化、第二层重点优化、第三层收益/回撤优化、参数稳健性检查
 实盘前执行可行性统一实验、高优先级执行/数据/组合优化补测
 纸面模拟日报、周报、可视化仪表盘、聚宽外部模拟盘脚本
-两次全仓库逐行审查（2026-07-03 三轮、2026-07-05 复审 33 处修复），当前 176 个单元测试
+两次全仓库逐行审查（2026-07-03 三轮、2026-07-05 复审 33 处修复），当前 180 个单元测试
 ```
 
 最近三个里程碑：
@@ -299,6 +300,8 @@ stk_mom 正股动量第四腿（RP_four）：reject。OOS 夏普不升反降（-
 
 止损实验（2026-07-08）：主策略单券追踪止损已接入统一回测引擎并跑完 8%/10%/15% 三档。8% 和 10% 显著变差；15% 只小幅降低全样本回撤，但 CAGR、夏普和 OOS 夏普都低于无止损。结论是不把价格止损并入 baseline_buffer，详见 `docs/stoploss.md`。
 
+现实执行实验（2026-07-09）：在独立私人预览中加入10万元整手、信号日冻结、先卖后买、现金约束、12bp滑点、1%日成交量容量、未成交重试和困境终值压力情景。CAGR 18.54%→14.16%，回撤 -16.61%→-18.88%，夏普 1.43→1.10。暂不替换正式仪表盘，详见 `docs/realistic_backtest.md`。
+
 当前不直接上实盘。更准确的判断是：
 
 ```text
@@ -419,6 +422,7 @@ docs/maturity_buffer_ablation.md  到期过滤×缓冲带真全域消融（阶�
 docs/tail_credit_guard.md         信用尾部/防爆雷：正股质量筛（唯一通过判据的手段）
 docs/factor_scan_2026-07.md       因子扫描 + 前沿外推诚实结论（含业绩预告困境筛大工程到闸门证否）
 docs/stoploss.md                  主策略单券止损实验（2026-07-08，结论为不纳入主策略）
+docs/realistic_backtest.md        10万元现实执行实验与私人预览仪表盘口径
 docs/multi_leg_research.md        多腿组合研究（RP_three：从双低瓶颈到风险平价组合）
 docs/charts.md                    图表索引
 docs/paper_trading.md             模拟盘环境
