@@ -34,6 +34,12 @@ class TestForwardReturn(unittest.TestCase):
         # i=3: i+h=6 >= n=6, 真末端截断 -> NaN
         self.assertTrue(np.isnan(fr["A"].iloc[3]))
 
+    def test_disappearance_immediately_after_base_carries_base_price(self):
+        idx = pd.date_range("2023-01-02", periods=4, freq="D")
+        price = pd.DataFrame({"A": [70.0, np.nan, np.nan, np.nan]}, index=idx)
+        fr = _forward_return(price, 2)
+        self.assertEqual(fr["A"].iloc[0], 0.0)
+
 
 class TestForwardTail(unittest.TestCase):
     def test_detects_dip_within_window(self):
@@ -43,6 +49,16 @@ class TestForwardTail(unittest.TestCase):
         self.assertEqual(tail["A"].iloc[0], 1.0)   # 未来两日含 79 < 80
         self.assertEqual(tail["A"].iloc[2], 0.0)   # 未来两日 [120,90] 无跌破
         self.assertTrue(np.isnan(tail["A"].iloc[3]))  # 末端不足 h
+
+    def test_disappearance_uses_last_known_base_for_tail_state(self):
+        idx = pd.date_range("2023-01-02", periods=4, freq="D")
+        price = pd.DataFrame({
+            "low": [70.0, np.nan, np.nan, np.nan],
+            "high": [100.0, np.nan, np.nan, np.nan],
+        }, index=idx)
+        tail = _forward_tail(price, 2, level=80.0)
+        self.assertEqual(tail["low"].iloc[0], 1.0)
+        self.assertEqual(tail["high"].iloc[0], 0.0)
 
 
 if __name__ == "__main__":

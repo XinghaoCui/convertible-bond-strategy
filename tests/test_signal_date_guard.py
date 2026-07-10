@@ -12,7 +12,12 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from src.paper_trading.generate_signals import _choose_date, _rp_three_signal_date
+from src.paper_trading.generate_signals import (
+    _choose_date,
+    _choose_weekly_date,
+    _is_weekly_signal_day,
+    _rp_three_signal_date,
+)
 
 
 def _make_panels():
@@ -87,6 +92,35 @@ class TestRpThreeSignalDateGuard(unittest.TestCase):
         prem = pd.DataFrame(20.0, index=dates, columns=bonds)
         chosen = _rp_three_signal_date(prem, prefer=dates[-1])
         self.assertEqual(chosen, dates[-1])
+
+
+class TestWeeklySignalDate(unittest.TestCase):
+    def test_regular_thursday_is_not_signal_day_but_friday_is(self):
+        calendar = list(pd.bdate_range("2026-07-06", "2026-07-13"))
+        self.assertFalse(_is_weekly_signal_day(pd.Timestamp("2026-07-09"), calendar))
+        self.assertTrue(_is_weekly_signal_day(pd.Timestamp("2026-07-10"), calendar))
+
+    def test_holiday_shortened_thursday_is_signal_day(self):
+        calendar = list(pd.to_datetime([
+            "2026-07-06", "2026-07-07", "2026-07-08", "2026-07-09", "2026-07-13",
+        ]))
+        self.assertTrue(_is_weekly_signal_day(pd.Timestamp("2026-07-09"), calendar))
+
+    def test_non_week_end_latest_data_rolls_back_to_previous_friday(self):
+        dates = pd.bdate_range("2026-06-29", "2026-07-09")
+        score = pd.DataFrame(100.0, index=dates, columns=["A", "B"])
+        close = pd.DataFrame(110.0, index=dates, columns=["A", "B"])
+        calendar = list(pd.bdate_range("2026-06-29", "2026-07-13"))
+        chosen = _choose_weekly_date(score, close, None, trade_dates=calendar)
+        self.assertEqual(chosen, pd.Timestamp("2026-07-03"))
+
+    def test_friday_latest_data_is_used(self):
+        dates = pd.bdate_range("2026-06-29", "2026-07-10")
+        score = pd.DataFrame(100.0, index=dates, columns=["A", "B"])
+        close = pd.DataFrame(110.0, index=dates, columns=["A", "B"])
+        calendar = list(pd.bdate_range("2026-06-29", "2026-07-13"))
+        chosen = _choose_weekly_date(score, close, None, trade_dates=calendar)
+        self.assertEqual(chosen, pd.Timestamp("2026-07-10"))
 
 
 if __name__ == "__main__":

@@ -15,6 +15,9 @@
     幂等：已写进 trades.csv 的 order_id 不会重复记录（复用 prepare_fills 去重），
       计划任务错过后重跑、一天跑多次都安全。
     没有报价的券跳过并警告，绝不硬造价格。
+    盘口新鲜度护栏（SPOT 模式）：spot 的 ticktime 只有时分秒无日期，对停牌/退市券会
+      返回上一交易日残留快照。ticktime 晚于当前运行时刻、或早于 09:25 集合竞价出价的
+      券判为陈旧，剔除不成交，避免把昨收当今日成交价污染新旧两条台账。
 """
 from __future__ import annotations
 
@@ -31,6 +34,8 @@ from src.paper_trading.prepare_fills import commit_fills, gather_pending
 
 # 实时盘口窗口：计划任务 09:35 触发；迟到 10:15 以内仍算"执行时点附近"
 SPOT_WINDOW = (dt.time(9, 30), dt.time(10, 15))
+# 集合竞价出开盘价的时刻：正常交易的券当日 ticktime 不应早于此
+AUCTION_OPEN = dt.time(9, 25)
 CALENDAR_PATH = DATA_DIR / "trade_calendar.csv"
 CALENDAR_TTL_DAYS = 30
 
@@ -106,11 +111,57 @@ def _build_fills(pending: pd.DataFrame, quotes: dict[str, dict], mode: str,
     return pd.DataFrame(rows, columns=TRADE_COLUMNS), missing
 
 
-def _fetch_quotes() -> dict[str, dict]:
-    """抓新浪可转债实时表，转成 {6位代码: {buy/sell/trade/open/ticktime}}。"""
-    import akshare as ak
+def _parse_ticktime(value) -> dt.time | None:
+    """解析盘口时间戳 'HH:MM:SS'。无法解析返回 None。"""
+    s = str(value).strip()
+    if not s:
+        return None
+    try:
+        return dt.datetime.strptime(s.split(".")[0], "%H:%M:%S").time()
+    except (ValueError, TypeError):
+        return None
 
-    df = ak.bond_zh_hs_cov_spot()
+
+def _quote_is_stale(quote: dict, mode: str, now: dt.time) -> bool:
+    """SPOT 模式下判断这条盘口是不是陈旧残留快照，不能当今日成交价用。
+
+    新浪 spot 的 ticktime 只有时分秒、没有日期；对停牌/无成交/退市券它会返回
+    上一交易日的最后状态（买卖一常为 0、只剩昨收 trade）。用两条"物理上不可能是
+    今日有效行情"的硬判据识别，几乎无误伤：
+      - ticktime 晚于当前运行时刻：今天不可能已产生未来时间的成交 → 昨日残留；
+      - ticktime 早于 09:25 集合竞价出价：今天连开盘竞价都没参与 → 停牌/无成交。
+    OPEN 模式取今开、且补跑时刻本就晚于盘中，ticktime 判据不适用，一律不判陈旧。
+    ticktime 缺失或无法解析时无法证明报价属于今天，SPOT 模式按陈旧报价拒绝。
+    """
+    if mode != "SPOT":
+        return False
+    tick = _parse_ticktime(quote.get("ticktime"))
+    if tick is None:
+        return True
+    return tick > now or tick < AUCTION_OPEN
+
+
+def _filter_fresh_quotes(quotes: dict[str, dict], mode: str,
+                         now: dt.time) -> tuple[dict[str, dict], list[str]]:
+    """剔除陈旧盘口，返回 (可用报价, 被剔除的代码清单)。护新旧两条成交线。"""
+    fresh, stale = {}, []
+    for code, quote in quotes.items():
+        if _quote_is_stale(quote, mode, now):
+            stale.append(code)
+        else:
+            fresh[code] = quote
+    return fresh, stale
+
+
+def _fetch_quotes(fetcher=None) -> dict[str, dict]:
+    """抓新浪可转债实时表，转成 {6位代码: {buy/sell/trade/open/ticktime}}。"""
+    if fetcher is None:
+        import akshare as ak
+
+        fetcher = ak.bond_zh_hs_cov_spot
+    from src.data.daily import _retry
+
+    df = _retry(fetcher, "可转债实时盘口")
     out: dict[str, dict] = {}
     for _, r in df.iterrows():
         code = normalize_bond_code(r.get("code", r.get("symbol", "")))
@@ -184,6 +235,10 @@ def run(dry_run: bool = False, now: dt.datetime | None = None) -> dict:
         return {"committed": 0, "reason": "before_open"}
 
     quotes = _fetch_quotes()
+    quotes, stale = _filter_fresh_quotes(quotes, mode, now.time())
+    if stale:
+        print(f"[auto_fills] 剔除 {len(stale)} 只陈旧盘口（ticktime 非今日有效行情，"
+              f"停牌/无成交/退市残留），不当今日成交价：{stale}")
     fills, missing = _build_fills(todo, quotes, mode, today) if not todo.empty else (
         pd.DataFrame(columns=TRADE_COLUMNS), []
     )

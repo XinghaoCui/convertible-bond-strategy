@@ -103,11 +103,15 @@ def migrate_from_legacy(capital: float = CAPITAL, overwrite: bool = False,
                                 universe["bond_name"].fillna("").astype(str)))
     accounts, positions = [], []
     for strategy, group in legacy.groupby("strategy"):
+        group = group.copy()
+        raw_weights = pd.to_numeric(group["current_weight"], errors="coerce").clip(lower=0.0)
+        weight_sum = float(raw_weights.fillna(0.0).sum())
+        scale = 1.0 / weight_sum if weight_sum > 1.0 else 1.0
         spent = 0.0
         rows = []
-        for _, row in group.iterrows():
+        for row_pos, (_, row) in enumerate(group.iterrows()):
             price = pd.to_numeric(row.get("last_price"), errors="coerce")
-            weight = pd.to_numeric(row.get("current_weight"), errors="coerce")
+            weight = raw_weights.iloc[row_pos] * scale
             if pd.isna(price) or price <= 0 or pd.isna(weight) or weight <= 0:
                 continue
             shares = _floor_lot(capital * float(weight) / float(price))
@@ -153,21 +157,37 @@ def stage_orders(strategy: str, signal_date: str, target: pd.Series,
     """冻结目标并生成整手订单，旧未完成指令由新信号覆盖。"""
     if not is_initialized():
         return pd.DataFrame(columns=PENDING_COLUMNS)
+    target = pd.Series(
+        pd.to_numeric(target, errors="coerce").fillna(0.0).to_numpy(),
+        index=[str(code).zfill(6) for code in target.index],
+        dtype=float,
+    ).groupby(level=0).sum().clip(lower=0.0)
+    target_sum = float(target.sum())
+    if target_sum > 1.0:
+        target = target / target_sum
     account, positions = _strategy_state(strategy)
     cash = float(account["cash"])
     pos = positions.set_index("bond_code") if len(positions) else pd.DataFrame()
     current_value = 0.0
-    for code, row in positions.iterrows():
-        px = float(price_map.get(str(row["bond_code"]), row["last_price"]))
+    for _, row in positions.iterrows():
+        code = str(row["bond_code"])
+        px = pd.to_numeric(price_map.get(code), errors="coerce")
+        if pd.isna(px) or px <= 0:
+            px = pd.to_numeric(row["last_price"], errors="coerce")
+        if pd.isna(px) or px <= 0:
+            raise ValueError(f"持仓 {code} 同时缺少面板价和账面最后价，无法冻结目标")
         current_value += float(row["shares"]) * px
     nav = cash + current_value
     codes = sorted(set(map(str, target.index)) | set(positions["bond_code"].astype(str)))
     now = dt.datetime.now().isoformat(timespec="seconds")
     rows = []
     for code in codes:
-        price = float(price_map.get(code, np.nan))
-        if not np.isfinite(price) or price <= 0:
+        price = pd.to_numeric(price_map.get(code), errors="coerce")
+        if (pd.isna(price) or price <= 0) and code in pos.index:
+            price = pd.to_numeric(pos.loc[code, "last_price"], errors="coerce")
+        if pd.isna(price) or price <= 0:
             continue
+        price = float(price)
         current_shares = int(float(pos.loc[code, "shares"])) if code in pos.index else 0
         target_weight = float(target.get(code, 0.0))
         target_shares = _floor_lot(nav * target_weight / price)
@@ -307,7 +327,7 @@ def execute_pending(quotes: dict[str, dict], mode: str, today: dt.date | None = 
                     affordable = _floor_lot(cash / (price * (1 + FEE_RATE)))
                     fill_shares = _floor_lot(min(remaining, capacity, affordable))
                 if fill_shares <= 0:
-                    reason = "cash_or_capacity"
+                    reason = reason or "cash_or_capacity"
         if fill_shares > 0:
             gross = fill_shares * price
             fee = gross * FEE_RATE
@@ -435,6 +455,23 @@ def apply_corporate_actions(as_of: str) -> dict:
     due_actions["_event_date"] = pd.to_datetime(due_actions["date"], errors="coerce")
     due_actions["_priority"] = due_actions["event_type"].astype(str).str.upper().ne("COUPON").astype(int)
     due_actions = due_actions.sort_values(["_event_date", "_priority", "event_id"])
+    seen_event_ids = set(
+        actions.loc[actions["status"].eq("APPLIED"), "event_id"].astype(str).str.strip()
+    )
+    valid_indices = []
+    for idx, event in due_actions.iterrows():
+        event_id = str(event["event_id"]).strip()
+        if not event_id or event_id in seen_event_ids:
+            reason = "missing_event_id" if not event_id else "duplicate_event_id"
+            actions.loc[idx, ["status", "notes", "applied_at"]] = [
+                "FAILED", f"{event.get('notes', '')}|{reason}".strip("|"),
+                dt.datetime.now().isoformat(timespec="seconds"),
+            ]
+            failed += 1
+            continue
+        seen_event_ids.add(event_id)
+        valid_indices.append(idx)
+    due_actions = due_actions.loc[valid_indices]
     for idx, event in due_actions.iterrows():
         strategy = event["strategy"]
         code = str(event["bond_code"]).zfill(6)
@@ -483,7 +520,6 @@ def snapshot_from_panel(as_of: str | None = None) -> pd.DataFrame:
     if panel.empty:
         return pd.DataFrame(columns=NAV_COLUMNS)
     mark_date = pd.Timestamp(panel["date"].max()).date().isoformat()
-    apply_corporate_actions(mark_date)
     existing_nav = _read(NAV_PATH, NAV_COLUMNS)
     migration_same_day = existing_nav[
         existing_nav["date"].eq(mark_date)

@@ -10,8 +10,11 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from src.paper_trading.generate_signals import _should_skip_existing
+import pandas as pd
+
+from src.paper_trading.generate_signals import _repair_realistic_orders, _should_skip_existing
 
 
 class TestSignalOnce(unittest.TestCase):
@@ -30,6 +33,27 @@ class TestSignalOnce(unittest.TestCase):
             out_dir = Path(td)
             (out_dir / "orders.csv").write_text("order_id\n", encoding="utf-8")
             self.assertFalse(_should_skip_existing(out_dir, regenerate=True))
+
+    def test_missing_realistic_sidecar_is_rebuilt_from_frozen_legacy_orders(self):
+        from src.paper_trading import realistic_account
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "2026-07-09" / "s"
+            out_dir.mkdir(parents=True)
+            pd.DataFrame([{
+                "signal_date": "2026-07-09", "bond_code": "110001", "bond_name": "A",
+                "target_weight": 0.5, "planned_price": 100.0,
+            }]).to_csv(out_dir / "orders.csv", index=False)
+            staged = pd.DataFrame(columns=realistic_account.PENDING_COLUMNS)
+
+            with (mock.patch.object(realistic_account, "is_initialized", return_value=True),
+                  mock.patch.object(realistic_account, "stage_orders", return_value=staged) as stage):
+                _repair_realistic_orders(out_dir, "s")
+
+            self.assertTrue((out_dir / "orders_realistic.csv").exists())
+            args = stage.call_args.args
+            self.assertEqual(args[0:2], ("s", "2026-07-09"))
+            self.assertEqual(float(args[2]["110001"]), 0.5)
 
 
 if __name__ == "__main__":

@@ -14,7 +14,9 @@ import json
 from src.backtest.benchmark import load_cbond_index
 from src.backtest.loader import aligned_wides
 from src.backtest.metrics import compute_metrics
+from src.backtest.realistic import execution_wides
 from src.backtest.runner import run_cb_backtest
+from src.backtest.trading_rules import CBTradingRules
 from src.config import REPORTS_DIR, ensure_dirs
 from src.strategy.filters import main_strategy_eligible
 from src.strategy.signals import make_score
@@ -23,6 +25,15 @@ IS_END = "2022-12-31"
 OOS_START = "2023-01-01"
 STOP_LEVELS = [0.08, 0.10, 0.15]
 BASE = {"n_hold": 20, "freq": "W", "cost_bps": 10.0, "buffer_mult": 2.0}
+STOPLOSS_RULES = CBTradingRules(
+    commission_rate=0.001,
+    exchange_fee_rate=0.0,
+    regulatory_fee_rate=0.0,
+    stamp_tax_rate=0.0,
+    slippage_bps=0.0,
+    min_lot=1,
+    volume_cap_pct=None,
+)
 
 
 def run() -> dict:
@@ -32,6 +43,7 @@ def run() -> dict:
     raw = make_score("raw").reindex(index=close_w.index, columns=close_w.columns)
     eligible = main_strategy_eligible(raw)
     bench = load_cbond_index()
+    _, limit_up, limit_down = execution_wides(open_w, close_w)
 
     specs = [("baseline_buffer", "主策略，无止损", None)]
     specs.extend((f"baseline_stop_{int(level * 100)}", f"主策略 + 单券{int(level * 100)}%止损", level)
@@ -42,7 +54,9 @@ def run() -> dict:
     print("[stoploss] running baseline stop-loss experiment...")
     for key, label, stop in specs:
         result = run_cb_backtest(raw, open_w, close_w, eligible_wide=eligible,
-                                 stop_loss_pct=stop, **BASE)
+                                 stop_loss_pct=stop, rules=STOPLOSS_RULES,
+                                 limit_up_wide=limit_up, limit_down_wide=limit_down,
+                                 **BASE)
         row = _pack(key, label, stop, result, bench)
         rows.append(row)
         navs[key] = result.nav
@@ -52,7 +66,8 @@ def run() -> dict:
 
     res = {
         "params": {**BASE, "oos_start": OOS_START, "stop_levels": STOP_LEVELS,
-                   "rule": "single-bond trailing close stop, next-open execution, cash until next weekly rebalance"},
+                   "rule": "single-bond trailing close stop, next-open execution, cash until next weekly rebalance",
+                   "execution": "10bp explicit fee; known daily price-limit blocks; no volume cap"},
         "rows": rows,
         "verdict": _verdict(rows),
     }
@@ -106,7 +121,7 @@ def _verdict(rows: list[dict]) -> list[str]:
 def _write_report(res: dict, today: str) -> None:
     lines = ["# 主策略单券止损实验\n"]
     lines.append("口径：baseline_buffer，N=20，周度调仓，缓冲带x2，正股质量筛，10bp 成本。")
-    lines.append("止损规则：持仓后最高有效收盘价回撤达到阈值，收盘确认，下一交易日开盘卖出，卖出后保留现金到下一次正常周度调仓。\n")
+    lines.append("止损规则：持仓后最高有效收盘价回撤达到阈值，收盘确认，下一交易日开盘卖出，卖出后保留现金到下一次正常周度调仓。执行层使用显式单边10bp费用和已有日线涨跌停近似；停牌、跌停不虚构成交，但仍不含盘中排队和成交量约束。\n")
     lines.append("| 策略 | 全样本 CAGR% | 全样本回撤% | 全样本夏普 | 年换手% | OOS CAGR% | OOS 回撤% | OOS 夏普 | 触发 | 执行 |")
     lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for row in res["rows"]:

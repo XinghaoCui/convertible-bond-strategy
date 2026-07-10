@@ -8,6 +8,8 @@
 from __future__ import annotations
 
 import unittest
+import tempfile
+from pathlib import Path
 from unittest import mock
 
 from src.paper_trading import run_daily
@@ -32,6 +34,39 @@ class TestMaybeBuildDashboard(unittest.TestCase):
             path = run_daily._maybe_build_dashboard(enabled=True)
         self.assertIsNone(path)
 
+
+class TestDailyAccountOrdering(unittest.TestCase):
+    def test_realistic_account_is_marked_before_signal_generation(self):
+        events = []
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "reports").mkdir()
+            signal_paths = {
+                "orders": root / "paper" / "2026-07-09" / "s" / "orders.csv",
+                "candidates": root / "candidates.csv",
+                "trades_template": root / "trades_template.csv",
+                "summary": root / "summary.md",
+            }
+
+            def generate(**_kwargs):
+                self.assertTrue(_kwargs["weekly_only"])
+                events.append("signal")
+                return signal_paths
+
+            row = {"signal_date": "2026-07-09", "strategy": "s"}
+            with (mock.patch.object(run_daily, "PAPER_DIR", root / "paper"),
+                  mock.patch.object(run_daily, "REPORTS_DIR", root / "reports"),
+                  mock.patch.object(run_daily, "ensure_dirs"),
+                  mock.patch.object(run_daily, "_mark_realistic_accounts",
+                                    side_effect=lambda _date: events.append("mark")),
+                  mock.patch.object(run_daily.generate_signals, "run", side_effect=generate),
+                  mock.patch.object(run_daily, "_strategy_row", return_value=row),
+                  mock.patch.object(run_daily, "_plot_daily", return_value={}),
+                  mock.patch.object(run_daily, "_render_summary", return_value="ok")):
+                run_daily.run(strategies=["s"], date="2026-07-09",
+                              skip_review=True, build_dashboard=False)
+
+        self.assertEqual(events, ["mark", "signal"])
 
 if __name__ == "__main__":
     unittest.main()

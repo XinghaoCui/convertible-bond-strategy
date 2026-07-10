@@ -81,7 +81,7 @@ table{{border-collapse:collapse;width:100%;background:#fff}} td,th{{border:1px s
 <h2>参数</h2><table>
 <tr><th>资金</th><td>{cfg['initial_capital']:,.0f}元</td><th>整手</th><td>{rules['min_lot']}张</td></tr>
 <tr><th>额外滑点</th><td>{rules['slippage_bps']}bp/边</td><th>显式费用</th><td>{(rules['commission_rate']+rules['exchange_fee_rate']+rules['regulatory_fee_rate'])*10000:.1f}bp/边</td></tr>
-<tr><th>容量</th><td>日成交量的{rules['volume_cap_pct']:.2%}</td><th>重试</th><td>{cfg['retry_unfilled_days']}个交易日</td></tr>
+<tr><th>容量</th><td>上一交易日已完成成交量的{rules['volume_cap_pct']:.2%}</td><th>重试</th><td>{cfg['retry_unfilled_days']}个交易日，仅未解决券</td></tr>
 <tr><th>执行</th><td>名单冻结、先卖后买</td><th>现金</th><td>不得为负</td></tr>
 <tr><th>尾部压力</th><td colspan="3">长期无新价且末价低于{cfg['distress_terminal_threshold']:.0f}元，按零回收</td></tr>
 </table><div class="note">滑点校准样本{cal['n']}笔，中位{cal['median_bps']}bp，P75 {cal['p75_bps']}bp，采用{cal['used_bps']}bp。{cal['note']}。</div>

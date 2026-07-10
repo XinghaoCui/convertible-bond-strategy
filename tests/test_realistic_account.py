@@ -64,6 +64,21 @@ class TestRealisticAccount(unittest.TestCase):
         self.assertAlmostEqual(float(account["cash"]), 1030.0)
         self.assertEqual(account["source"], "MIGRATED_WEIGHT_SNAPSHOT")
 
+    def test_migration_normalizes_overweight_snapshot_instead_of_creating_money(self):
+        pd.DataFrame([
+            {"strategy": "s", "bond_code": "110001", "current_weight": 0.8,
+             "target_weight": 0.8, "last_price": 100.0},
+            {"strategy": "s", "bond_code": "110002", "current_weight": 0.8,
+             "target_weight": 0.8, "last_price": 100.0},
+        ]).to_csv(ra.LEGACY_POSITIONS_PATH, index=False)
+
+        ra.migrate_from_legacy(as_of="2026-07-09")
+
+        positions = ra._read(ra.POSITIONS_PATH, ra.POSITION_COLUMNS)
+        account = ra._read(ra.ACCOUNTS_PATH, ra.ACCOUNT_COLUMNS).iloc[0]
+        self.assertEqual(float(positions["market_value"].sum()) + float(account["cash"]),
+                         100_000.0)
+
     def test_stage_orders_freezes_whole_lot_targets(self):
         self._write_state(cash=90_000.0, shares=100)
         target = pd.Series({"110001": 0.4, "110002": 0.6})
@@ -74,6 +89,25 @@ class TestRealisticAccount(unittest.TestCase):
         self.assertTrue((pd.to_numeric(orders["target_shares"]) % 10 == 0).all())
         self.assertTrue((orders["signal_date"] == "2026-07-08").all())
         self.assertIn("target_weight", orders.columns)
+
+    def test_stage_orders_normalizes_target_weights_above_one(self):
+        self._write_state(cash=100_000.0, shares=0)
+        orders = ra.stage_orders(
+            "s", "2026-07-08", pd.Series({"110001": 0.8, "110002": 0.8}),
+            {"110001": 100.0, "110002": 100.0},
+        )
+        self.assertAlmostEqual(float(orders["target_weight"].sum()), 1.0)
+        self.assertEqual(int(orders["target_shares"].sum()), 1000)
+
+    def test_missing_panel_price_still_stages_sell_from_last_account_price(self):
+        self._write_state(cash=90_000.0, shares=100)
+
+        orders = ra.stage_orders("s", "2026-07-09", pd.Series(dtype=float), {})
+
+        self.assertEqual(len(orders), 1)
+        self.assertEqual(orders.iloc[0]["action"], "SELL")
+        self.assertEqual(int(orders.iloc[0]["planned_shares"]), 100)
+        self.assertEqual(float(orders.iloc[0]["planned_price"]), 100.0)
 
     def test_sell_first_funds_buy_and_cash_never_goes_negative(self):
         self._write_state(cash=0.0, shares=100)
@@ -115,6 +149,19 @@ class TestRealisticAccount(unittest.TestCase):
         self.assertEqual(pending["status"], "FAILED")
         self.assertEqual(pending["last_reason"], "no_quote_or_suspended")
 
+    def test_missing_volume_reason_is_not_overwritten(self):
+        self._write_state(cash=100_000.0, shares=0)
+        ra._write(ra.PENDING_PATH, pd.DataFrame([
+            self._order("buy", "110002", "BUY", 100, target_weight=0.1),
+        ]), ra.PENDING_COLUMNS)
+        quotes = {"110002": {"sell": 100.0, "trade": 100.0}}
+
+        with patch.object(ra, "_previous_close_map", return_value={}):
+            ra.execute_pending(quotes, "SPOT", dt.date(2026, 7, 9))
+
+        pending = ra._read(ra.PENDING_PATH, ra.PENDING_COLUMNS).iloc[0]
+        self.assertEqual(pending["last_reason"], "no_reliable_volume")
+
     def test_corporate_actions_are_explicit_and_idempotent(self):
         self._write_state(cash=90_000.0, shares=100)
         events = pd.DataFrame([
@@ -138,6 +185,23 @@ class TestRealisticAccount(unittest.TestCase):
         self.assertEqual(final["applied"], 1)
         self.assertAlmostEqual(float(account["cash"]), 92_100.0)
         self.assertTrue(positions.empty)
+
+    def test_duplicate_corporate_action_id_is_paid_only_once(self):
+        self._write_state(cash=90_000.0, shares=100)
+        duplicate = {
+            "event_id": "coupon", "date": "2026-07-09", "strategy": "s",
+            "bond_code": "110001", "event_type": "COUPON", "cash_per_share": 1.0,
+            "status": "PLANNED", "notes": "net cash", "applied_at": "",
+        }
+        ra._write(ra.ACTIONS_PATH, pd.DataFrame([duplicate, duplicate]), ra.ACTION_COLUMNS)
+
+        result = ra.apply_corporate_actions("2026-07-09")
+
+        account = ra._read(ra.ACCOUNTS_PATH, ra.ACCOUNT_COLUMNS).iloc[0]
+        actions = ra._read(ra.ACTIONS_PATH, ra.ACTION_COLUMNS)
+        self.assertEqual(result, {"applied": 1, "failed": 1})
+        self.assertEqual(float(account["cash"]), 90_100.0)
+        self.assertEqual(set(actions["status"]), {"APPLIED", "FAILED"})
     def test_next_signal_reads_actual_account_weights(self):
         self._write_state(cash=90_000.0, shares=100)
         weights = ra.current_weights("s")
@@ -157,6 +221,32 @@ class TestRealisticAccount(unittest.TestCase):
         self.assertAlmostEqual(float(marked.iloc[0]["nav"]), 100_500.0)
         nav = ra._read(ra.NAV_PATH, ra.NAV_COLUMNS)
         self.assertEqual(nav.iloc[-1]["source"], "PANEL_CLOSE")
+
+    def test_migration_day_snapshot_does_not_apply_corporate_action(self):
+        self._write_state(cash=90_000.0, shares=100)
+        daily = ra.DATA_DIR / "daily"
+        daily.mkdir(parents=True)
+        pd.DataFrame([{
+            "date": "2026-07-09", "bond_code": "110001", "bond_price": 100.0,
+        }]).to_csv(daily / "double_low_panel.csv", index=False)
+        ra._write(ra.NAV_PATH, pd.DataFrame([{
+            "date": "2026-07-09", "strategy": "s", "nav": 100_000.0,
+            "cash": 90_000.0, "market_value": 10_000.0,
+            "source": "MIGRATED_WEIGHT_SNAPSHOT",
+        }]), ra.NAV_COLUMNS)
+        ra._write(ra.ACTIONS_PATH, pd.DataFrame([{
+            "event_id": "coupon", "date": "2026-07-09", "strategy": "s",
+            "bond_code": "110001", "event_type": "COUPON", "cash_per_share": 1.0,
+            "status": "PLANNED", "notes": "net cash", "applied_at": "",
+        }]), ra.ACTION_COLUMNS)
+
+        marked = ra.snapshot_from_panel("2026-07-09")
+
+        account = ra._read(ra.ACCOUNTS_PATH, ra.ACCOUNT_COLUMNS).iloc[0]
+        action = ra._read(ra.ACTIONS_PATH, ra.ACTION_COLUMNS).iloc[0]
+        self.assertEqual(marked.iloc[0]["source"], "MIGRATED_WEIGHT_SNAPSHOT")
+        self.assertEqual(float(account["cash"]), 90_000.0)
+        self.assertEqual(action["status"], "PLANNED")
     def test_nan_book_price_falls_back_to_last(self):
         market, execution, source = ra._quote_price(
             "BUY", {"sell": float("nan"), "trade": 101.2}, "SPOT",

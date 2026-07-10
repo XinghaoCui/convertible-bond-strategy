@@ -119,6 +119,7 @@ def _strategy_day(day: dt.date, strategy: str, order_path: Path,
         "filled_count": int(status_counts.get("FILLED", 0) + status_counts.get("PARTIAL", 0)),
         "skipped_count": int(sum(status_counts.get(s, 0) for s in SKIPPED_STATUSES)),
         "avg_slippage_bp": float(slip.mean()) if len(slip) else pd.NA,
+        "median_slippage_bp": float(slip.median()) if len(slip) else pd.NA,
         "worst_slippage_bp": float(slip.max()) if len(slip) else pd.NA,
         "status_note": status_note,
         "orders": order_path,
@@ -260,10 +261,11 @@ def _render_report(start_date: dt.date, end_date: dt.date, strategies: list[str]
     display = df[[
         "signal_date", "strategy", "order_count", "buy_count", "sell_count",
         "planned_turnover", "target_exposure", "filled_count", "skipped_count",
-        "avg_slippage_bp", "worst_slippage_bp", "status_note",
+        "median_slippage_bp", "avg_slippage_bp", "worst_slippage_bp", "status_note",
     ]].copy()
     display["planned_turnover"] = display["planned_turnover"].map(lambda x: f"{x:.2%}")
     display["target_exposure"] = display["target_exposure"].map(lambda x: f"{x:.2%}")
+    display["median_slippage_bp"] = display["median_slippage_bp"].map(_format_optional_bp)
     display["avg_slippage_bp"] = display["avg_slippage_bp"].map(_format_optional_bp)
     display["worst_slippage_bp"] = display["worst_slippage_bp"].map(_format_optional_bp)
 

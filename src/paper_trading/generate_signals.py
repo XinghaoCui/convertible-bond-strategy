@@ -35,6 +35,7 @@ from src.strategy.timing import exposure_from_trend
 PAPER_DIR = DATA_DIR / "paper"
 POSITIONS_PATH = PAPER_DIR / "positions.csv"
 TRADES_PATH = PAPER_DIR / "trades.csv"
+TRADE_CALENDAR_PATH = DATA_DIR / "trade_calendar.csv"
 
 POSITION_COLUMNS = [
     "strategy", "bond_code", "current_weight", "target_weight", "shares", "last_price", "updated_at",
@@ -66,8 +67,67 @@ def _existing_paths(out_dir: Path) -> dict[str, Path]:
     return paths
 
 
+def _repair_realistic_orders(out_dir: Path, strategy: str) -> None:
+    """补建曾因侧车异常缺失的整手订单，不改写已经冻结的旧权重信号。"""
+    legacy_path = out_dir / "orders.csv"
+    realistic_path = out_dir / "orders_realistic.csv"
+    if realistic_path.exists() or not legacy_path.exists():
+        return
+    try:
+        from src.paper_trading import realistic_account
+
+        if not realistic_account.is_initialized():
+            return
+        orders = pd.read_csv(legacy_path, dtype={"bond_code": str})
+        if "bond_code" not in orders or "target_weight" not in orders:
+            return
+        orders["bond_code"] = orders["bond_code"].astype(str).str.zfill(6)
+        signal_raw = (orders["signal_date"] if "signal_date" in orders
+                      else pd.Series(dtype=object))
+        signal_dates = pd.to_datetime(signal_raw, errors="coerce").dropna()
+        signal_date = (signal_dates.iloc[0].date().isoformat()
+                       if len(signal_dates) else out_dir.parent.name)
+
+        # stage_orders 会覆盖同策略的活动余单。若这份信号已经进过现实账，侧车只从
+        # 现有订单状态恢复；若已有更新信号在执行，绝不让旧目录的补建覆盖它。
+        pending = realistic_account._read(  # noqa: SLF001 - same-package recovery path
+            realistic_account.PENDING_PATH, realistic_account.PENDING_COLUMNS,
+        )
+        strategy_rows = pending[pending["strategy"].eq(strategy)].copy()
+        same_signal = strategy_rows[strategy_rows["signal_date"].eq(signal_date)]
+        if not same_signal.empty:
+            same_signal.to_csv(realistic_path, index=False, encoding="utf-8-sig")
+            return
+        active = strategy_rows[strategy_rows["status"].isin(["PLANNED", "PARTIAL"])].copy()
+        active_dates = pd.to_datetime(active["signal_date"], errors="coerce")
+        if active_dates.gt(pd.Timestamp(signal_date)).any():
+            print(f"[paper] 跳过旧信号 {signal_date} 的整手订单补建：已有更新指令在执行")
+            return
+
+        weights = pd.to_numeric(orders["target_weight"], errors="coerce").fillna(0.0)
+        target = pd.Series(weights.to_numpy(), index=orders["bond_code"])
+        target = target.groupby(level=0).last()
+        target = target[target > 0]
+        price_col = "planned_price" if "planned_price" in orders else "price"
+        prices = pd.to_numeric(orders.get(price_col), errors="coerce")
+        price_map = {
+            code: float(price) for code, price in zip(orders["bond_code"], prices)
+            if pd.notna(price) and price > 0
+        }
+        names = orders.get("bond_name", pd.Series("", index=orders.index)).fillna("")
+        name_map = dict(zip(orders["bond_code"], names.astype(str)))
+        repaired = realistic_account.stage_orders(
+            strategy, signal_date, target, price_map, name_map,
+        )
+        repaired.to_csv(realistic_path, index=False, encoding="utf-8-sig")
+        print(f"[paper] 已从冻结的 orders.csv 补建可执行整手订单：{realistic_path}")
+    except Exception as exc:  # noqa: BLE001 - skip guard must preserve legacy output
+        print(f"[paper] 可执行整手订单补建失败，旧权重信号保持不变：{exc!r}")
+
+
 def run(strategy: str = "baseline_buffer", capital: float = 100_000.0, date: str | None = None,
-        fresh_start: bool = False, regenerate: bool = False) -> dict[str, Path]:
+        fresh_start: bool = False, regenerate: bool = False,
+        weekly_only: bool = False) -> dict[str, Path]:
     ensure_dirs()
     PAPER_DIR.mkdir(parents=True, exist_ok=True)
     _ensure_journals()
@@ -76,9 +136,11 @@ def run(strategy: str = "baseline_buffer", capital: float = 100_000.0, date: str
     masks = build_filter_masks(raw_score)
     eligible = combine(masks, ["maturity"])
 
-    signal_date = _choose_date(raw_score, close_wide, date)
+    signal_date = (_choose_weekly_date(raw_score, close_wide, date)
+                   if weekly_only else _choose_date(raw_score, close_wide, date))
     early_dir = PAPER_DIR / signal_date.strftime("%Y-%m-%d") / strategy
     if _should_skip_existing(early_dir, regenerate):
+        _repair_realistic_orders(early_dir, strategy)
         print(f"[paper] strategy={strategy} signal_date={signal_date.date()} 的订单已生成过，"
               "跳过重出（一个信号日只调仓一次；--regenerate 可强制）")
         return _existing_paths(early_dir)
@@ -125,6 +187,8 @@ def run(strategy: str = "baseline_buffer", capital: float = 100_000.0, date: str
         # 两条腿会塌缩到极少数券、产生单券超配假信号（实测 06-24 单券权重 64%）。
         # 故 RP_three 改用一道字段覆盖度护栏，回退到 premium/floor 也充足覆盖的最近交易日。
         rp_date = _rp_three_signal_date(legs["low_premium"], signal_date)
+        if weekly_only:
+            rp_date = _latest_weekly_signal_date(rp_date, raw_score.index)
         if rp_date != signal_date:
             print(f"[paper] rp_three 依赖的 premium/floor 字段在 {signal_date.date()} 覆盖不足，"
                   f"信号日回退到 {rp_date.date()}")
@@ -146,6 +210,8 @@ def run(strategy: str = "baseline_buffer", capital: float = 100_000.0, date: str
         # 深度价值依赖东财价值序列字段（conv_value_em/bond_floor），与 low_premium 同源同滞后，
         # 复用同一道字段覆盖度护栏，回退到覆盖充足的最近交易日，避免字段塌缩日单券超配
         rp_date = _rp_three_signal_date(legs["low_premium"], signal_date)
+        if weekly_only:
+            rp_date = _latest_weekly_signal_date(rp_date, raw_score.index)
         if rp_date != signal_date:
             print(f"[paper] dl_dv_blend 依赖的价值序列字段在 {signal_date.date()} 覆盖不足，"
                   f"信号日回退到 {rp_date.date()}")
@@ -166,6 +232,7 @@ def run(strategy: str = "baseline_buffer", capital: float = 100_000.0, date: str
     # rp_three/dl_dv_blend 的覆盖度护栏可能把 signal_date 回退到更早日期，
     # 回退后的目录也要过同一道"只生成一次"守门
     if _should_skip_existing(out_dir, regenerate):
+        _repair_realistic_orders(out_dir, strategy)
         print(f"[paper] strategy={strategy} signal_date={signal_date.date()} 的订单已生成过，"
               "跳过重出（一个信号日只调仓一次；--regenerate 可强制）")
         return _existing_paths(out_dir)
@@ -260,6 +327,72 @@ def _choose_date(score: pd.DataFrame, close: pd.DataFrame, date: str | None) -> 
         skipped = [str(d.date()) for d in valid[valid > chosen]]
         print(f"[paper] 跳过覆盖不足的交易日 {skipped}（券数远低于近期常态），"
               f"信号日回退到 {chosen.date()}")
+    return pd.Timestamp(chosen)
+
+
+def _load_trade_dates(path: Path = TRADE_CALENDAR_PATH) -> list[pd.Timestamp]:
+    """读取含未来日期的交易日历；不可用时返回空表并采用保守周五回退。"""
+    if not path.exists():
+        return []
+    try:
+        frame = pd.read_csv(path)
+        column = "trade_date" if "trade_date" in frame.columns else frame.columns[0]
+        dates = pd.to_datetime(frame[column], errors="coerce").dropna().drop_duplicates()
+        return sorted(map(pd.Timestamp, dates))
+    except Exception:  # noqa: BLE001 - 缺日历时宁可少调仓，不退化成每日调仓
+        return []
+
+
+def _is_weekly_signal_day(day: pd.Timestamp,
+                          trade_dates: list[pd.Timestamp] | None = None) -> bool:
+    """判断 day 是否为该 W-FRI 周期的最后一个交易日。"""
+    day = pd.Timestamp(day).normalize()
+    raw_calendar = _load_trade_dates() if trade_dates is None else trade_dates
+    if isinstance(raw_calendar, pd.DatetimeIndex):
+        calendar = raw_calendar
+    else:
+        calendar = pd.DatetimeIndex(raw_calendar)
+    calendar = calendar.normalize().sort_values().unique()
+    pos = int(calendar.searchsorted(day, side="right"))
+    if pos < len(calendar):
+        return calendar[pos].to_period("W-FRI") != day.to_period("W-FRI")
+    # 日历缺失或超出覆盖时只认周五。节前缩短周会少调一次，但绝不误退化成每日调仓。
+    return day.weekday() == 4
+
+
+def _latest_weekly_signal_date(prefer: pd.Timestamp, available_dates,
+                               trade_dates: list[pd.Timestamp] | None = None) -> pd.Timestamp:
+    """返回不晚于 prefer 的最近周度信号日。"""
+    prefer = pd.Timestamp(prefer)
+    calendar = pd.DatetimeIndex(_load_trade_dates() if trade_dates is None else trade_dates)
+    candidates = [
+        pd.Timestamp(day) for day in available_dates
+        if pd.Timestamp(day) <= prefer and _is_weekly_signal_day(pd.Timestamp(day), calendar)
+    ]
+    if not candidates:
+        raise ValueError(f"{prefer.date()} 之前没有可用的周度信号日")
+    return max(candidates)
+
+
+def _choose_weekly_date(score: pd.DataFrame, close: pd.DataFrame, date: str | None,
+                        trade_dates: list[pd.Timestamp] | None = None) -> pd.Timestamp:
+    """在覆盖完整的日期中选择最近周末交易日，纸面执行与周度回测同频。"""
+    prefer = _choose_date(score, close, date)
+    calendar = pd.DatetimeIndex(_load_trade_dates() if trade_dates is None else trade_dates)
+    ok = score.notna().any(axis=1) & close.notna().any(axis=1)
+    valid = score.index[ok & (score.index <= prefer)]
+    weekly = pd.DatetimeIndex([
+        day for day in valid if _is_weekly_signal_day(day, calendar)
+    ])
+    if len(weekly) == 0:
+        raise ValueError(f"{prefer.date()} 之前没有覆盖完整的周度信号日")
+    counts = score.loc[weekly].notna().sum(axis=1)
+    chosen = _latest_covered_date(counts)
+    if chosen is None:
+        chosen = weekly[-1]
+    if pd.Timestamp(chosen) != prefer:
+        print(f"[paper] 最新数据日 {prefer.date()} 不是周度调仓信号日，"
+              f"可执行信号沿用 {pd.Timestamp(chosen).date()}")
     return pd.Timestamp(chosen)
 
 
@@ -514,9 +647,12 @@ def main() -> None:
                         help="首日开跑时忽略既有 positions.csv，按空仓生成建仓订单。")
     parser.add_argument("--regenerate", action="store_true",
                         help="同一信号日已有订单时强制重出（默认跳过：一个信号日只调仓一次）。")
+    parser.add_argument("--weekly-only", action="store_true",
+                        help="只使用每周最后交易日信号，与正式主策略调仓频率一致。")
     args = parser.parse_args()
     run(strategy=args.strategy, capital=args.capital, date=args.date,
-        fresh_start=args.fresh_start, regenerate=args.regenerate)
+        fresh_start=args.fresh_start, regenerate=args.regenerate,
+        weekly_only=args.weekly_only)
 
 
 if __name__ == "__main__":

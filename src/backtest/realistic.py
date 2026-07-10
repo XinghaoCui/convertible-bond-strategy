@@ -92,7 +92,9 @@ def execution_wides(open_wide: pd.DataFrame,
     """
     cb = load_all("cb")
     volume = cb.pivot_table(index="date", columns="bond_code", values="volume")
-    volume = volume.reindex(index=close_wide.index, columns=close_wide.columns)
+    volume = volume.reindex(index=close_wide.index, columns=close_wide.columns).shift(1)
+    # 订单在开盘成交时，当日完整成交量尚不可知。容量上限只能使用上一交易日
+    # 已收盘的成交量；缺失值由引擎按“无可靠容量，不成交”处理。
     prev = close_wide.ffill().shift(1)
     limit_up = prev * 1.20
     limit_down = prev * 0.80

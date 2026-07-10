@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -32,6 +33,44 @@ class FrozenTargetRetryTest(unittest.TestCase):
         self.assertEqual(buys[0]["date"], "2024-01-09")
         self.assertIn("suspended", {e["reason"] for e in result.exec_log})
         self.assertNotIn("B", {t["bond"] for t in result.trades})
+
+    def test_retry_only_touches_unresolved_bond(self):
+        idx, score, open_px, close, weights = _frames()
+        weights.loc[pd.Timestamp("2024-01-05")] = [0.5, 0.5]
+        open_px.loc[pd.Timestamp("2024-01-08"), "A"] = np.nan
+        open_px.loc[pd.Timestamp("2024-01-09"), "B"] = 120.0
+        close.loc[pd.Timestamp("2024-01-09"), "B"] = 120.0
+
+        result = run_backtest(
+            score, open_px, close, freq="W", target_weight_wide=weights,
+            rules=ZERO_COST_RULES, initial_capital=100_000,
+            freeze_targets=True, retry_unfilled_days=2,
+        )
+
+        retry_day = [t for t in result.trades if t["date"] == "2024-01-09"]
+        self.assertEqual([t["bond"] for t in retry_day], ["A"])
+        scheduled = [e for e in result.risk_log
+                     if e.get("event") == "rebalance_retry_scheduled"]
+        self.assertEqual(scheduled[0]["bonds"], ["A"])
+
+
+class ExecutionVolumeTimingTest(unittest.TestCase):
+    def test_open_capacity_uses_previous_completed_day_volume(self):
+        from src.backtest.realistic import execution_wides
+
+        idx = pd.to_datetime(["2024-01-02", "2024-01-03"])
+        open_px = pd.DataFrame({"A": [100.0, 100.0]}, index=idx)
+        close = open_px.copy()
+        panel = pd.DataFrame({
+            "date": idx,
+            "bond_code": ["A", "A"],
+            "volume": [100.0, 999.0],
+        })
+        with patch("src.backtest.realistic.load_all", return_value=panel):
+            volume, _, _ = execution_wides(open_px, close)
+
+        self.assertTrue(np.isnan(volume.loc[idx[0], "A"]))
+        self.assertEqual(volume.loc[idx[1], "A"], 100.0)
 
 
 class SellFirstCashConstraintTest(unittest.TestCase):

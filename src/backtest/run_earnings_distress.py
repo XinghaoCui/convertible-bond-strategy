@@ -54,6 +54,10 @@ def _forward_return(price: pd.DataFrame, h: int) -> pd.DataFrame:
                 valid = window[:, j][~np.isnan(window[:, j])]
                 if len(valid):
                     fut[j] = valid[-1]
+                else:
+                    # T 日有价、之后整个窗口消失：最后可成交价就是 T 日价格。
+                    # 留成 NaN 会把这类退市/停牌样本从均值中静默剔除。
+                    fut[j] = base[j]
         out[i] = fut / base - 1.0
     return pd.DataFrame(out, index=price.index, columns=price.columns)
 
@@ -68,6 +72,8 @@ def _forward_tail(price: pd.DataFrame, h: int, level: float) -> pd.DataFrame:
             continue
         window = arr[i + 1:i + h + 1]
         below = (window < level).any(axis=0)
+        no_future_price = ~np.isfinite(window).any(axis=0)
+        below[no_future_price] = arr[i, no_future_price] < level
         valid = ~np.isnan(arr[i])
         out.iloc[i] = np.where(valid, below.astype(float), np.nan)
     return out

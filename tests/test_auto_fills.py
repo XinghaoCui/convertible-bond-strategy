@@ -125,6 +125,69 @@ class TestBuildFills(unittest.TestCase):
             pending, quotes, mode="SPOT", today=dt.date(2026, 7, 7))
         self.assertTrue(fills.empty)
         self.assertEqual(missing, ["113644"])
+class TestQuoteFreshnessGuard(unittest.TestCase):
+    """SPOT 模式盘口新鲜度护栏：陈旧残留快照不能当今日成交价（护新旧两条线）。"""
+
+    def test_fresh_quote_passes(self):
+        # 09:35 跑，ticktime 在 [09:25, now] 内，正常今日行情
+        q = {"buy": 112.1, "sell": 112.2, "trade": 112.15, "ticktime": "09:33:10"}
+        self.assertFalse(auto_fills._quote_is_stale(q, "SPOT", dt.time(9, 35)))
+
+    def test_future_ticktime_is_stale(self):
+        # ticktime 晚于运行时刻：今天不可能有未来成交，是昨日残留（如定向债 14:45 快照）
+        q = {"buy": 0.0, "sell": 0.0, "trade": 100.0, "ticktime": "14:45:24"}
+        self.assertTrue(auto_fills._quote_is_stale(q, "SPOT", dt.time(9, 35)))
+
+    def test_before_auction_ticktime_is_stale(self):
+        # ticktime 早于 09:25 集合竞价出价：今天没参与开盘，停牌/无成交（如广汇 09:00 昨收）
+        q = {"buy": 0.0, "sell": 0.0, "trade": 44.267, "ticktime": "09:00:00"}
+        self.assertTrue(auto_fills._quote_is_stale(q, "SPOT", dt.time(9, 35)))
+
+    def test_open_mode_never_stale(self):
+        # OPEN 补跑用今开、时刻本就晚，ticktime 判据不适用，一律放行
+        q = {"open": 111.9, "ticktime": "14:45:24"}
+        self.assertFalse(auto_fills._quote_is_stale(q, "OPEN", dt.time(16, 5)))
+
+    def test_unparsable_ticktime_is_stale(self):
+        # 时间戳缺失时无法证明是今日盘口，SPOT 模式拒绝，避免昨收残留入账
+        q = {"buy": 112.1, "sell": 112.2, "trade": 112.15, "ticktime": ""}
+        self.assertTrue(auto_fills._quote_is_stale(q, "SPOT", dt.time(9, 35)))
+
+    def test_filter_splits_fresh_and_stale(self):
+        quotes = {
+            "110075": {"buy": 112.1, "sell": 112.2, "trade": 112.15, "ticktime": "09:33:10"},
+            "110072": {"buy": 0.0, "sell": 0.0, "trade": 44.267, "ticktime": "09:00:00"},
+            "810011": {"buy": 0.0, "sell": 0.0, "trade": 100.0, "ticktime": "14:45:24"},
+        }
+        fresh, stale = auto_fills._filter_fresh_quotes(quotes, "SPOT", dt.time(9, 35))
+        self.assertEqual(set(fresh), {"110075"})
+        self.assertEqual(set(stale), {"110072", "810011"})
+
+
+class TestFetchQuotes(unittest.TestCase):
+    def test_transient_network_failure_retries(self):
+        frame = pd.DataFrame([{
+            "code": "110075", "buy": 112.1, "sell": 112.2,
+            "trade": 112.15, "open": 111.9, "volume": 10_000,
+            "ticktime": "09:35:03",
+        }])
+        calls = 0
+
+        def fetcher():
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("Response ended prematurely")
+            return frame
+
+        from unittest.mock import patch
+        with patch("src.data.daily.time.sleep"):
+            quotes = auto_fills._fetch_quotes(fetcher=fetcher)
+
+        self.assertEqual(calls, 2)
+        self.assertAlmostEqual(float(quotes["110075"]["sell"]), 112.2)
+
+
 class TestCommitFillsDataFrame(unittest.TestCase):
     def test_commit_accepts_dataframe(self):
         from src.paper_trading import prepare_fills

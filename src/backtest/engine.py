@@ -151,6 +151,7 @@ def run_backtest(
     exec_days = sorted(exec_map)
     regular_exec_days = set(exec_days)
     retry_counts: dict[pd.Timestamp, int] = {}
+    retry_only_map: dict[pd.Timestamp, set[str]] = {}
 
     bonds = close_wide.columns
     shares = pd.Series(0.0, index=bonds)
@@ -173,6 +174,7 @@ def run_backtest(
         stop_exclude = stop_pending.pop(d, set()) if stop_loss_pct is not None else set()
         if d in exec_map:
             sd = exec_map[d]
+            retry_only = retry_only_map.pop(d, None)
             log_start = len(exec_log)
             ctx = _ExecContext(
                 rules=rules, vol_w=vol_w, lim_up_w=lim_up_w, lim_dn_w=lim_dn_w,
@@ -184,6 +186,7 @@ def run_backtest(
                 score, last_valid, n_hold, cost_rate, eligible_wide, calendar, pos_to_day,
                 buffer_mult, cost_rate_wide, target_weights, ctx,
                 stop_exclude=stop_exclude,
+                retry_only=retry_only,
                 freeze_targets=freeze_targets,
                 terminal_value_policy=terminal_value_policy,
                 distress_terminal_threshold=distress_terminal_threshold,
@@ -200,21 +203,25 @@ def run_backtest(
             if freeze_targets and retry_unfilled_days:
                 retryable = {
                     "suspended", "price_limit", "volume_cap_partial_fill",
+                    "volume_unavailable", "cash_constraint_partial_fill",
                 }
-                needs_retry = any(
-                    e.get("reason") in retryable for e in exec_log[log_start:]
-                )
+                retry_bonds = {
+                    str(e["bond"]) for e in exec_log[log_start:]
+                    if e.get("reason") in retryable and e.get("bond") is not None
+                }
                 used = retry_counts.get(sd, 0)
                 nd = next_trading_day(calendar, d)
-                if needs_retry and used < retry_unfilled_days and nd is not None:
+                if retry_bonds and used < retry_unfilled_days and nd is not None:
                     # 新一轮正式调仓优先，旧指令不跨过新的信号覆盖。
                     if nd not in regular_exec_days:
                         exec_map[nd] = sd
+                        retry_only_map[nd] = retry_bonds
                         retry_counts[sd] = used + 1
                         risk_log.append({
                             "date": str(d.date()), "event": "rebalance_retry_scheduled",
                             "signal_date": str(sd.date()), "execute_date": str(nd.date()),
                             "attempt": used + 1,
+                            "bonds": sorted(retry_bonds),
                         })
         elif stop_exclude:
             ctx = _ExecContext(
@@ -300,6 +307,7 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, prev_close_ff, raw_close,
                last_valid, n_hold, cost_rate, eligible_wide, calendar, pos_to_day,
                buffer_mult=1.0, cost_rate_wide=None, target_weight_wide=None,
                ctx: _ExecContext | None = None, stop_exclude: set[str] | None = None,
+               retry_only: set[str] | None = None,
                freeze_targets: bool = False,
                terminal_value_policy: str = "last_close",
                distress_terminal_threshold: float = 90.0,
@@ -405,6 +413,9 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, prev_close_ff, raw_close,
     cost = 0.0
     tw_sum = sum(target_weights.values()) if target_weights is not None else 0.0
     union = set(map(str, target)) | {b for b in shares[shares != 0].index if b in tradable_set}
+    if retry_only is not None:
+        allowed = set(map(str, retry_only)) | set(map(str, stop_exclude or set()))
+        union &= allowed
     target_set = set(map(str, target))
 
     def _desired_value(code: str, op: float) -> float:
@@ -461,7 +472,7 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, prev_close_ff, raw_close,
             delta_shares, capped = _apply_volume_cap(b, d, delta_shares, ctx)
             if capped is not None:
                 ctx.exec_log.append({"date": str(d.date()), "bond": str(b),
-                                     "reason": "volume_cap_partial_fill",
+                                     "reason": capped.get("reason", "volume_cap_partial_fill"),
                                      "intended_shares": float(capped["intended"]),
                                      "filled_shares": float(capped["filled"])})
 
@@ -519,12 +530,20 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, prev_close_ff, raw_close,
             shares[b] = 0.0
 
         if ctx is not None and rules is not None:
-            ctx.trades.append({
+            trade = {
                 "date": str(d.date()), "bond": str(b), "side": side,
                 "shares": float(delta_shares), "fair_price": float(op),
                 "exec_price": float(exec_px), "fee": float(fee),
                 "slippage_cost": float(slip_cost), "gross_value": float(gross),
-            })
+            }
+            if stop_exclude and b in stop_exclude and side == "sell":
+                trade["reason"] = "stop_loss"
+            ctx.trades.append(trade)
+        if (ctx is not None and stop_exclude and b in stop_exclude
+                and shares[b] == 0.0 and side == "sell"):
+            ctx.risk_log.append({"date": str(d.date()), "bond": str(b),
+                                 "event": "stop_loss_executed",
+                                 "via": "regular_rebalance"})
 
     # 强赎临近 / 持有到最后交易日告警（需提供 last_trade_date）
     if ctx is not None and ctx.last_trade_date:
@@ -567,8 +586,13 @@ def _liquidate_stops(d, stop_bonds, shares, cash, open_px, close_ff, prev_close_
         if rules is not None:
             delta_shares, capped = _apply_volume_cap(b, d, delta_shares, ctx)
             if capped is not None:
+                reason = capped.get("reason", "volume_cap_partial_fill")
+                if reason == "volume_unavailable":
+                    reason = "stop_loss_volume_unavailable"
+                else:
+                    reason = "stop_loss_volume_cap_partial_fill"
                 ctx.exec_log.append({"date": str(d.date()), "bond": str(b),
-                                     "reason": "stop_loss_volume_cap_partial_fill",
+                                     "reason": reason,
                                      "intended_shares": float(capped["intended"]),
                                      "filled_shares": float(capped["filled"])})
             delta_shares = _round_to_lot(delta_shares, op, rules, ctx.initial_capital)
@@ -676,7 +700,7 @@ def _blocked_by_limit(b, d, delta_shares, op, ctx: _ExecContext) -> bool:
 
 
 def _apply_volume_cap(b, d, delta_shares, ctx: _ExecContext):
-    """限制单券单日成交份额 ≤ volume_cap_pct × 当日成交量。返回(实际份额, 部分成交信息或None)。"""
+    """限制单券单日成交份额；缺少可靠成交量时不假设可以无限成交。"""
     rules = ctx.rules
     if rules is None or rules.volume_cap_pct is None or ctx.vol_w is None:
         return delta_shares, None
@@ -684,7 +708,11 @@ def _apply_volume_cap(b, d, delta_shares, ctx: _ExecContext):
         return delta_shares, None  # 无初始资金（或病态的非正值）无法换算真实张数，跳过该约束
     vol = ctx.vol_w.loc[d].get(b)
     if vol is None or not np.isfinite(vol) or vol <= 0:
-        return delta_shares, None
+        return 0.0, {
+            "reason": "volume_unavailable",
+            "intended": delta_shares,
+            "filled": 0.0,
+        }
     intended = delta_shares
     intended_real = abs(delta_shares) * ctx.initial_capital   # 真实张数
     cap_real = rules.volume_cap_pct * float(vol)              # 当日可成交张数上限

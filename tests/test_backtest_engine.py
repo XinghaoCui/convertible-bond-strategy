@@ -109,6 +109,23 @@ class StopLossTest(unittest.TestCase):
         self.assertIn("stop_loss_triggered", events)
         self.assertIn("stop_loss_executed", events)
 
+    def test_stop_executed_on_regular_rebalance_is_counted(self):
+        dates = ["2024-01-01", "2024-01-02", "2024-01-08",
+                 "2024-01-09", "2024-01-12", "2024-01-15"]
+        score = _frame(dates, {"A": [1] * len(dates)})
+        open_w = _frame(dates, {"A": [100, 100, 100, 100, 100, 80]})
+        close_w = _frame(dates, {"A": [100, 100, 100, 100, 89, 80]})
+
+        result = run_backtest(
+            score, open_w, close_w, n_hold=1, freq="W", cost_bps=0,
+            stop_loss_pct=0.10,
+        )
+
+        executed = [e for e in result.risk_log
+                    if e.get("event") == "stop_loss_executed"]
+        self.assertEqual(len(executed), 1)
+        self.assertEqual(executed[0].get("via"), "regular_rebalance")
+
 class TPlusZeroTest(unittest.TestCase):
     def test_cb_t_plus_zero_full_round_trip_within_engine(self):
         """可转债 T+0：调仓日可在同一执行日完成卖旧买新，不受 T+1 限制。
@@ -184,6 +201,23 @@ class VolumeCapTest(unittest.TestCase):
         buys = [t for t in result.trades if t["side"] == "buy"]
         filled_real = buys[0]["shares"] * 1_000_000
         self.assertLessEqual(filled_real, 50 + 1e-6)
+
+    def test_missing_volume_blocks_fill_instead_of_assuming_unlimited_liquidity(self):
+        score = _frame(WEEK, {"A": [1, 1, 1, 1, 1]})
+        px = _frame(WEEK, {"A": [100, 100, 100, 100, 100]})
+        vol = _frame(WEEK, {"A": [np.nan] * len(WEEK)})
+        rules = CBTradingRules(
+            commission_rate=0, exchange_fee_rate=0, regulatory_fee_rate=0,
+            stamp_tax_rate=0, slippage_bps=0, min_lot=10, volume_cap_pct=0.05,
+        )
+
+        result = run_backtest(
+            score, px, px, n_hold=1, freq="W", cost_bps=0,
+            rules=rules, volume_wide=vol, initial_capital=1_000_000,
+        )
+
+        self.assertFalse(result.trades)
+        self.assertIn("volume_unavailable", {e["reason"] for e in result.exec_log})
 
 
 class SuspensionAndLimitTest(unittest.TestCase):

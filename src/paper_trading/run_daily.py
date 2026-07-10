@@ -5,7 +5,8 @@
     python -m src.paper_trading.run_daily --assume-paper-filled
     python -m src.paper_trading.run_daily --assume-paper-filled --update-positions
 
-本脚本只批量生成纸面信号和复盘，不连接券商、不真实下单。
+本脚本每日更新账户、信号资料和复盘，但可执行订单只在每周最后交易日冻结，
+与主策略周度回测同频。不连接券商、不真实下单。
 """
 from __future__ import annotations
 
@@ -25,6 +26,17 @@ from src.paper_trading.generate_signals import PAPER_DIR
 DEFAULT_STRATEGIES = ("baseline_buffer", "layered_vol18_floor70", "rp_three", "dl_dv_blend")
 
 
+def _mark_realistic_accounts(as_of: str | None = None) -> None:
+    """先应用已确认公司行为并盯市，让本轮信号读取最新实际账户状态。"""
+    try:
+        from src.paper_trading import realistic_account
+
+        if realistic_account.is_initialized():
+            realistic_account.snapshot_from_panel(as_of=as_of)
+    except Exception as exc:  # noqa: BLE001 - legacy daily report remains available
+        print(f"[paper_daily] 现实账户收盘盯市失败，继续生成旧日报：{exc!r}")
+
+
 def run(strategies: list[str] | None = None, capital: float = 100_000.0,
         date: str | None = None, fresh_start: bool = False,
         skip_review: bool = False, assume_paper_filled: bool = False,
@@ -32,6 +44,7 @@ def run(strategies: list[str] | None = None, capital: float = 100_000.0,
     ensure_dirs()
     PAPER_DIR.mkdir(parents=True, exist_ok=True)
     strategies = strategies or list(DEFAULT_STRATEGIES)
+    _mark_realistic_accounts(date)
 
     rows = []
     for strategy in strategies:
@@ -40,6 +53,7 @@ def run(strategies: list[str] | None = None, capital: float = 100_000.0,
             capital=capital,
             date=date,
             fresh_start=fresh_start,
+            weekly_only=True,
         )
         signal_date = signal_paths["orders"].parent.parent.name
         review_paths: dict[str, Path] = {}
@@ -51,14 +65,6 @@ def run(strategies: list[str] | None = None, capital: float = 100_000.0,
                 update_positions=update_positions,
             )
         rows.append(_strategy_row(strategy, signal_date, signal_paths, review_paths))
-
-    try:
-        from src.paper_trading import realistic_account
-
-        if realistic_account.is_initialized():
-            realistic_account.snapshot_from_panel(as_of=date)
-    except Exception as exc:  # noqa: BLE001 - legacy daily report remains available
-        print(f"[paper_daily] 现实账户收盘盯市失败，继续生成旧日报：{exc!r}")
 
     summary_date = max(r["signal_date"] for r in rows)
     out_dir = PAPER_DIR / summary_date
