@@ -153,7 +153,8 @@ def _strategy_state(strategy: str) -> tuple[pd.Series, pd.DataFrame]:
 
 
 def stage_orders(strategy: str, signal_date: str, target: pd.Series,
-                 price_map: dict[str, float], name_map: dict[str, str] | None = None) -> pd.DataFrame:
+                 price_map: dict[str, float], name_map: dict[str, str] | None = None,
+                 order_revision: str = "") -> pd.DataFrame:
     """冻结目标并生成整手订单，旧未完成指令由新信号覆盖。"""
     if not is_initialized():
         return pd.DataFrame(columns=PENDING_COLUMNS)
@@ -197,7 +198,8 @@ def stage_orders(strategy: str, signal_date: str, target: pd.Series,
         action = "BUY" if delta > 0 else "SELL"
         planned = abs(delta)
         rows.append({
-            "order_id": f"{signal_date}_{strategy}_{code}",
+            "order_id": f"{signal_date}_{strategy}_{code}"
+                        f"{'_' + order_revision if order_revision else ''}",
             "signal_date": signal_date, "strategy": strategy, "bond_code": code,
             "bond_name": (name_map or {}).get(code, ""), "action": action,
             "planned_price": price, "current_shares": current_shares,

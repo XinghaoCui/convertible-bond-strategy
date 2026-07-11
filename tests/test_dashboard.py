@@ -122,6 +122,30 @@ class TestBacktestSectionScope(unittest.TestCase):
         self.assertIn("历史回测曲线只展示", html)
         self.assertIn("dl_dv_blend", html)
 
+
+class TestRedemptionAlerts(unittest.TestCase):
+    def test_alert_table_contains_official_link(self):
+        alerts = pd.DataFrame([{
+            "strategy": "baseline_buffer", "bond_code": "113632", "bond_name": "鹤21转债",
+            "redeem_status": "已公告强赎", "shares": 40, "last_trade_date": "2026-07-21",
+            "announcement_title": "提前赎回公告",
+            "announcement_url": "https://example.test/cninfo",
+        }])
+        html = dashboard._paper_section_html({
+            "signal_date": "2026-07-10", "redemption_alerts": alerts,
+        })
+        self.assertIn("强赎风控", html)
+        self.assertIn("https://example.test/cninfo", html)
+
+    def test_risky_holding_is_red(self):
+        held = pd.DataFrame([{
+            "bond_code": "113632", "bond_name": "鹤21转债", "current_weight": 0.05,
+            "shares": 40, "redeem_status": "已公告强赎", "last_trade_date": "2026-07-21",
+            "redemption_action": "EXIT_BLOCK_BUY",
+        }])
+        fig = dashboard._actual_holdings_figure("baseline_buffer", held)
+        self.assertEqual(fig.data[0].marker.color[0], "#dc2626")
+
 class TestEmbedPlotlyjs(unittest.TestCase):
     """锁住"plotly.js 库本体必须完整嵌入"契约（2026-06-24 白屏 bug 回归防护）。
 

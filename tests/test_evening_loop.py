@@ -20,6 +20,7 @@ class TestSteps(unittest.TestCase):
         mods = [m for m, _ in evening_loop.STEPS]
         self.assertEqual(mods, [
             "src.data.fetch_cb_list",
+            "src.data.fetch_redemption_announcements",
             "src.data.fetch_daily",
             "src.data.build_panel",
             "src.data.build_double_low",
@@ -57,8 +58,9 @@ class TestRun(unittest.TestCase):
         runner, calls = self._runner(fail_at="src.data.build_panel")
         out = evening_loop.run(runner=runner, trading_day=True)
         # fetch_cb_list、fetch_daily、build_panel 跑了，后面两步没跑
-        self.assertEqual(calls, ["src.data.fetch_cb_list", "src.data.fetch_daily",
-                                 "src.data.build_panel"])
+        self.assertEqual(calls, ["src.data.fetch_cb_list",
+                                 "src.data.fetch_redemption_announcements",
+                                 "src.data.fetch_daily", "src.data.build_panel"])
         self.assertFalse(out["ok"])
         self.assertEqual(out["failed_step"], "src.data.build_panel")
 

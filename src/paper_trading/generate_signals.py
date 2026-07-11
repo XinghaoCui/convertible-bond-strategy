@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 from collections import deque
 from pathlib import Path
 
@@ -61,10 +62,54 @@ def _should_skip_existing(out_dir: Path, regenerate: bool) -> bool:
 def _existing_paths(out_dir: Path) -> dict[str, Path]:
     paths = {"orders": out_dir / "orders.csv", "candidates": out_dir / "candidates.csv",
              "trades_template": out_dir / "trades_template.csv", "summary": out_dir / "summary.md"}
+    alerts = out_dir / "redemption_alerts.csv"
+    if alerts.exists():
+        paths["redemption_alerts"] = alerts
     realistic = out_dir / "orders_realistic.csv"
     if realistic.exists():
         paths["orders_realistic"] = realistic
     return paths
+
+
+def _redemption_requires_regeneration(out_dir: Path, guard: pd.DataFrame) -> bool:
+    """A new risk alert overrides the one-signal-day/one-order-set guard."""
+    path = out_dir / "orders.csv"
+    if not path.exists() or guard.empty:
+        return False
+    try:
+        old = pd.read_csv(path, dtype={"bond_code": str})
+    except (OSError, pd.errors.ParserError):
+        return True
+    if "bond_code" not in old or "target_weight" not in old:
+        return True
+    from src.paper_trading.redemption_guard import blocked_codes
+
+    old["bond_code"] = old["bond_code"].astype(str).str.zfill(6)
+    held = old[pd.to_numeric(old["target_weight"], errors="coerce").fillna(0).gt(0)]
+    if set(held["bond_code"]) & blocked_codes(guard):
+        return True
+
+    # Migrate the first risk reissue created before revisioned IDs existed. Once
+    # every alert order carries a redeem revision, normal reruns stay frozen.
+    alerts_path = out_dir / "redemption_alerts.csv"
+    if alerts_path.exists():
+        try:
+            alerts = pd.read_csv(alerts_path, dtype={"bond_code": str})
+        except (OSError, pd.errors.ParserError):
+            return True
+        if not alerts.empty and "order_id" in alerts:
+            ids = alerts["order_id"].fillna("").astype(str)
+            if not ids.str.contains(r"_redeem_[0-9a-f]{8}$", regex=True).all():
+                return True
+    return False
+
+
+def _redemption_revision(guard: pd.DataFrame) -> str:
+    """Stable order-id revision for a changed live risk set."""
+    from src.paper_trading.redemption_guard import blocked_codes
+
+    payload = ",".join(sorted(blocked_codes(guard))).encode("ascii")
+    return f"redeem_{hashlib.sha1(payload).hexdigest()[:8]}" if payload else ""
 
 
 def _repair_realistic_orders(out_dir: Path, strategy: str) -> None:
@@ -127,7 +172,7 @@ def _repair_realistic_orders(out_dir: Path, strategy: str) -> None:
 
 def run(strategy: str = "baseline_buffer", capital: float = 100_000.0, date: str | None = None,
         fresh_start: bool = False, regenerate: bool = False,
-        weekly_only: bool = False) -> dict[str, Path]:
+        weekly_only: bool = False, live_risk_guard: bool = True) -> dict[str, Path]:
     ensure_dirs()
     PAPER_DIR.mkdir(parents=True, exist_ok=True)
     _ensure_journals()
@@ -138,8 +183,16 @@ def run(strategy: str = "baseline_buffer", capital: float = 100_000.0, date: str
 
     signal_date = (_choose_weekly_date(raw_score, close_wide, date)
                    if weekly_only else _choose_date(raw_score, close_wide, date))
+    if live_risk_guard:
+        from src.paper_trading.redemption_guard import load_guard
+        redemption = load_guard()
+    else:
+        redemption = pd.DataFrame()
     early_dir = PAPER_DIR / signal_date.strftime("%Y-%m-%d") / strategy
-    if _should_skip_existing(early_dir, regenerate):
+    early_risk_regen = _redemption_requires_regeneration(early_dir, redemption)
+    order_revision = _redemption_revision(redemption) if early_risk_regen else ""
+    if (_should_skip_existing(early_dir, regenerate)
+            and not early_risk_regen):
         _repair_realistic_orders(early_dir, strategy)
         print(f"[paper] strategy={strategy} signal_date={signal_date.date()} 的订单已生成过，"
               "跳过重出（一个信号日只调仓一次；--regenerate 可强制）")
@@ -159,23 +212,35 @@ def run(strategy: str = "baseline_buffer", capital: float = 100_000.0, date: str
         # 主策略 2026-07-05 起纳入正股质量筛（<2元剔除），选券口径与仪表盘回测一致
         from src.strategy.filters import main_strategy_eligible
         eligible_base = main_strategy_eligible(raw_score)
+        if live_risk_guard:
+            from src.paper_trading.redemption_guard import apply_to_eligibility
+            eligible_base = apply_to_eligibility(eligible_base, signal_date, redemption)
         target = _baseline_target(raw_score, eligible_base, signal_date, current, n_hold=20, buffer_mult=2.0)
+        candidates_eligible = eligible_base
         cash_weight = 0.0
         strategy_note = "双低 + 到期过滤 + 正股质量筛(正股<2元剔除) + 缓冲带x2，当前稳健主线。"
     elif strategy == "layered_ma60":
+        if live_risk_guard:
+            from src.paper_trading.redemption_guard import apply_to_eligibility
+            eligible = apply_to_eligibility(eligible, signal_date, redemption)
         weights = _layered_weights(raw_score, eligible)
         target = _target_from_weights(weights, signal_date)
         exposure = _trend_exposure(signal_date)
         target = target * exposure
         cash_weight = max(0.0, 1.0 - float(target.sum()))
+        candidates_eligible = eligible
         strategy_note = "三层组合 + 层内缓冲 + 市场温度MA60降至70%，MA降仓观察策略。"
     elif strategy == "layered_vol18_floor70":
+        if live_risk_guard:
+            from src.paper_trading.redemption_guard import apply_to_eligibility
+            eligible = apply_to_eligibility(eligible, signal_date, redemption)
         weights = _layered_weights(raw_score, eligible)
         target = _target_from_weights(weights, signal_date)
         exposure = _vol_target_exposure(signal_date, raw_score, open_wide, close_wide, eligible, weights,
                                         target_vol=0.18, floor=0.70)
         target = target * exposure
         cash_weight = max(0.0, 1.0 - float(target.sum()))
+        candidates_eligible = eligible
         strategy_note = "三层组合 + 层内缓冲 + 波动目标18%/底仓70%，当前优化后回撤控制候选。"
     elif strategy == "rp_three":
         from src.strategy.multi_leg import (RP_THREE_DEFAULT_COEFFS, build_rp_three_weights,
@@ -194,10 +259,14 @@ def run(strategy: str = "baseline_buffer", capital: float = 100_000.0, date: str
                   f"信号日回退到 {rp_date.date()}")
             signal_date = rp_date
             panel = _latest_panel(signal_date)
+        if live_risk_guard:
+            from src.paper_trading.redemption_guard import apply_to_eligibility
+            eligible = apply_to_eligibility(eligible, signal_date, redemption)
         weights = build_rp_three_weights(legs, eligible, coeffs=list(RP_THREE_DEFAULT_COEFFS),
                                          n_hold=20, buffer_mult=2.0)
         target = _target_from_weights(weights, signal_date)
         cash_weight = max(0.0, 1.0 - float(target.sum()))
+        candidates_eligible = eligible
         strategy_note = ("风险平价(low_premium 进攻 + cb_lowvol 防守 + debt_floor 价值)，"
                          "2026-06-29 组合候选，OOS 优于双低但 IS 偏弱/有 regime 依赖，与双低并行跟踪。")
     elif strategy == "dl_dv_blend":
@@ -217,36 +286,63 @@ def run(strategy: str = "baseline_buffer", capital: float = 100_000.0, date: str
                   f"信号日回退到 {rp_date.date()}")
             signal_date = rp_date
             panel = _latest_panel(signal_date)
+        if live_risk_guard:
+            from src.paper_trading.redemption_guard import apply_to_eligibility
+            eligible_base = apply_to_eligibility(eligible_base, signal_date, redemption)
         dv = deep_value_signal(raw_score.index, raw_score.columns)
         weights = build_dl_dv_blend_weights(raw_score, dv, eligible_base,
                                             dl_weight=0.5, n_hold=20, buffer_mult=2.0)
         target = _target_from_weights(weights, signal_date)
         cash_weight = max(0.0, 1.0 - float(target.sum()))
+        candidates_eligible = eligible_base
         strategy_note = ("双低50% + 深度价值篮子50%（低转股价值+价贴债底）凸组合，防御 blend，"
                          "2026-07-05 组合层候选（优于 RP_three 版）。拿部分收益换更低回撤/更高夏普，"
                          "与主策略并行跟踪，不替换主策略。")
     else:
         raise ValueError(f"未知策略：{strategy}")
 
+    if live_risk_guard:
+        from src.paper_trading.redemption_guard import apply_to_target
+        target = apply_to_target(target, redemption)
+        from src.paper_trading.redemption_guard import blocked_codes
+        current_codes = {
+            str(code).zfill(6) for code, weight in current.items()
+            if pd.notna(weight) and float(weight) > 0
+        }
+        if current_codes & blocked_codes(redemption):
+            order_revision = _redemption_revision(redemption)
+
     out_dir = PAPER_DIR / signal_date.strftime("%Y-%m-%d") / strategy
     # rp_three/dl_dv_blend 的覆盖度护栏可能把 signal_date 回退到更早日期，
     # 回退后的目录也要过同一道"只生成一次"守门
-    if _should_skip_existing(out_dir, regenerate):
+    late_risk_regen = _redemption_requires_regeneration(out_dir, redemption)
+    if late_risk_regen:
+        order_revision = _redemption_revision(redemption)
+    if (_should_skip_existing(out_dir, regenerate) and not late_risk_regen):
         _repair_realistic_orders(out_dir, strategy)
         print(f"[paper] strategy={strategy} signal_date={signal_date.date()} 的订单已生成过，"
               "跳过重出（一个信号日只调仓一次；--regenerate 可强制）")
         return _existing_paths(out_dir)
-    orders = _orders(target, current, panel, capital, strategy, signal_date)
-    candidates = _candidates(raw_score, eligible, signal_date, panel)
+    orders = _orders(target, current, panel, capital, strategy, signal_date,
+                     order_revision=order_revision)
+    candidates = _candidates(raw_score, candidates_eligible, signal_date, panel)
+    if live_risk_guard:
+        from src.paper_trading.redemption_guard import enrich
+        orders = enrich(orders, redemption)
+        candidates = enrich(candidates, redemption)
+    action = orders.get("redemption_action", pd.Series(index=orders.index, dtype=object))
+    alerts = orders[action.eq("EXIT_BLOCK_BUY")].copy()
     trade_template = _trade_template(orders, signal_date, strategy)
     out_dir.mkdir(parents=True, exist_ok=True)
     orders_path = out_dir / "orders.csv"
     candidates_path = out_dir / "candidates.csv"
     trades_template_path = out_dir / "trades_template.csv"
+    alerts_path = out_dir / "redemption_alerts.csv"
     md_path = out_dir / "summary.md"
     orders.to_csv(orders_path, index=False, encoding="utf-8-sig")
     candidates.to_csv(candidates_path, index=False, encoding="utf-8-sig")
     trade_template.to_csv(trades_template_path, index=False, encoding="utf-8-sig")
+    alerts.to_csv(alerts_path, index=False, encoding="utf-8-sig")
     charts = _plot_signal(out_dir, strategy, orders, candidates)
     _write_summary(md_path, strategy, strategy_note, signal_date, cash_weight, orders, candidates, charts)
 
@@ -261,7 +357,11 @@ def run(strategy: str = "baseline_buffer", capital: float = 100_000.0, date: str
             names = panel.get("bond_name", pd.Series(index=panel.index, dtype=object)).fillna("").to_dict()
             realistic_orders = realistic_account.stage_orders(
                 strategy, signal_date.date().isoformat(), target, prices, names,
+                order_revision=order_revision,
             )
+            if live_risk_guard:
+                from src.paper_trading.redemption_guard import enrich
+                realistic_orders = enrich(realistic_orders, redemption)
             realistic_orders.to_csv(realistic_orders_path, index=False, encoding="utf-8-sig")
     except Exception as exc:  # noqa: BLE001 - legacy signal output must still survive
         print(f"[paper] 可执行账户订单生成失败，旧权重订单已保留：{exc!r}")
@@ -271,7 +371,8 @@ def run(strategy: str = "baseline_buffer", capital: float = 100_000.0, date: str
     print(f"[paper] candidates: {candidates_path}")
     print(f"[paper] trades template: {trades_template_path}")
     result = {"orders": orders_path, "candidates": candidates_path,
-              "trades_template": trades_template_path, "summary": md_path}
+              "trades_template": trades_template_path, "summary": md_path,
+              "redemption_alerts": alerts_path}
     if realistic_orders_path.exists():
         result["orders_realistic"] = realistic_orders_path
     return result
@@ -496,7 +597,8 @@ def _vol_target_exposure(d: pd.Timestamp, raw_score: pd.DataFrame, open_wide: pd
 
 
 def _orders(target: pd.Series, current: pd.Series, panel: pd.DataFrame, capital: float,
-            strategy: str, signal_date: pd.Timestamp) -> pd.DataFrame:
+            strategy: str, signal_date: pd.Timestamp,
+            order_revision: str = "") -> pd.DataFrame:
     idx = sorted(set(target.index) | set(current.index))
     rows = []
     for code in idx:
@@ -508,7 +610,8 @@ def _orders(target: pd.Series, current: pd.Series, panel: pd.DataFrame, capital:
         row.update({
             "signal_date": signal_date.date().isoformat(),
             "strategy": strategy,
-            "order_id": f"{signal_date.date().isoformat()}_{strategy}_{code}",
+            "order_id": f"{signal_date.date().isoformat()}_{strategy}_{code}"
+                        f"{'_' + order_revision if order_revision else ''}",
             "current_weight": round(cw, 6),
             "target_weight": round(tw, 6),
             "trade_weight": round(diff, 6),
@@ -649,10 +752,12 @@ def main() -> None:
                         help="同一信号日已有订单时强制重出（默认跳过：一个信号日只调仓一次）。")
     parser.add_argument("--weekly-only", action="store_true",
                         help="只使用每周最后交易日信号，与正式主策略调仓频率一致。")
+    parser.add_argument("--no-live-risk-guard", action="store_true",
+                        help="仅供历史复现实验；当前纸面执行不得关闭强赎守门。")
     args = parser.parse_args()
     run(strategy=args.strategy, capital=args.capital, date=args.date,
         fresh_start=args.fresh_start, regenerate=args.regenerate,
-        weekly_only=args.weekly_only)
+        weekly_only=args.weekly_only, live_risk_guard=not args.no_live_risk_guard)
 
 
 if __name__ == "__main__":

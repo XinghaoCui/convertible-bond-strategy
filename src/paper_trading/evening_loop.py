@@ -23,9 +23,10 @@ from src.paper_trading.auto_fills import _is_trading_day, _load_calendar
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-# 完整五步链，顺序即依赖顺序
+# 完整六步链，顺序即依赖顺序
 STEPS = [
     ("src.data.fetch_cb_list", []),
+    ("src.data.fetch_redemption_announcements", []),
     ("src.data.fetch_daily", []),
     ("src.data.build_panel", []),
     # --include-historical 必带：不带就只用现存券重建面板，935 只真全历史面板会塌回

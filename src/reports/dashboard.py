@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import datetime as dt
 import glob
+import html
 import json
 import os
 
@@ -178,7 +179,8 @@ def collect_paper() -> dict:
     latest = day_dirs[-1]
     signal_date = os.path.basename(latest)
     out: dict = {"signal_date": signal_date, "holdings": {}, "nav": {}, "periods": {},
-                 "actual_accounts": {}, "actual_holdings": {}, "actual_nav": {}}
+                 "actual_accounts": {}, "actual_holdings": {}, "actual_nav": {},
+                 "redemption_alerts": pd.DataFrame()}
     try:
         from src.paper_trading import pnl
     except ImportError:
@@ -214,6 +216,24 @@ def collect_paper() -> dict:
         out["actual_nav"] = actual.get("nav", {})
     except Exception as exc:  # noqa: BLE001 - legacy estimates remain visible
         print(f"[dashboard] 现实纸面账户读取失败，保留旧估算：{exc!r}")
+
+    try:
+        from src.paper_trading.redemption_guard import enrich, load_guard
+
+        guard = load_guard()
+        alerts = []
+        for strat, held in list(out["actual_holdings"].items()):
+            marked = enrich(held, guard)
+            out["actual_holdings"][strat] = marked
+            action = marked.get("redemption_action", pd.Series(index=marked.index, dtype=object))
+            risky = marked[action.eq("EXIT_BLOCK_BUY")].copy()
+            if not risky.empty:
+                risky["strategy"] = strat
+                alerts.append(risky)
+        if alerts:
+            out["redemption_alerts"] = pd.concat(alerts, ignore_index=True)
+    except Exception as exc:  # noqa: BLE001 - holdings remain visible on degradation
+        print(f"[dashboard] 强赎风险标记读取失败：{exc!r}")
 
     # Actual account data is preferred. Legacy target-weight estimates remain as an
     # explicitly labelled comparison and preserve the pre-migration audit history.
@@ -329,10 +349,15 @@ def _actual_holdings_figure(strat: str, held: pd.DataFrame) -> go.Figure:
     labels = held["bond_code"].astype(str) + " " + names
     weights = pd.to_numeric(held["current_weight"], errors="coerce") * 100
     shares = pd.to_numeric(held["shares"], errors="coerce")
+    redeem = held.get("redeem_status", pd.Series("", index=held.index)).fillna("").astype(str)
+    last_day = held.get("last_trade_date", pd.Series("", index=held.index)).fillna("").astype(str)
+    risky = held.get("redemption_action", pd.Series("", index=held.index)).eq("EXIT_BLOCK_BUY")
+    custom = pd.DataFrame({"shares": shares, "redeem": redeem, "last_day": last_day}).to_numpy()
     fig = go.Figure(go.Bar(
-        x=labels, y=weights, customdata=shares,
-        marker_color="#0f766e",
-        hovertemplate="%{x}<br>实际权重 %{y:.2f}%<br>持有 %{customdata:.0f} 张<extra></extra>"))
+        x=labels, y=weights, customdata=custom,
+        marker_color=["#dc2626" if value else "#0f766e" for value in risky],
+        hovertemplate=("%{x}<br>实际权重 %{y:.2f}%<br>持有 %{customdata[0]:.0f} 张"
+                       "<br>强赎状态 %{customdata[1]}<br>最后交易日 %{customdata[2]}<extra></extra>")))
     fig.update_layout(title=f"{strat} Executable Holdings",
                       xaxis_title="转债", yaxis_title="实际权重 %")
     return fig
@@ -405,6 +430,33 @@ def _paper_section_html(paper: dict | None) -> str:
     parts = [f'<div class="cards">最新信号日：{paper.get("signal_date", "?")} ｜ '
              '优先展示可执行账户；旧权重净值仅保留为迁移前审计参照</div>']
 
+    alerts = paper.get("redemption_alerts")
+    if isinstance(alerts, pd.DataFrame) and not alerts.empty:
+        rows = []
+        for _, item in alerts.iterrows():
+            link = str(item.get("announcement_url", "") or "")
+            title = str(item.get("announcement_title", "") or "未取得官方公告链接，按集思录预警从严处理")
+            last_trade = item.get("last_trade_date", "")
+            last_trade = "" if pd.isna(last_trade) else str(last_trade)
+            evidence = (f'<a href="{html.escape(link)}" target="_blank" rel="noopener">'
+                        f'{html.escape(title)}</a>') if link else html.escape(title)
+            rows.append(
+                "<tr>"
+                f"<td>{html.escape(str(item.get('strategy', '')))}</td>"
+                f"<td>{html.escape(str(item.get('bond_code', '')))} {html.escape(str(item.get('bond_name', '')))}</td>"
+                f"<td>{html.escape(str(item.get('redeem_status', '')))}</td>"
+                f"<td>{html.escape(str(item.get('shares', '')))}</td>"
+                f"<td>{html.escape(last_trade)}</td>"
+                f"<td>{evidence}</td>"
+                "</tr>"
+            )
+        parts.append(
+            '<div class="risk-alert"><strong>强赎风控：以下实际持仓已进入退出队列，禁止新买。</strong>'
+            '<table><thead><tr><th>策略</th><th>转债</th><th>状态</th><th>张数</th>'
+            '<th>最后交易日</th><th>官方证据</th></tr></thead><tbody>'
+            + "".join(rows) + "</tbody></table></div>"
+        )
+
     accounts = paper.get("actual_accounts", {})
     if accounts:
         account_text = []
@@ -449,6 +501,9 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
  .meta {{ color:#666; font-size: 13px; margin-bottom: 16px; }}
  .cards {{ background:#eef2ff; padding:10px 14px; border-radius:6px; margin:8px 0; font-size:14px; }}
  .placeholder {{ color:#999; padding: 24px; background:#f0f0f0; border-radius:6px; }}
+ .risk-alert {{ background:#fff1f2; border-left:4px solid #dc2626; padding:12px 14px; margin:10px 0; }}
+ table {{ border-collapse:collapse; width:100%; margin-top:8px; font-size:13px; }}
+ th, td {{ border-bottom:1px solid #fecdd3; padding:7px 6px; text-align:left; vertical-align:top; }}
 </style>
 </head>
 <body>

@@ -99,6 +99,14 @@ class TestRealisticAccount(unittest.TestCase):
         self.assertAlmostEqual(float(orders["target_weight"].sum()), 1.0)
         self.assertEqual(int(orders["target_shares"].sum()), 1000)
 
+    def test_stage_orders_revision_makes_risk_reissue_unique(self):
+        self._write_state(cash=90_000.0, shares=100)
+        orders = ra.stage_orders(
+            "s", "2026-07-08", pd.Series(dtype=float), {},
+            order_revision="redeem_ab12cd34",
+        )
+        self.assertTrue(orders.iloc[0]["order_id"].endswith("_redeem_ab12cd34"))
+
     def test_missing_panel_price_still_stages_sell_from_last_account_price(self):
         self._write_state(cash=90_000.0, shares=100)
 
