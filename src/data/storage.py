@@ -12,6 +12,16 @@ import pandas as pd
 from src.config import CB_DAILY_DIR, CB_UNIVERSE_DIR, STOCK_DAILY_DIR, ensure_dirs
 
 
+def _atomic_csv(df: pd.DataFrame, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    try:
+        df.to_csv(tmp, index=False, encoding="utf-8-sig")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def save_universe_snapshot(df: pd.DataFrame, snapshot_date: str) -> dict[str, Path]:
     """保存一份全域快照，返回写出的文件路径。"""
     ensure_dirs()
@@ -34,7 +44,7 @@ def save_universe_snapshot(df: pd.DataFrame, snapshot_date: str) -> dict[str, Pa
 
     # 同时维护一份"最新"快捷方式，下游默认读它
     latest = CB_UNIVERSE_DIR / "cb_universe_latest.csv"
-    df.to_csv(latest, index=False, encoding="utf-8-sig")
+    _atomic_csv(df, latest)
     written["latest"] = latest
 
     return written

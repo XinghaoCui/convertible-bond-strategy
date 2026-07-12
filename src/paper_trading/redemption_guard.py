@@ -1,17 +1,56 @@
 """Live-only strong-redemption guard for paper orders and dashboard display."""
 from __future__ import annotations
 
+import datetime as dt
+import json
 from pathlib import Path
 
 import pandas as pd
 
-from src.config import CB_UNIVERSE_DIR
 from src.data.fetch_redemption_announcements import (
-    GUARD_COLUMNS, GUARD_PATH, RISKY_JSL_STATUSES,
+    COVERAGE_STATE_PATH, GUARD_COLUMNS, GUARD_PATH, QUERY_VERSION,
+    RISKY_JSL_STATUSES, UNIVERSE_PATH,
 )
 
 
-def load_guard(path: Path = GUARD_PATH) -> pd.DataFrame:
+def _require_fresh_sources(as_of: dt.date, coverage_path: Path,
+                           universe_path: Path) -> None:
+    try:
+        state = json.loads(coverage_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError) as exc:
+        raise RuntimeError("缺少可验证的巨潮全市场公告覆盖状态，实盘信号停止") from exc
+    if (not isinstance(state, dict) or state.get("complete") is not True
+            or state.get("query_version") != QUERY_VERSION):
+        raise RuntimeError("巨潮全市场公告覆盖未更新到当天，实盘信号停止")
+    try:
+        coverage_start = dt.date.fromisoformat(str(state["coverage_start"]))
+        covered_through = dt.date.fromisoformat(str(state["covered_through"]))
+        checked_at = pd.to_datetime(state["checked_at"], errors="raise")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError("巨潮全市场公告覆盖状态不完整，实盘信号停止") from exc
+    if (coverage_start > covered_through or covered_through != as_of
+            or checked_at.date() != as_of):
+        raise RuntimeError("巨潮全市场公告覆盖未更新到当天，实盘信号停止")
+    if not universe_path.exists():
+        raise RuntimeError("缺少当天集思录全市场快照，实盘信号停止")
+    try:
+        universe = pd.read_csv(universe_path, usecols=["snapshot_date"])
+        latest = pd.to_datetime(universe["snapshot_date"], errors="coerce").max()
+    except (OSError, ValueError, pd.errors.ParserError) as exc:
+        raise RuntimeError("集思录全市场快照日期无法核验，实盘信号停止") from exc
+    if pd.isna(latest) or latest.date() != as_of:
+        raise RuntimeError("集思录全市场快照未更新到当天，实盘信号停止")
+
+
+def load_guard(path: Path = GUARD_PATH, *, require_fresh: bool = False,
+               as_of: dt.date | None = None,
+               coverage_path: Path = COVERAGE_STATE_PATH,
+               universe_path: Path = UNIVERSE_PATH) -> pd.DataFrame:
+    path = Path(path)
+    if require_fresh:
+        _require_fresh_sources(
+            as_of or dt.date.today(), Path(coverage_path), Path(universe_path),
+        )
     if path.exists():
         guard = pd.read_csv(path, dtype={"bond_code": str, "stock_code": str})
         guard["bond_code"] = guard["bond_code"].astype(str).str.zfill(6)
@@ -19,7 +58,7 @@ def load_guard(path: Path = GUARD_PATH) -> pd.DataFrame:
 
     # Safety fallback: the current Jisilu snapshot still blocks risky names when
     # official verification has not run yet. Missing both sources is a hard error.
-    universe_path = CB_UNIVERSE_DIR / "cb_universe_latest.csv"
+    universe_path = Path(universe_path)
     if not universe_path.exists():
         raise RuntimeError("缺少强赎守门缓存和当前可转债快照，不能安全生成实盘候选")
     universe = pd.read_csv(universe_path, dtype={"bond_code": str, "stock_code": str})

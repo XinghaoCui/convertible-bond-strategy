@@ -1,11 +1,12 @@
 """evening_loop 晚间闭环编排器的单元测试。
 
 锁定契约：
-  - STEPS 是完整五步链（fetch_cb_list -> fetch_daily -> build_panel ->
+  - STEPS 是完整六步链（fetch_cb_list -> fetch_redemption_announcements -> fetch_daily -> build_panel ->
     build_double_low -> run_daily），顺序不能乱：信号读的 double_low_panel.csv
     只有 build_double_low 会写，缺了重建步会把信号建在旧面板上（项目经典病）。
-  - 某一步失败（非零返回码）立即停链，后面的步不再跑（坏数据不往下传）。
-  - 非交易日守门：不跑任何步；force=True 可强制跑。
+  - 两条强赎发现线路总是各自尝试；任一失败后不再跑行情、面板和信号。
+  - 后续某一步失败（非零返回码）立即停链（坏数据不往下传）。
+  - 非交易日只跑强赎风险刷新，不重建行情面板或常规信号；force=True 跑全链。
 """
 from __future__ import annotations
 
@@ -67,8 +68,24 @@ class TestRun(unittest.TestCase):
     def test_non_trading_day_skips(self):
         runner, calls = self._runner()
         out = evening_loop.run(runner=runner, trading_day=False)
-        self.assertEqual(calls, [])
-        self.assertEqual(out["reason"], "not_trading_day")
+        self.assertEqual(calls, [m for m, _ in evening_loop.RISK_STEPS])
+        self.assertEqual(out["reason"], "risk_refresh_only")
+        self.assertTrue(out["ok"])
+
+    def test_non_trading_risk_refresh_stops_on_failure(self):
+        runner, calls = self._runner(fail_at="src.data.fetch_cb_list")
+        out = evening_loop.run(runner=runner, trading_day=False)
+        self.assertEqual(calls, ["src.data.fetch_cb_list",
+                                 "src.data.fetch_redemption_announcements"])
+        self.assertFalse(out["ok"])
+
+    def test_cninfo_still_runs_after_jsl_failure_on_trading_day(self):
+        runner, calls = self._runner(fail_at="src.data.fetch_cb_list")
+        out = evening_loop.run(runner=runner, trading_day=True)
+        self.assertEqual(calls, ["src.data.fetch_cb_list",
+                                 "src.data.fetch_redemption_announcements"])
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["failed_step"], "src.data.fetch_cb_list")
 
     def test_force_overrides_guard(self):
         runner, calls = self._runner()

@@ -161,8 +161,24 @@ def _repair_realistic_orders(out_dir: Path, strategy: str) -> None:
         }
         names = orders.get("bond_name", pd.Series("", index=orders.index)).fillna("")
         name_map = dict(zip(orders["bond_code"], names.astype(str)))
+        order_revision = ""
+        if "order_id" in orders:
+            revisions = orders["order_id"].fillna("").astype(str).str.extract(
+                r"_(redeem_[0-9a-f]{8})$", expand=False,
+            ).dropna()
+            if len(revisions):
+                order_revision = str(revisions.iloc[0])
+        risk_codes: set[str] = set()
+        alerts_path = out_dir / "redemption_alerts.csv"
+        if alerts_path.exists():
+            try:
+                alerts = pd.read_csv(alerts_path, dtype={"bond_code": str})
+                risk_codes = set(alerts.get("bond_code", pd.Series(dtype=str)).astype(str).str.zfill(6))
+            except (OSError, pd.errors.ParserError):
+                risk_codes = set()
         repaired = realistic_account.stage_orders(
             strategy, signal_date, target, price_map, name_map,
+            order_revision=order_revision, risk_codes=risk_codes,
         )
         repaired.to_csv(realistic_path, index=False, encoding="utf-8-sig")
         print(f"[paper] 已从冻结的 orders.csv 补建可执行整手订单：{realistic_path}")
@@ -185,7 +201,7 @@ def run(strategy: str = "baseline_buffer", capital: float = 100_000.0, date: str
                    if weekly_only else _choose_date(raw_score, close_wide, date))
     if live_risk_guard:
         from src.paper_trading.redemption_guard import load_guard
-        redemption = load_guard()
+        redemption = load_guard(require_fresh=True)
     else:
         redemption = pd.DataFrame()
     early_dir = PAPER_DIR / signal_date.strftime("%Y-%m-%d") / strategy
@@ -358,6 +374,7 @@ def run(strategy: str = "baseline_buffer", capital: float = 100_000.0, date: str
             realistic_orders = realistic_account.stage_orders(
                 strategy, signal_date.date().isoformat(), target, prices, names,
                 order_revision=order_revision,
+                risk_codes=(blocked_codes(redemption) if live_risk_guard else set()),
             )
             if live_risk_guard:
                 from src.paper_trading.redemption_guard import enrich

@@ -9,8 +9,8 @@
 口径（诚实边界，写进每行 notes 供审计）：
     SPOT 模式（09:30~10:15 窗口内）：买单取卖一价、卖单取买一价（真实跨价差成交的
       保守口径），盘口缺失退回最新价。这是"当时真能成交的市场价"，不是真实回报单。
-    OPEN 模式（当日窗口外，如机器迟开或补录）：取今日开盘价，与回测引擎的
-      t+1 开盘成交纪律同口径，标签区分、不假装是 09:35 的价。
+    自动任务只在 SPOT 窗口成交。错过窗口就留单等待下一交易日，不用收盘后可见的
+      今日开盘价倒填成交，也不拿日终成交量替早盘订单证明容量。
     t+1 纪律：只执行 signal_date < 今天 的待成交单，信号当日不执行。
     幂等：已写进 trades.csv 的 order_id 不会重复记录（复用 prepare_fills 去重），
       计划任务错过后重跑、一天跑多次都安全。
@@ -41,12 +41,66 @@ CALENDAR_TTL_DAYS = 30
 
 
 def _mode_for_time(now: dt.time) -> str | None:
-    """返回取价模式：窗口内 SPOT、当日窗口后 OPEN、开盘前 None（不记）。"""
+    """Only record verifiable live quotes inside the configured SPOT window."""
     if now < SPOT_WINDOW[0]:
         return None
     if now <= SPOT_WINDOW[1]:
         return "SPOT"
-    return "OPEN"
+    return None
+
+
+def _refresh_execution_guard() -> pd.DataFrame:
+    """Refresh both risk sources, without letting a JSL failure suppress CNInfo."""
+    from src.data.fetch_cb_list import fetch_and_check
+    from src.data.fetch_redemption_announcements import run as refresh_announcements
+
+    errors = []
+    try:
+        fetch_and_check()
+    except Exception as exc:  # noqa: BLE001 - official discovery remains independently useful
+        errors.append(("JSL", exc))
+    guard = None
+    try:
+        guard = refresh_announcements()
+    except Exception as exc:  # noqa: BLE001 - caller applies the fail-closed buy policy
+        errors.append(("CNInfo", exc))
+    if errors:
+        detail = "; ".join(f"{source}={error!r}" for source, error in errors)
+        raise RuntimeError(f"强赎刷新未完整成功：{detail}")
+    return guard
+
+
+def _validated_guard(frame: pd.DataFrame) -> pd.DataFrame:
+    """Reject malformed refresh results so an upstream bug cannot enable buys."""
+    if not isinstance(frame, pd.DataFrame):
+        raise RuntimeError("强赎守门刷新未返回表格")
+    missing = {"bond_code", "risk_action"} - set(frame.columns)
+    if missing:
+        raise RuntimeError(f"强赎守门缺少字段：{sorted(missing)}")
+    return frame
+
+
+def _execution_blocked_codes(guard: pd.DataFrame, refresh_ok: bool) -> set[str]:
+    """Treat stale allow evidence as blocked when this execution refresh failed."""
+    from src.paper_trading.redemption_guard import blocked_codes
+
+    blocked = blocked_codes(guard)
+    if refresh_ok or guard.empty or "risk_action" not in guard:
+        return blocked
+    stale_allows = guard[guard["risk_action"].eq("ALLOW_OFFICIAL_NO_REDEEM")]
+    if "bond_code" in stale_allows:
+        blocked |= set(stale_allows["bond_code"].astype(str).str.zfill(6))
+    return blocked
+
+
+def _guard_with_effective_blocks(guard: pd.DataFrame, blocked: set[str]) -> pd.DataFrame:
+    """Return the exact guard view shared by cancellation, staging, and fills."""
+    out = guard.copy()
+    if out.empty or not {"bond_code", "risk_action"}.issubset(out.columns):
+        return out
+    codes = out["bond_code"].astype(str).str.zfill(6)
+    out.loc[codes.isin(blocked), "risk_action"] = "EXIT_BLOCK_BUY"
+    return out
 
 
 def _executable(pending: pd.DataFrame, today: dt.date) -> pd.DataFrame:
@@ -201,26 +255,10 @@ def _load_calendar() -> set[dt.date] | None:
         return None
 
 
-def run(dry_run: bool = False, now: dt.datetime | None = None) -> dict:
+def run(dry_run: bool = False, now: dt.datetime | None = None,
+        risk_refresher=None) -> dict:
     now = now or dt.datetime.now()
     today = now.date()
-
-    pending = gather_pending()
-    todo = _executable(pending, today)
-    realistic = None
-    real_todo = pd.DataFrame()
-    try:
-        from src.paper_trading import realistic_account as realistic
-
-        if realistic.is_initialized():
-            real_todo = realistic.pending_orders(today)
-    except Exception as exc:  # noqa: BLE001 - legacy evidence journal remains available
-        print(f"[auto_fills] 现实账户读取失败，继续旧台账：{exc!r}")
-        realistic = None
-
-    if todo.empty and real_todo.empty:
-        print("[auto_fills] 没有可执行的待成交单（未到下一交易日或全部已记录），退出")
-        return {"committed": 0, "realistic": {"fills": 0}, "reason": "no_pending"}
 
     calendar = _load_calendar()
     if calendar is None:
@@ -231,8 +269,70 @@ def run(dry_run: bool = False, now: dt.datetime | None = None) -> dict:
 
     mode = _mode_for_time(now.time())
     if mode is None:
-        print(f"[auto_fills] 当前 {now.time():%H:%M} 在开盘前，不记录，退出")
-        return {"committed": 0, "reason": "before_open"}
+        reason = "before_open" if now.time() < SPOT_WINDOW[0] else "outside_spot_window"
+        print(f"[auto_fills] 当前 {now.time():%H:%M} 不在可验证实时窗口，不倒填今开，退出")
+        return {"committed": 0, "reason": reason}
+
+    from src.paper_trading.redemption_guard import load_guard
+
+    refresh_ok = True
+    guard = pd.DataFrame()
+    if dry_run:
+        try:
+            guard = _validated_guard(load_guard())
+        except Exception as exc:  # noqa: BLE001 - dry-run must not mutate or fabricate safety state
+            refresh_ok = False
+            print(f"[auto_fills] --dry-run 无法读取强赎守门，买单按暂停预览：{exc!r}")
+    else:
+        try:
+            guard = (risk_refresher or _refresh_execution_guard)()
+            if guard is None:
+                guard = load_guard()
+            guard = _validated_guard(guard)
+        except Exception as exc:  # noqa: BLE001 - fail closed for buys, keep sells executable
+            refresh_ok = False
+            print(f"[auto_fills] 强赎守门刷新失败，暂停全部买单、卖单继续：{exc!r}")
+            try:
+                guard = _validated_guard(load_guard())
+            except Exception:
+                guard = pd.DataFrame()
+    blocked = _execution_blocked_codes(guard, refresh_ok)
+    effective_guard = _guard_with_effective_blocks(guard, blocked)
+
+    realistic = None
+    try:
+        from src.paper_trading import realistic_account as realistic
+
+        if realistic.is_initialized() and not dry_run:
+            reconciled = realistic.enforce_redemption_guard(
+                effective_guard, today, fresh=refresh_ok,
+            )
+            if any(reconciled.values()):
+                print(f"[auto_fills] 强赎执行边界已同步：{reconciled}")
+    except Exception as exc:  # noqa: BLE001 - legacy evidence journal remains available
+        print(f"[auto_fills] 现实账户强赎同步失败，继续旧台账且暂停买入：{exc!r}")
+        realistic = None
+        refresh_ok = False
+
+    pending = gather_pending()
+    todo = _executable(pending, today)
+    if not todo.empty:
+        codes = todo["bond_code"].astype(str).str.zfill(6)
+        blocked_buy = todo["action"].astype(str).str.upper().eq("BUY") & codes.isin(blocked)
+        if blocked_buy.any():
+            print(f"[auto_fills] 强赎守门取消旧台账买单 {int(blocked_buy.sum())} 笔")
+        todo = todo[~blocked_buy]
+        if not refresh_ok:
+            todo = todo[~todo["action"].astype(str).str.upper().eq("BUY")]
+
+    real_todo = pd.DataFrame()
+    if realistic is not None and realistic.is_initialized():
+        real_todo = realistic.pending_orders(today)
+
+    if todo.empty and real_todo.empty:
+        print("[auto_fills] 没有可执行的待成交单（未到下一交易日或全部已记录），退出")
+        return {"committed": 0, "realistic": {"fills": 0}, "reason": "no_pending",
+                "risk_refresh_ok": refresh_ok}
 
     quotes = _fetch_quotes()
     quotes, stale = _filter_fresh_quotes(quotes, mode, now.time())
@@ -264,7 +364,9 @@ def run(dry_run: bool = False, now: dt.datetime | None = None) -> dict:
     committed = commit_fills(fills, trades_path=TRADES_PATH) if not fills.empty else 0
     real_result = {"fills": 0, "remaining": len(real_todo), "failed": 0}
     if realistic is not None and not real_todo.empty:
-        real_result = realistic.execute_pending(quotes, mode, today)
+        real_result = realistic.execute_pending(
+            quotes, mode, today, persistent_exit_codes=blocked, allow_buys=refresh_ok,
+        )
         print(f"[auto_fills] 现实账户成交 {real_result['fills']} 笔，"
               f"待重试 {real_result['remaining']} 笔，失败 {real_result['failed']} 笔")
     if committed:
@@ -272,10 +374,10 @@ def run(dry_run: bool = False, now: dt.datetime | None = None) -> dict:
     if not committed and not real_result.get("fills"):
         print("[auto_fills] 本次没有可成交订单；原因已保留在现实账户待成交台账")
     return {"committed": committed, "mode": mode, "missing": missing,
-            "realistic": real_result}
+            "realistic": real_result, "risk_refresh_ok": refresh_ok}
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="交易日自动记录纸面盘成交价（真实盘口/今开）")
+    parser = argparse.ArgumentParser(description="交易日实时窗口记录纸面盘成交价（不倒填今开）")
     parser.add_argument("--dry-run", action="store_true", help="只打印将记录什么，不写台账")
     args = parser.parse_args()
     run(dry_run=args.dry_run)

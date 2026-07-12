@@ -13,22 +13,26 @@ KEY_COLUMNS = ["bond_code", "bond_price", "conv_premium_rate", "double_low_score
 PRICE_MIN, PRICE_MAX = 70.0, 400.0
 
 
-def is_active(df: pd.DataFrame) -> pd.Series:
-    """当前可交易（在交易期、有实时价或溢价率）的子集。
+def is_active(df: pd.DataFrame, *, require_positive_price: bool = False) -> pd.Series:
+    """识别当前活跃券；质量报告可额外要求快照里存在正价格。
 
     全域表故意保留已退市/已摘牌的历史转债以缓解幸存者偏差，但它们没有现价和溢价率。
-    策略只在可交易子集上选券，质检也要把这两个口径分开看，否则历史券会把缺失率拉高。
+    面板重建、日线更新和历史回补只需要知道券是否仍活跃，不能因快照价格短暂缺失
+    就误分到历史券；质量报告展示“当前可交易”时才要求正价格，避免零价残留虚增数量。
     """
-    prem = pd.to_numeric(df.get("conv_premium_rate"), errors="coerce")
+    missing = pd.Series(float("nan"), index=df.index, dtype=float)
+    price = pd.to_numeric(df.get("bond_price", missing), errors="coerce")
+    prem = pd.to_numeric(df.get("conv_premium_rate", missing), errors="coerce")
     in_spot = df.get("in_spot_universe", pd.Series(False, index=df.index)).fillna(False).astype(bool)
     in_redeem = df.get("in_redeem_universe", pd.Series(False, index=df.index)).fillna(False).astype(bool)
-    return prem.notna() | in_spot | in_redeem
+    has_current_evidence = prem.notna() | in_spot | in_redeem
+    return price.gt(0) & has_current_evidence if require_positive_price else has_current_evidence
 
 
 def run_quality_checks(df: pd.DataFrame, snapshot_date: str) -> dict:
     """对全域表跑一组检查，返回结构化结果字典。区分全域与可交易两个口径。"""
     n = len(df)
-    active_mask = is_active(df)
+    active_mask = is_active(df, require_positive_price=True)
     active = df[active_mask]
     res: dict = {
         "snapshot_date": snapshot_date,

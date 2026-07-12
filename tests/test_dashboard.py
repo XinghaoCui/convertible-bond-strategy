@@ -5,7 +5,11 @@
 """
 from __future__ import annotations
 
+import json
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
 import pandas as pd
 
@@ -119,8 +123,57 @@ class TestBacktestSectionScope(unittest.TestCase):
             "metrics": metrics,
         })
         self.assertNotIn("10%止损", html)
+        self.assertIn("研究回测（非可执行账户）", html)
+        self.assertIn("frozen-target", html)
+        self.assertIn("whole-lot", html)
+        self.assertIn("现金约束", html)
+        self.assertIn("成交量容量约束", html)
+        self.assertIn("余单重试", html)
+        self.assertIn("历史强赎、回售、到期赎回事件时间线也未接入", html)
         self.assertIn("历史回测曲线只展示", html)
         self.assertIn("dl_dv_blend", html)
+
+    def test_nav_figure_is_labeled_as_research_backtest(self):
+        idx = pd.date_range("2024-01-01", periods=4, freq="D")
+        nav = pd.Series([1.0, 1.01, 1.02, 1.03], index=idx)
+        fig = dashboard._nav_figure(nav, benchmark=None)
+        self.assertIn("研究回测", fig.layout.title.text)
+        self.assertIn("研究回测", fig.data[0].name)
+
+
+class TestOptimizationFreshness(unittest.TestCase):
+    def test_collect_and_render_exposes_independent_cache_dates(self):
+        payload = {
+            "variants": [{
+                "label": "测试变体",
+                "cost_20": {"full": {
+                    "cagr_pct": 12.3,
+                    "max_drawdown_pct": -8.4,
+                    "sharpe": 1.1,
+                    "end": "2026-07-03",
+                }},
+            }],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "drawdown_optimizations_2026-07-05.json"
+            cache.write_text(json.dumps(payload), encoding="utf-8")
+            with patch.object(dashboard, "REPORTS_DIR", Path(tmp)):
+                optimization = dashboard.collect_optimizations()
+
+        self.assertIsNotNone(optimization)
+        self.assertEqual(optimization[0]["cache_source_date"], "2026-07-05")
+        html = dashboard._optimization_section_html(optimization)
+        self.assertIn("drawdown_optimizations_2026-07-05.json", html)
+        self.assertIn("缓存源日期 2026-07-05", html)
+        self.assertIn("缓存内研究回测数据截至 2026-07-03", html)
+        self.assertIn("不沿用页首", html)
+
+    def test_legacy_variant_list_gets_unknown_date_warning(self):
+        html = dashboard._optimization_section_html([{
+            "label": "旧调用方", "cagr": 10.0, "mdd": 8.0, "sharpe": 1.0,
+        }])
+        self.assertIn("缓存源日期未知", html)
+        self.assertIn("不沿用页首", html)
 
 
 class TestRedemptionAlerts(unittest.TestCase):

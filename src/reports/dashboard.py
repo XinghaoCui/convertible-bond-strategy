@@ -105,8 +105,12 @@ def collect_optimizations() -> list | None:
     paths = sorted(glob.glob(str(REPORTS_DIR / "drawdown_optimizations_*.json")))
     if not paths:
         return None
+    source_path = paths[-1]
+    source_file = os.path.basename(source_path)
+    source_date = source_file.removeprefix("drawdown_optimizations_").removesuffix(".json")
     try:
-        data = json.loads(open(paths[-1], encoding="utf-8").read())
+        with open(source_path, encoding="utf-8") as source:
+            data = json.load(source)
     except (OSError, json.JSONDecodeError):
         return None
     out = []
@@ -117,7 +121,10 @@ def collect_optimizations() -> list | None:
         out.append({"label": v.get("label", "?"),
                     "cagr": float(m["cagr_pct"]),
                     "mdd": abs(float(m["max_drawdown_pct"])),
-                    "sharpe": float(m["sharpe"])})
+                    "sharpe": float(m["sharpe"]),
+                    "cache_source_file": source_file,
+                    "cache_source_date": source_date,
+                    "cache_data_end": str(m.get("end") or "")})
     return out or None
 
 
@@ -249,14 +256,15 @@ def _nav_figure(nav: pd.Series, benchmark: pd.Series | None,
                 rp_nav: pd.Series | None = None) -> go.Figure:
     fig = go.Figure()
     base = nav / nav.iloc[0]
-    fig.add_trace(go.Scatter(x=base.index, y=base.values, name="双低主策略", mode="lines"))
+    fig.add_trace(go.Scatter(x=base.index, y=base.values,
+                             name="双低主策略（研究回测）", mode="lines"))
     if rp_nav is not None and len(rp_nav):
         r = rp_nav / rp_nav.iloc[0]
         fig.add_trace(go.Scatter(x=r.index, y=r.values, name="RP_three 组合候选", mode="lines"))
     if benchmark is not None and len(benchmark):
         b = benchmark / benchmark.iloc[0]
         fig.add_trace(go.Scatter(x=b.index, y=b.values, name="中证转债指数", mode="lines"))
-    fig.update_layout(title="净值曲线（起点=1.0）", xaxis_title="日期",
+    fig.update_layout(title="研究回测净值曲线（起点=1.0）", xaxis_title="日期",
                       yaxis_title="净值", hovermode="x unified")
     return fig
 
@@ -395,7 +403,12 @@ def _backtest_section_html(backtest: dict | None) -> str:
     m = backtest["metrics"]
     ex = (m.get("excess") or {}).get("excess_cagr_pct")
     ex_txt = f' ｜ 对中证转债超额年化 {ex}%' if ex is not None else ""
-    cards = ('<div class="meta">回测口径：N=20 周度调仓 到期≥1年过滤 正股质量筛(正股<2元) '
+    cards = ('<div class="cards"><strong>研究回测（非可执行账户）：</strong>'
+             '上方主曲线不包含 frozen-target（信号日冻结目标）、whole-lot（整手离散）、'
+             '现金约束、volume（成交量容量约束）或 retry（余单重试）等可执行逻辑；'
+             '历史强赎、回售、到期赎回事件时间线也未接入。请勿把它视为下方可执行纸面账户的历史复现。'
+             '</div>')
+    cards += ('<div class="meta">研究回测口径：N=20 周度调仓 到期≥1年过滤 正股质量筛(正股<2元) '
              '缓冲带x2 10bp，与 AGENTS.md 主口径一致</div>')
     cards += (f'<div class="cards">双低主策略：CAGR {m.get("cagr_pct")}% ｜ '
               f'最大回撤 {m.get("max_drawdown_pct")}% ｜ 夏普 {m.get("sharpe")} ｜ '
@@ -421,7 +434,21 @@ def _backtest_section_html(backtest: dict | None) -> str:
 def _optimization_section_html(optimization: list | None) -> str:
     if not optimization:
         return _placeholder("优化对比数据不可用（reports 下无 *_optimizations_*.json）")
-    return _fig_div(_scatter_figure(optimization))
+    first = next((item for item in optimization if isinstance(item, dict)), {})
+    source_file = str(first.get("cache_source_file", "") or "")
+    source_date = str(first.get("cache_source_date", "") or "")
+    data_end = str(first.get("cache_data_end", "") or "")
+    if source_date:
+        source_label = html.escape(source_file or f"drawdown_optimizations_{source_date}.json")
+        note = (f'<div class="meta"><strong>独立缓存口径：</strong>来源 {source_label} ｜ '
+                f'缓存源日期 {html.escape(source_date)}')
+        if data_end:
+            note += f' ｜ 缓存内研究回测数据截至 {html.escape(data_end)}'
+        note += '。本图不沿用页首“数据截至”日期。</div>'
+    else:
+        note = ('<div class="meta"><strong>独立缓存口径：</strong>缓存源日期未知；'
+                '本图不沿用页首“数据截至”日期。</div>')
+    return note + _fig_div(_scatter_figure(optimization))
 
 
 def _paper_section_html(paper: dict | None) -> str:
@@ -510,7 +537,7 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
 <h1>可转债策略仪表盘</h1>
 <div class="meta">数据截至 {data_date} ｜ 生成于 {today}</div>
 {freshness_html}
-<h2>回测：净值、回撤与分年收益</h2>
+<h2>研究回测：净值、回撤与分年收益</h2>
 {backtest}
 <h2>策略风险收益对比</h2>
 {optimization}

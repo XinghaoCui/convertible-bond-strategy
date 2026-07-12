@@ -157,6 +157,101 @@ class TestRealisticAccount(unittest.TestCase):
         self.assertEqual(pending["status"], "FAILED")
         self.assertEqual(pending["last_reason"], "no_quote_or_suspended")
 
+    def test_redemption_exit_keeps_retrying_past_normal_limit(self):
+        self._write_state(cash=90_000.0, shares=100)
+        order = self._order("risk", "110001", "SELL", 100, target_weight=0.0)
+        order["order_kind"] = "REDEMPTION_EXIT"
+        ra._write(ra.PENDING_PATH, pd.DataFrame([order]), ra.PENDING_COLUMNS)
+
+        with patch.object(ra, "_previous_close_map", return_value={}):
+            for day in (9, 10, 11):
+                ra.execute_pending(
+                    {}, "SPOT", dt.date(2026, 7, day),
+                    persistent_exit_codes={"110001"},
+                )
+
+        pending = ra._read(ra.PENDING_PATH, ra.PENDING_COLUMNS).iloc[0]
+        self.assertEqual(int(pending["attempts"]), 3)
+        self.assertEqual(pending["status"], "PLANNED")
+        self.assertEqual(pending["last_reason"], "no_quote_or_suspended")
+
+    def test_second_attempt_partial_failure_is_counted_for_this_batch(self):
+        self._write_state(cash=100_000.0, shares=0)
+        order = self._order("buy", "110002", "BUY", 100, target_weight=0.1)
+        order["attempts"] = 1
+        ra._write(ra.PENDING_PATH, pd.DataFrame([order]), ra.PENDING_COLUMNS)
+        quote = {
+            "110002": {"buy": 99.9, "sell": 100.0, "trade": 100.0, "volume": 5_000},
+        }
+
+        with patch.object(ra, "_previous_close_map", return_value={"110002": 100.0}):
+            result = ra.execute_pending(quote, "SPOT", dt.date(2026, 7, 9))
+
+        pending = ra._read(ra.PENDING_PATH, ra.PENDING_COLUMNS).iloc[0]
+        self.assertEqual(result["failed"], 1)
+        self.assertEqual(pending["status"], "FAILED")
+        self.assertEqual(pending["last_reason"], "retry_exhausted_after_partial")
+
+    def test_execution_boundary_stages_and_clears_redemption_exit(self):
+        self._write_state(cash=90_000.0, shares=100)
+        guard = pd.DataFrame([{
+            "bond_code": "110001", "risk_action": "EXIT_BLOCK_BUY",
+            "announcement_date": "2026-07-11",
+        }])
+
+        first = ra.enforce_redemption_guard(guard, dt.date(2026, 7, 13), fresh=True)
+        again = ra.enforce_redemption_guard(guard, dt.date(2026, 7, 13), fresh=True)
+        pending = ra._read(ra.PENDING_PATH, ra.PENDING_COLUMNS)
+        active = pending[pending["status"].isin(["PLANNED", "PARTIAL"])]
+        self.assertEqual(first["staged_exits"], 1)
+        self.assertEqual(again["staged_exits"], 0)
+        self.assertEqual(len(active), 1)
+        self.assertEqual(active.iloc[0]["order_kind"], "REDEMPTION_EXIT")
+        self.assertEqual(active.iloc[0]["signal_date"], "2026-07-11")
+
+        cleared = ra.enforce_redemption_guard(
+            pd.DataFrame(columns=["bond_code", "risk_action"]),
+            dt.date(2026, 7, 13), fresh=True,
+        )
+        pending = ra._read(ra.PENDING_PATH, ra.PENDING_COLUMNS)
+        self.assertEqual(cleared["cancelled_exits"], 1)
+        self.assertEqual(pending.iloc[-1]["status"], "CANCELLED")
+
+    def test_execution_boundary_cancels_blocked_buy(self):
+        self._write_state(cash=100_000.0, shares=0)
+        buy = self._order("buy", "110001", "BUY", 100, target_weight=0.1)
+        ra._write(ra.PENDING_PATH, pd.DataFrame([buy]), ra.PENDING_COLUMNS)
+        guard = pd.DataFrame([{
+            "bond_code": "110001", "risk_action": "EXIT_BLOCK_BUY",
+            "announcement_date": "2026-07-11",
+        }])
+        result = ra.enforce_redemption_guard(guard, dt.date(2026, 7, 13), fresh=True)
+        pending = ra._read(ra.PENDING_PATH, ra.PENDING_COLUMNS).iloc[0]
+        self.assertEqual(result["cancelled_buys"], 1)
+        self.assertEqual(pending["status"], "CANCELLED")
+
+    def test_redemption_replaces_partial_rebalance_sell_with_full_exit(self):
+        self._write_state(cash=90_000.0, shares=100)
+        ordinary = self._order("trim", "110001", "SELL", 40, target_weight=0.06)
+        ordinary.update({"current_shares": 100, "target_shares": 60,
+                         "planned_shares": 40, "remaining_shares": 40,
+                         "order_kind": "REBALANCE"})
+        ra._write(ra.PENDING_PATH, pd.DataFrame([ordinary]), ra.PENDING_COLUMNS)
+        guard = pd.DataFrame([{
+            "bond_code": "110001", "risk_action": "EXIT_BLOCK_BUY",
+            "announcement_date": "2026-07-11",
+        }])
+
+        result = ra.enforce_redemption_guard(guard, dt.date(2026, 7, 13), fresh=True)
+        pending = ra._read(ra.PENDING_PATH, ra.PENDING_COLUMNS)
+        old = pending[pending["order_id"].eq("trim")].iloc[0]
+        risk = pending[pending["order_kind"].eq("REDEMPTION_EXIT")].iloc[0]
+
+        self.assertEqual(result["superseded_sells"], 1)
+        self.assertEqual(old["status"], "CANCELLED")
+        self.assertEqual(int(risk["target_shares"]), 0)
+        self.assertEqual(int(risk["remaining_shares"]), 100)
+
     def test_missing_volume_reason_is_not_overwritten(self):
         self._write_state(cash=100_000.0, shares=0)
         ra._write(ra.PENDING_PATH, pd.DataFrame([

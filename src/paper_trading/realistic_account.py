@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import uuid
 from pathlib import Path
 
@@ -38,7 +39,7 @@ POSITION_COLUMNS = [
 PENDING_COLUMNS = [
     "order_id", "signal_date", "strategy", "bond_code", "bond_name", "action",
     "planned_price", "current_shares", "target_shares", "target_weight", "planned_shares",
-    "remaining_shares", "attempts", "last_attempt_date", "status", "last_reason",
+    "remaining_shares", "attempts", "last_attempt_date", "status", "last_reason", "order_kind",
     "created_at", "updated_at",
 ]
 FILL_COLUMNS = [
@@ -58,7 +59,7 @@ def _read(path: Path, columns: list[str]) -> pd.DataFrame:
         return pd.DataFrame(columns=columns)
     text_names = {
         "strategy", "bond_code", "bond_name", "order_id", "fill_id", "event_id", "signal_date",
-        "execution_date", "action", "last_attempt_date", "status", "last_reason",
+        "execution_date", "action", "last_attempt_date", "status", "last_reason", "order_kind",
         "created_at", "updated_at", "applied_at", "price_source", "reason", "notes",
         "source", "date", "event_type",
     }
@@ -154,10 +155,11 @@ def _strategy_state(strategy: str) -> tuple[pd.Series, pd.DataFrame]:
 
 def stage_orders(strategy: str, signal_date: str, target: pd.Series,
                  price_map: dict[str, float], name_map: dict[str, str] | None = None,
-                 order_revision: str = "") -> pd.DataFrame:
+                 order_revision: str = "", risk_codes: set[str] | None = None) -> pd.DataFrame:
     """冻结目标并生成整手订单，旧未完成指令由新信号覆盖。"""
     if not is_initialized():
         return pd.DataFrame(columns=PENDING_COLUMNS)
+    risk_codes = {str(code).zfill(6) for code in (risk_codes or set())}
     target = pd.Series(
         pd.to_numeric(target, errors="coerce").fillna(0.0).to_numpy(),
         index=[str(code).zfill(6) for code in target.index],
@@ -205,7 +207,10 @@ def stage_orders(strategy: str, signal_date: str, target: pd.Series,
             "planned_price": price, "current_shares": current_shares,
             "target_shares": target_shares, "target_weight": target_weight, "planned_shares": planned,
             "remaining_shares": planned, "attempts": 0, "last_attempt_date": "",
-            "status": "PLANNED",
+            "status": "PLANNED", "order_kind": (
+                "REDEMPTION_EXIT" if action == "SELL" and code in risk_codes
+                and target_shares == 0 else "REBALANCE"
+            ),
             "last_reason": "", "created_at": now, "updated_at": now,
         })
     all_positions = _read(POSITIONS_PATH, POSITION_COLUMNS)
@@ -280,9 +285,14 @@ def _quote_price(action: str, quote: dict, mode: str) -> tuple[float | None, flo
         execution_price *= 1 + slip if action == "BUY" else 1 - slip
     return market_price, execution_price, source
 
-def execute_pending(quotes: dict[str, dict], mode: str, today: dt.date | None = None) -> dict:
+def execute_pending(quotes: dict[str, dict], mode: str, today: dt.date | None = None,
+                    persistent_exit_codes: set[str] | None = None,
+                    allow_buys: bool = True) -> dict:
     """按卖出优先、现金约束、整手和容量限制执行待处理订单。"""
     today = today or dt.date.today()
+    persistent_exit_codes = {
+        str(code).zfill(6) for code in (persistent_exit_codes or set())
+    }
     todo = pending_orders(today)
     if todo.empty:
         return {"fills": 0, "remaining": 0, "failed": 0}
@@ -292,6 +302,7 @@ def execute_pending(quotes: dict[str, dict], mode: str, today: dt.date | None = 
     fills = _read(FILLS_PATH, FILL_COLUMNS)
     previous_closes = _previous_close_map(today)
     new_fills = []
+    batch_failed = 0
     for _, order in todo.iterrows():
         strategy, code, action = order["strategy"], str(order["bond_code"]).zfill(6), order["action"]
         pidx = pending.index[pending["order_id"].eq(order["order_id"])][-1]
@@ -300,7 +311,18 @@ def execute_pending(quotes: dict[str, dict], mode: str, today: dt.date | None = 
         already_attempted = str(order.get("last_attempt_date", "")) == today.isoformat()
         if already_attempted:
             continue
+        if action == "BUY" and not allow_buys:
+            pending.loc[pidx, ["last_reason", "updated_at"]] = [
+                "risk_guard_refresh_failed",
+                dt.datetime.now().isoformat(timespec="seconds"),
+            ]
+            continue
         attempts = int(float(order["attempts"])) + 1
+        persistent_exit = (
+            action == "SELL"
+            and (code in persistent_exit_codes
+                 or str(order.get("order_kind", "")) == "REDEMPTION_EXIT")
+        )
         reason = ""
         fill_shares = 0
         if market_price is None or price is None:
@@ -358,9 +380,13 @@ def execute_pending(quotes: dict[str, dict], mode: str, today: dt.date | None = 
             if remaining <= 0:
                 status = "FILLED"
                 reason = "filled"
+            elif persistent_exit:
+                status = "PARTIAL"
+                reason = "redemption_exit_partial_retry"
             elif attempts >= MAX_ATTEMPTS:
                 status = "FAILED"
                 reason = "retry_exhausted_after_partial"
+                batch_failed += 1
             else:
                 status = "PARTIAL"
                 reason = "capacity_or_cash_partial"
@@ -375,7 +401,11 @@ def execute_pending(quotes: dict[str, dict], mode: str, today: dt.date | None = 
             })
         else:
             remaining = int(float(order["remaining_shares"]))
-            status = "FAILED" if attempts >= MAX_ATTEMPTS else "PLANNED"
+            if persistent_exit:
+                status = "PLANNED"
+            else:
+                status = "FAILED" if attempts >= MAX_ATTEMPTS else "PLANNED"
+                batch_failed += int(status == "FAILED")
         pending.loc[pidx, [
             "remaining_shares", "attempts", "last_attempt_date", "status",
             "last_reason", "updated_at",
@@ -394,7 +424,103 @@ def execute_pending(quotes: dict[str, dict], mode: str, today: dt.date | None = 
     active = pending["status"].isin(["PLANNED", "PARTIAL"])
     return {
         "fills": len(new_fills), "remaining": int(active.sum()),
-        "failed": int((pending["status"] == "FAILED").sum()),
+        "failed": batch_failed,
+    }
+
+
+def enforce_redemption_guard(guard: pd.DataFrame, today: dt.date | None = None,
+                             fresh: bool = True) -> dict:
+    """Reconcile executable orders with the latest live redemption guard.
+
+    Known blocked buys are cancelled, held blocked bonds always have a persistent
+    sell order, and a freshly cleared risk cancels only orders explicitly tagged
+    as redemption exits. This is an execution-boundary safety net, not a strategy
+    rebalance.
+    """
+    if not is_initialized():
+        return {"cancelled_buys": 0, "cancelled_exits": 0,
+                "superseded_sells": 0, "staged_exits": 0}
+    from src.paper_trading.redemption_guard import blocked_codes
+
+    today = today or dt.date.today()
+    blocked = blocked_codes(guard)
+    pending = _read(PENDING_PATH, PENDING_COLUMNS)
+    positions = _read(POSITIONS_PATH, POSITION_COLUMNS)
+    active = pending["status"].isin(["PLANNED", "PARTIAL"])
+    codes = pending["bond_code"].astype(str).str.zfill(6)
+
+    blocked_buys = active & pending["action"].eq("BUY") & codes.isin(blocked)
+    cancelled_buys = int(blocked_buys.sum())
+    if cancelled_buys:
+        pending.loc[blocked_buys, ["status", "last_reason"]] = [
+            "CANCELLED", "blocked_by_redemption_guard",
+        ]
+
+    cancelled_exits = 0
+    if fresh:
+        cleared = (active & pending["order_kind"].eq("REDEMPTION_EXIT")
+                   & ~codes.isin(blocked))
+        cancelled_exits = int(cleared.sum())
+        if cancelled_exits:
+            pending.loc[cleared, ["status", "last_reason"]] = [
+                "CANCELLED", "redemption_risk_cleared",
+            ]
+
+    revision_payload = ",".join(sorted(blocked)).encode("ascii")
+    revision = hashlib.sha1(revision_payload).hexdigest()[:8] if blocked else ""
+    evidence = guard.copy()
+    if not evidence.empty:
+        evidence["bond_code"] = evidence["bond_code"].astype(str).str.zfill(6)
+        evidence = evidence.drop_duplicates("bond_code", keep="last").set_index("bond_code")
+    now = dt.datetime.now().isoformat(timespec="seconds")
+    rows = []
+    superseded_sells = 0
+    for _, position in positions.iterrows():
+        code = str(position["bond_code"]).zfill(6)
+        if code not in blocked or int(float(position["shares"])) <= 0:
+            continue
+        strategy = str(position["strategy"])
+        active = pending["status"].isin(["PLANNED", "PARTIAL"])
+        same_sell = (active & pending["strategy"].eq(strategy)
+                     & pending["bond_code"].astype(str).str.zfill(6).eq(code)
+                     & pending["action"].eq("SELL"))
+        same_risk_exit = same_sell & pending["order_kind"].eq("REDEMPTION_EXIT")
+        if same_risk_exit.any():
+            continue
+        if same_sell.any():
+            # A normal rebalance SELL may leave a non-zero target. Cancel it and
+            # replace it with a versioned full exit instead of merely relabeling it.
+            superseded_sells += int(same_sell.sum())
+            pending.loc[same_sell, ["status", "last_reason", "updated_at"]] = [
+                "CANCELLED", "superseded_by_redemption_exit", now,
+            ]
+        announcement = (evidence.loc[code].get("announcement_date", "")
+                        if code in evidence.index else "")
+        announcement_day = pd.to_datetime(announcement, errors="coerce")
+        if pd.notna(announcement_day) and announcement_day.date() < today:
+            signal_date = announcement_day.date().isoformat()
+        else:
+            signal_date = (today - dt.timedelta(days=1)).isoformat()
+        shares = int(float(position["shares"]))
+        price = float(position["last_price"])
+        rows.append({
+            "order_id": f"{signal_date}_{strategy}_{code}_redeem_{revision}_risk",
+            "signal_date": signal_date, "strategy": strategy, "bond_code": code,
+            "bond_name": position.get("bond_name", ""), "action": "SELL",
+            "planned_price": price, "current_shares": shares, "target_shares": 0,
+            "target_weight": 0.0, "planned_shares": shares,
+            "remaining_shares": shares, "attempts": 0, "last_attempt_date": "",
+            "status": "PLANNED", "last_reason": "", "order_kind": "REDEMPTION_EXIT",
+            "created_at": now, "updated_at": now,
+        })
+    if rows:
+        pending = pd.concat([pending, pd.DataFrame(rows)], ignore_index=True)
+    _write(PENDING_PATH, pending, PENDING_COLUMNS)
+    return {
+        "cancelled_buys": cancelled_buys,
+        "cancelled_exits": cancelled_exits,
+        "superseded_sells": superseded_sells,
+        "staged_exits": len(rows),
     }
 
 
@@ -588,9 +714,25 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--migrate", action="store_true")
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--apply-actions-as-of",
+                        help="应用不晚于 YYYY-MM-DD 的显式公司行为")
+    parser.add_argument("--snapshot-as-of",
+                        help="应用公司行为并按不晚于 YYYY-MM-DD 的最新面板盯市")
+    parser.add_argument("--enforce-redemption-as-of",
+                        help="用当天新鲜强赎守门取消买单并补齐退出单；不执行成交")
     args = parser.parse_args()
     if args.migrate:
         print(migrate_from_legacy(overwrite=args.overwrite))
+    if args.apply_actions_as_of:
+        print(apply_corporate_actions(args.apply_actions_as_of))
+    if args.snapshot_as_of:
+        print(snapshot_from_panel(args.snapshot_as_of).to_dict("records"))
+    if args.enforce_redemption_as_of:
+        from src.paper_trading.redemption_guard import load_guard
+
+        as_of = dt.date.fromisoformat(args.enforce_redemption_as_of)
+        guard = load_guard(require_fresh=True, as_of=as_of)
+        print(enforce_redemption_guard(guard, as_of, fresh=True))
 
 
 if __name__ == "__main__":

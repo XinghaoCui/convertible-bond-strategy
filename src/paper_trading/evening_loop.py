@@ -6,9 +6,10 @@
 
 配套 Windows 计划任务（每个交易日 20:00 自动跑），见 docs/paper_trading.md。
 
-为什么必须是完整五步链：信号读的 data/daily/double_low_panel.csv 只有
+为什么交易日必须是完整六步链：信号读的 data/daily/double_low_panel.csv 只有
 build_double_low 会写；只跑 fetch_daily 不重建面板，信号就建在旧面板上
-（本项目反复踩过的新鲜度病）。任何一步非零返回码立即停链，坏数据不往下传。
+（本项目反复踩过的新鲜度病）。两条强赎发现线路会各自尝试；其中任一失败都不再
+进入行情和信号链。后续步骤仍按首个非零返回码立即停链，坏数据不往下传。
 """
 from __future__ import annotations
 
@@ -36,6 +37,10 @@ STEPS = [
     ("src.paper_trading.run_daily", ["--assume-paper-filled", "--update-positions"]),
 ]
 
+# 公司公告会在周末发布。非交易日晚间也刷新发现源与官方证据，但不重建行情面板、
+# 不做常规调仓；下一交易日早盘成交前还会再刷新一次并执行守门。
+RISK_STEPS = STEPS[:2]
+
 
 def _subprocess_runner(module: str, args: list[str]) -> int:
     """默认执行器：同解释器子进程跑模块，返回退出码。"""
@@ -51,17 +56,40 @@ def run(force: bool = False, trading_day: bool | None = None, runner=None) -> di
         if calendar is None:
             print("[evening] 警告：无交易日历，退化为工作日判断")
         trading_day = _is_trading_day(today, calendar)
-    if not trading_day and not force:
-        print("[evening] 非交易日，退出")
-        return {"ok": False, "reason": "not_trading_day"}
-
     runner = runner or _subprocess_runner
-    for module, args in STEPS:
+    reason = None
+    if not trading_day and not force:
+        reason = "risk_refresh_only"
+        print("[evening] 非交易日：只刷新强赎发现与官方证据")
+
+    def execute(module: str, args: list[str]) -> int:
         t0 = time.time()
         print(f"[evening] 开始 {module} {' '.join(args)}".rstrip())
         rc = runner(module, args)
         elapsed = time.time() - t0
         print(f"[evening] 结束 {module} rc={rc} 耗时 {elapsed:.0f}s")
+        return rc
+
+    # JSL 快照与 CNInfo 全市场公告是两条独立发现线路。即使前者失败，也必须用上一版
+    # universe 尝试后者；只有两条都尝试完，才决定是否停止后续数据和信号链。
+    risk_failures = []
+    for module, args in RISK_STEPS:
+        rc = execute(module, args)
+        if rc != 0:
+            risk_failures.append((module, rc))
+    if risk_failures:
+        failed_step, rc = risk_failures[0]
+        print(f"[evening] 强赎刷新未完整成功，停链：{risk_failures}；"
+              "修复后重跑本命令即可（各步均可安全重跑）")
+        return {"ok": False, "failed_step": failed_step, "rc": rc,
+                "risk_failures": risk_failures}
+
+    if reason:
+        print("[evening] 非交易日强赎刷新完成")
+        return {"ok": True, "reason": reason}
+
+    for module, args in STEPS[len(RISK_STEPS):]:
+        rc = execute(module, args)
         if rc != 0:
             print(f"[evening] {module} 失败（rc={rc}），停链：坏数据不往下传，"
                   "修复后重跑本命令即可（各步均可安全重跑）")
@@ -75,7 +103,7 @@ def main() -> None:
     parser.add_argument("--force", action="store_true", help="非交易日也强制跑全链")
     args = parser.parse_args()
     result = run(force=args.force)
-    sys.exit(0 if result.get("ok") or result.get("reason") == "not_trading_day" else 1)
+    sys.exit(0 if result.get("ok") else 1)
 
 
 if __name__ == "__main__":

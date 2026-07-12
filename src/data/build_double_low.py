@@ -15,7 +15,10 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import math
+import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -30,6 +33,9 @@ from src.data.double_low import (
 )
 from src.data.quality import is_active
 from src.data.storage import load_daily, load_latest_universe
+
+
+MIN_PANEL_BOND_COVERAGE_RATIO = 0.80
 
 
 def _targets(limit, include_historical: bool = False):
@@ -63,6 +69,70 @@ def _clip_panel(panel: pd.DataFrame) -> pd.DataFrame:
     """裁掉 PANEL_START 之前的行。退市老券的日线可回溯到 2015，不裁剪会把回测
     日历拖回横截面更薄的早年，窗口与全部既有文档口径保持一致。"""
     return panel[panel["date"] >= pd.Timestamp(PANEL_START)].copy()
+
+
+def _unique_bond_count(frame: pd.DataFrame, label: str) -> int:
+    """Count usable bond identifiers, rejecting structurally invalid panels."""
+    if "bond_code" not in frame.columns:
+        raise RuntimeError(f"{label}缺少 bond_code 列，拒绝覆盖生产面板")
+    codes = frame["bond_code"].dropna().astype(str).str.strip()
+    count = int(codes[codes.ne("")].nunique())
+    if count <= 0:
+        raise RuntimeError(f"{label}没有有效转债代码，拒绝覆盖生产面板")
+    return count
+
+
+def _validate_panel_replacement(panel: pd.DataFrame, out_csv: Path) -> None:
+    """Fail closed when a rebuild is materially smaller than the last good panel."""
+    candidate_count = _unique_bond_count(panel, "本轮面板")
+    if not out_csv.exists():
+        return
+    try:
+        existing = pd.read_csv(
+            out_csv,
+            usecols=["bond_code"],
+            dtype={"bond_code": "string"},
+        )
+        existing_count = _unique_bond_count(existing, "现有生产面板")
+    except Exception as exc:  # noqa: BLE001 - an unreadable baseline must not be overwritten
+        raise RuntimeError(f"现有生产面板无法校验，拒绝覆盖：{out_csv}") from exc
+
+    minimum = max(1, math.ceil(existing_count * MIN_PANEL_BOND_COVERAGE_RATIO))
+    if candidate_count < minimum:
+        raise RuntimeError(
+            "历史双低面板异常塌缩："
+            f"本轮 {candidate_count} 只 < 安全下限 {minimum} 只 "
+            f"（现有 {existing_count} 只的 {MIN_PANEL_BOND_COVERAGE_RATIO:.0%}），"
+            "保留现有生产面板"
+        )
+
+
+def _persist_panel_csv(
+    panel: pd.DataFrame,
+    out_csv: Path,
+    *,
+    limit: int | None,
+) -> bool:
+    """Persist a full panel atomically; limited sample runs are report-only."""
+    if limit is not None:
+        return False
+
+    out_csv = Path(out_csv)
+    _validate_panel_replacement(panel, out_csv)
+    out_csv.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        dir=out_csv.parent,
+        prefix=f".{out_csv.name}.",
+        suffix=".tmp",
+        delete=False,
+    ) as handle:
+        tmp_path = Path(handle.name)
+    try:
+        panel.to_csv(tmp_path, index=False, encoding="utf-8-sig")
+        tmp_path.replace(out_csv)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+    return True
 
 
 def _value_freshness_floor(targets, probe_n: int = 8) -> str | None:
@@ -201,12 +271,17 @@ def run(limit=None, include_historical: bool = False) -> dict:
         print("[build_double_low] 无可重算数据"); return {}
     panel = _clip_panel(pd.concat(frames, ignore_index=True)).sort_values(["bond_code", "date"])
     out_csv = DATA_DIR / "daily" / "double_low_panel.csv"
-    panel.to_csv(out_csv, index=False, encoding="utf-8-sig")
-    try:
-        panel.to_parquet(DATA_DIR / "daily" / "double_low_panel.parquet", index=False)
-    except Exception:  # noqa: BLE001
-        pass
-    print(f"[build_double_low] 历史双低面板：{len(panel)} 行 / {panel['bond_code'].nunique()} 只 -> {out_csv}")
+    wrote_production = _persist_panel_csv(panel, out_csv, limit=limit)
+    if wrote_production:
+        try:
+            panel.to_parquet(DATA_DIR / "daily" / "double_low_panel.parquet", index=False)
+        except Exception:  # noqa: BLE001
+            pass
+        print(f"[build_double_low] 历史双低面板：{len(panel)} 行 / "
+              f"{panel['bond_code'].nunique()} 只 -> {out_csv}")
+    else:
+        print(f"[build_double_low] --limit 样本完成：{len(panel)} 行 / "
+              f"{panel['bond_code'].nunique()} 只；生产面板未改写")
 
     res = _quality_and_validate(panel, n_revised, len(no_data))
     today = dt.date.today().isoformat()
@@ -257,11 +332,13 @@ def _render(res) -> str:
     L.append(f"- 含下修历史的券：{res['n_revised_bonds']}，缺数据无法重算：{res['n_missing']}")
     L.append(f"- 主口径溢价率覆盖：{res['primary_premium_coverage_pct']}%，债底覆盖：{res['bond_floor_coverage_pct']}%，双低分覆盖：{res['double_low_coverage_pct']}%\n")
     L.append(f"> 面板以东财官方价值序列为主口径（本轮覆盖 {res['primary_premium_coverage_pct']}%），"
-             "是回测的直接输入。下面用自建转股价重算口径做独立交叉校验，确认管线无系统性错误。\n")
+             "是回测的直接输入。下面用自建转股价重算口径做独立交叉校验，并如实报告本轮误差分布。\n")
     cv = res.get("cross_validation")
     if cv:
         L.append("## 双口径逐日交叉校验（东财官方溢价率 vs 自建转股价重算溢价率）")
         L.append(f"- 对比观测：{cv['n_obs']} 个券-日，全样本绝对误差中位数 {cv['median_abs_err_pct']} 个百分点")
+        L.append(f"- 全样本误差 P90 / P99：{cv['p90_abs_err_pct']} / {cv['p99_abs_err_pct']} 个百分点；"
+                 f"误差 ≤1 个百分点占比：{cv['within_1pct_share']}%")
         if "within_1pct_share_since_2023" in cv:
             L.append(f"- **2023 年至今（回测关键区间）误差 ≤1 个百分点的占比：{cv['within_1pct_share_since_2023']}%**")
         by_year = cv.get("median_err_by_year", {})
@@ -270,9 +347,18 @@ def _render(res) -> str:
             for y in sorted(by_year):
                 L.append(f"    - {y}：{by_year[y]}")
         L.append("")
-        L.append("> 自建口径在近年与官方几乎逐日精确吻合，越往早期偏差越大，因为它锚定的转股价"
-                 "已吸收了多年分红微调，早期真实转股价更高。这是简单重建的已知局限，也正是主口径"
-                 "采用官方序列的原因。两口径在回测关键区间高度一致，互证管线无 bug、近年数据可直接用。")
+        measured = (
+            f"> 本轮实测一致率：全样本误差 ≤1 个百分点占比 {cv['within_1pct_share']}%，"
+            f"绝对误差中位数 / P90 / P99 为 {cv['median_abs_err_pct']} / "
+            f"{cv['p90_abs_err_pct']} / {cv['p99_abs_err_pct']} 个百分点。"
+        )
+        if "within_1pct_share_since_2023" in cv:
+            measured += (
+                "2023 年至今误差 ≤1 个百分点占比 "
+                f"{cv['within_1pct_share_since_2023']}%。"
+            )
+        measured += "交叉校验用于量化两口径差异，不把一致率外推为管线正确性的证明。"
+        L.append(measured)
     return "\n".join(L)
 
 

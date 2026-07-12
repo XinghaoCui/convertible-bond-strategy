@@ -16,6 +16,7 @@ import datetime as dt
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import pandas as pd
 
@@ -37,8 +38,8 @@ class TestModeForTime(unittest.TestCase):
     def test_spot_within_window(self):
         self.assertEqual(auto_fills._mode_for_time(dt.time(9, 35)), "SPOT")
 
-    def test_open_after_window(self):
-        self.assertEqual(auto_fills._mode_for_time(dt.time(16, 1)), "OPEN")
+    def test_after_window_defers_instead_of_backfilling_open(self):
+        self.assertIsNone(auto_fills._mode_for_time(dt.time(16, 1)))
 
     def test_none_before_open(self):
         self.assertIsNone(auto_fills._mode_for_time(dt.time(9, 0)))
@@ -143,11 +144,6 @@ class TestQuoteFreshnessGuard(unittest.TestCase):
         q = {"buy": 0.0, "sell": 0.0, "trade": 44.267, "ticktime": "09:00:00"}
         self.assertTrue(auto_fills._quote_is_stale(q, "SPOT", dt.time(9, 35)))
 
-    def test_open_mode_never_stale(self):
-        # OPEN 补跑用今开、时刻本就晚，ticktime 判据不适用，一律放行
-        q = {"open": 111.9, "ticktime": "14:45:24"}
-        self.assertFalse(auto_fills._quote_is_stale(q, "OPEN", dt.time(16, 5)))
-
     def test_unparsable_ticktime_is_stale(self):
         # 时间戳缺失时无法证明是今日盘口，SPOT 模式拒绝，避免昨收残留入账
         q = {"buy": 112.1, "sell": 112.2, "trade": 112.15, "ticktime": ""}
@@ -180,12 +176,59 @@ class TestFetchQuotes(unittest.TestCase):
                 raise RuntimeError("Response ended prematurely")
             return frame
 
-        from unittest.mock import patch
         with patch("src.data.daily.time.sleep"):
             quotes = auto_fills._fetch_quotes(fetcher=fetcher)
 
         self.assertEqual(calls, 2)
         self.assertAlmostEqual(float(quotes["110075"]["sell"]), 112.2)
+
+
+class TestExecutionRiskRefresh(unittest.TestCase):
+    def test_failed_refresh_turns_cached_no_redeem_allow_back_into_block(self):
+        guard = pd.DataFrame([{
+            "bond_code": "110001",
+            "risk_action": "ALLOW_OFFICIAL_NO_REDEEM",
+        }])
+        self.assertEqual(auto_fills._execution_blocked_codes(guard, refresh_ok=True), set())
+        self.assertEqual(
+            auto_fills._execution_blocked_codes(guard, refresh_ok=False), {"110001"},
+        )
+        effective = auto_fills._guard_with_effective_blocks(guard, {"110001"})
+        self.assertEqual(effective.iloc[0]["risk_action"], "EXIT_BLOCK_BUY")
+
+    def test_cninfo_refresh_still_runs_after_jsl_failure(self):
+        guard = pd.DataFrame(columns=["bond_code", "risk_action"])
+        with (patch("src.data.fetch_cb_list.fetch_and_check",
+                    side_effect=RuntimeError("jsl down")),
+              patch("src.data.fetch_redemption_announcements.run",
+                    return_value=guard) as cninfo):
+            with self.assertRaisesRegex(RuntimeError, "JSL"):
+                auto_fills._refresh_execution_guard()
+        cninfo.assert_called_once_with()
+
+    def test_refresh_failure_pauses_buys_without_fetching_quotes(self):
+        pending = _pending([{
+            "order_id": "a", "signal_date": "2026-07-10", "strategy": "s",
+            "bond_code": "110001", "action": "BUY", "planned_price": 100.0,
+            "planned_amount": 1000.0,
+        }])
+
+        def fail_refresh():
+            raise RuntimeError("network down")
+
+        with (patch.object(auto_fills, "_load_calendar", return_value={dt.date(2026, 7, 13)}),
+              patch.object(auto_fills, "gather_pending", return_value=pending),
+              patch("src.paper_trading.redemption_guard.load_guard",
+                    return_value=pd.DataFrame(columns=["bond_code", "risk_action"])),
+              patch("src.paper_trading.realistic_account.is_initialized", return_value=False),
+              patch.object(auto_fills, "_fetch_quotes") as fetch_quotes):
+            result = auto_fills.run(
+                now=dt.datetime(2026, 7, 13, 9, 35), risk_refresher=fail_refresh,
+            )
+
+        self.assertFalse(result["risk_refresh_ok"])
+        self.assertEqual(result["reason"], "no_pending")
+        fetch_quotes.assert_not_called()
 
 
 class TestCommitFillsDataFrame(unittest.TestCase):

@@ -43,7 +43,11 @@ class TestSignalOnce(unittest.TestCase):
             pd.DataFrame([{
                 "signal_date": "2026-07-09", "bond_code": "110001", "bond_name": "A",
                 "target_weight": 0.5, "planned_price": 100.0,
+                "order_id": "2026-07-09_s_110001_redeem_ab12cd34",
             }]).to_csv(out_dir / "orders.csv", index=False)
+            pd.DataFrame([{"bond_code": "110001"}]).to_csv(
+                out_dir / "redemption_alerts.csv", index=False,
+            )
             staged = pd.DataFrame(columns=realistic_account.PENDING_COLUMNS)
 
             with (mock.patch.object(realistic_account, "is_initialized", return_value=True),
@@ -54,6 +58,8 @@ class TestSignalOnce(unittest.TestCase):
             args = stage.call_args.args
             self.assertEqual(args[0:2], ("s", "2026-07-09"))
             self.assertEqual(float(args[2]["110001"]), 0.5)
+            self.assertEqual(stage.call_args.kwargs["order_revision"], "redeem_ab12cd34")
+            self.assertEqual(stage.call_args.kwargs["risk_codes"], {"110001"})
 
 
 if __name__ == "__main__":
