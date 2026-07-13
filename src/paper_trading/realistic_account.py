@@ -264,10 +264,14 @@ def _previous_close_map(today: dt.date) -> dict[str, float]:
 
 def _quote_price(action: str, quote: dict, mode: str) -> tuple[float | None, float | None, str]:
     """Return raw market price, conservative execution price and source."""
-    candidates = [("open", "open")] if mode == "OPEN" else (
-        [("sell", "ask"), ("trade", "last")] if action == "BUY"
-        else [("buy", "bid"), ("trade", "last")]
-    )
+    if mode == "OPEN":
+        candidates = [("open", "open")]
+    else:
+        bid = pd.to_numeric(quote.get("buy"), errors="coerce")
+        ask = pd.to_numeric(quote.get("sell"), errors="coerce")
+        if pd.notna(bid) and pd.notna(ask) and bid > 0 and ask > 0 and bid >= ask:
+            return None, None, "crossed_book"
+        candidates = [("sell", "ask")] if action == "BUY" else [("buy", "bid")]
     market_price, source = None, "none"
     for field, label in candidates:
         try:
@@ -397,7 +401,7 @@ def execute_pending(quotes: dict[str, dict], mode: str, today: dt.date | None = 
                 "action": action, "price": price, "shares": fill_shares,
                 "gross_amount": gross, "fee": fee, "price_source": source,
                 "status": fill_status, "reason": reason,
-                "notes": f"REALISTIC_PAPER_{mode}",
+                "notes": f"REALISTIC_PAPER_{mode}({source}@{quote.get('ticktime', '')})",
             })
         else:
             remaining = int(float(order["remaining_shares"]))
@@ -420,7 +424,11 @@ def execute_pending(quotes: dict[str, dict], mode: str, today: dt.date | None = 
     _write(POSITIONS_PATH, positions, POSITION_COLUMNS)
     _write(PENDING_PATH, pending, PENDING_COLUMNS)
     _write(FILLS_PATH, fills, FILL_COLUMNS)
-    snapshot_nav(today.isoformat(), quotes=quotes, source=f"REALISTIC_PAPER_{mode}")
+    nav_source = f"REALISTIC_PAPER_{mode}"
+    if mode == "SPOT" and not new_fills:
+        nav_source = (f"REALISTIC_PAPER_{mode}_NO_FRESH_QUOTES"
+                      if not quotes else f"REALISTIC_PAPER_{mode}_NO_FILL")
+    snapshot_nav(today.isoformat(), quotes=quotes, source=nav_source)
     active = pending["status"].isin(["PLANNED", "PARTIAL"])
     return {
         "fills": len(new_fills), "remaining": int(active.sum()),

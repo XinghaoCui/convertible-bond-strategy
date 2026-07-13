@@ -15,7 +15,7 @@ from src.paper_trading import weekly_report as wr
 
 
 def _trades(rows):
-    cols = ["planned_price", "actual_price", "action", "slippage_bp"]
+    cols = ["planned_price", "actual_price", "action", "slippage_bp", "status"]
     return pd.DataFrame([{c: r.get(c, "") for c in cols} for r in rows])
 
 
@@ -34,6 +34,17 @@ class TestSlippageSeries(unittest.TestCase):
             {"planned_price": 100.0, "actual_price": 101.0, "action": "BUY", "slippage_bp": 5.0},
         ])
         self.assertAlmostEqual(wr._slippage_series(trades).iloc[0], 5.0)
+
+    def test_review_only_rows_are_excluded(self):
+        trades = _trades([
+            {"planned_price": 100.0, "actual_price": 100.0, "action": "SELL",
+             "status": "REVIEW_ONLY"},
+            {"planned_price": 100.0, "actual_price": 101.0, "action": "BUY",
+             "status": "FILLED"},
+        ])
+        slip = wr._slippage_series(trades)
+        self.assertEqual(len(slip), 1)
+        self.assertAlmostEqual(float(slip.iloc[0]), 100.0)
 
 
 class TestMedianVsMean(unittest.TestCase):

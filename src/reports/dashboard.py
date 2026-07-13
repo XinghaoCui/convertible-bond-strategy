@@ -187,7 +187,7 @@ def collect_paper() -> dict:
     signal_date = os.path.basename(latest)
     out: dict = {"signal_date": signal_date, "holdings": {}, "nav": {}, "periods": {},
                  "actual_accounts": {}, "actual_holdings": {}, "actual_nav": {},
-                 "redemption_alerts": pd.DataFrame()}
+                 "actual_pending": pd.DataFrame(), "redemption_alerts": pd.DataFrame()}
     try:
         from src.paper_trading import pnl
     except ImportError:
@@ -221,6 +221,11 @@ def collect_paper() -> dict:
         out["actual_accounts"] = actual.get("accounts", {})
         out["actual_holdings"] = actual.get("holdings", {})
         out["actual_nav"] = actual.get("nav", {})
+        pending_path = realistic_account.PENDING_PATH
+        if pending_path.exists():
+            pending = pd.read_csv(pending_path, dtype=str).fillna("")
+            active = pending.get("status", pd.Series(dtype=str)).isin(["PLANNED", "PARTIAL"])
+            out["actual_pending"] = pending[active].copy()
     except Exception as exc:  # noqa: BLE001 - legacy estimates remain visible
         print(f"[dashboard] 现实纸面账户读取失败，保留旧估算：{exc!r}")
 
@@ -494,6 +499,29 @@ def _paper_section_html(paper: dict | None) -> str:
             )
         parts.append('<div class="cards">可执行纸面账户（真实张数/现金/费用）：<br>'
                      + '<br>'.join(account_text) + '</div>')
+    pending = paper.get("actual_pending")
+    if isinstance(pending, pd.DataFrame) and not pending.empty:
+        rows = []
+        pending = pending.sort_values(["strategy", "action", "bond_code", "order_id"])
+        for _, item in pending.iterrows():
+            rows.append(
+                "<tr>"
+                f"<td>{html.escape(str(item.get('strategy', '')))}</td>"
+                f"<td>{html.escape(str(item.get('bond_code', '')))} {html.escape(str(item.get('bond_name', '')))}</td>"
+                f"<td>{html.escape(str(item.get('action', '')))}</td>"
+                f"<td>{html.escape(str(item.get('remaining_shares', '')))}</td>"
+                f"<td>{html.escape(str(item.get('attempts', '')))}</td>"
+                f"<td>{html.escape(str(item.get('order_kind', '')))}</td>"
+                f"<td>{html.escape(str(item.get('last_reason', '')))}</td>"
+                f"<td>{html.escape(str(item.get('updated_at', '')))}</td>"
+                "</tr>"
+            )
+        parts.append(
+            '<div class="risk-alert"><strong>待执行/待重试订单（PLANNED/PARTIAL）</strong>'
+            '<table><thead><tr><th>策略</th><th>转债</th><th>方向</th><th>剩余张数</th>'
+            '<th>尝试</th><th>类型</th><th>原因</th><th>更新时间</th></tr></thead><tbody>'
+            + "".join(rows) + "</tbody></table></div>"
+        )
     actual_nav = paper.get("actual_nav", {})
     if actual_nav:
         parts.append(_fig_div(_actual_paper_nav_figure(actual_nav)))

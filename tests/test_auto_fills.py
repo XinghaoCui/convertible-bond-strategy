@@ -1,11 +1,11 @@
 """auto_fills 自动成交记录器的单元测试。
 
 锁定契约（把执行证据期的手工记录自动化，口径必须诚实）：
-  - _mode_for_time：09:30~10:15 窗口内用实时盘口（SPOT），当日窗口后用今开（OPEN，
-    与引擎 t+1 开盘成交同口径），开盘前不记（None）。
+  - _mode_for_time：09:30~10:15 窗口内用实时盘口（SPOT），窗口外不倒填今开，
+    开盘前不记（None）。
   - _executable：只执行 signal_date < today 的待成交单（t+1 纪律，信号当日不执行）。
-  - _pick_price：SPOT 模式买单取卖一、卖单取买一（真实跨价差），盘口缺失退回最新价；
-    OPEN 模式取今开。取不到正价格返回 None。
+  - _pick_price：SPOT 模式买单取卖一、卖单取买一（真实跨价差），盘口缺失不成交；
+    自动链路不再使用 OPEN 倒填。盘口交叉或取不到正价格返回 None。
   - _build_fills：产出 TRADE_COLUMNS 全列、status=FILLED、actual_amount=planned_amount、
     notes 带来源标签与 ticktime；无可用报价的券跳过并单独报告，不硬造价格。
   - commit_fills 接受 DataFrame 直接并入台账（供 auto_fills 免落地中转文件）。
@@ -69,11 +69,17 @@ class TestPickPrice(unittest.TestCase):
         self.assertAlmostEqual(price, 112.199)
         self.assertEqual(src, "bid")
 
-    def test_spot_falls_back_to_last_when_book_empty(self):
+    def test_spot_does_not_fall_back_to_last_when_book_empty(self):
         q = {"buy": 0.0, "sell": "", "trade": 112.150, "open": 111.996}
         price, src = auto_fills._pick_price("BUY", q, "SPOT")
-        self.assertAlmostEqual(price, 112.150)
-        self.assertEqual(src, "last")
+        self.assertIsNone(price)
+        self.assertEqual(src, "none")
+
+    def test_spot_rejects_crossed_book(self):
+        q = {"buy": 112.3, "sell": 112.2, "trade": 112.15, "open": 111.996}
+        price, src = auto_fills._pick_price("BUY", q, "SPOT")
+        self.assertIsNone(price)
+        self.assertEqual(src, "crossed_book")
 
     def test_open_mode_uses_open(self):
         q = {"buy": 112.199, "sell": 112.200, "trade": 112.150, "open": 111.996}
@@ -134,6 +140,10 @@ class TestQuoteFreshnessGuard(unittest.TestCase):
         q = {"buy": 112.1, "sell": 112.2, "trade": 112.15, "ticktime": "09:33:10"}
         self.assertFalse(auto_fills._quote_is_stale(q, "SPOT", dt.time(9, 35)))
 
+    def test_quote_older_than_five_minutes_is_stale(self):
+        q = {"buy": 112.1, "sell": 112.2, "trade": 112.15, "ticktime": "09:28:00"}
+        self.assertTrue(auto_fills._quote_is_stale(q, "SPOT", dt.time(9, 35)))
+
     def test_future_ticktime_is_stale(self):
         # ticktime 晚于运行时刻：今天不可能有未来成交，是昨日残留（如定向债 14:45 快照）
         q = {"buy": 0.0, "sell": 0.0, "trade": 100.0, "ticktime": "14:45:24"}
@@ -154,10 +164,35 @@ class TestQuoteFreshnessGuard(unittest.TestCase):
             "110075": {"buy": 112.1, "sell": 112.2, "trade": 112.15, "ticktime": "09:33:10"},
             "110072": {"buy": 0.0, "sell": 0.0, "trade": 44.267, "ticktime": "09:00:00"},
             "810011": {"buy": 0.0, "sell": 0.0, "trade": 100.0, "ticktime": "14:45:24"},
+            "110076": {"buy": 112.1, "sell": 112.2, "trade": 112.15, "ticktime": "09:28:00"},
         }
         fresh, stale = auto_fills._filter_fresh_quotes(quotes, "SPOT", dt.time(9, 35))
         self.assertEqual(set(fresh), {"110075"})
-        self.assertEqual(set(stale), {"110072", "810011"})
+        self.assertEqual(set(stale), {"110072", "810011", "110076"})
+
+    def test_repair_marks_legacy_last_fallback_review_only(self):
+        from src.paper_trading import prepare_fills
+
+        with tempfile.TemporaryDirectory() as td:
+            trades = Path(td) / "trades.csv"
+            row = {c: "" for c in TRADE_COLUMNS}
+            row.update({
+                "order_id": "a", "signal_date": "2026-07-03",
+                "execution_date": "2026-07-06", "strategy": "s",
+                "bond_code": "113644", "action": "SELL", "planned_price": 100.0,
+                "actual_price": 99.0, "status": "FILLED",
+                "notes": "AUTO_SPOT(last@09:34:50)",
+            })
+            pd.DataFrame([row], columns=TRADE_COLUMNS).to_csv(
+                trades, index=False, encoding="utf-8-sig",
+            )
+
+            repaired = auto_fills.repair_last_fallback_trades(trades)
+            after = pd.read_csv(trades, dtype=str)
+
+        self.assertEqual(repaired, 1)
+        self.assertEqual(after.iloc[0]["status"], "REVIEW_ONLY")
+        self.assertEqual(after.iloc[0]["reason"], "spot_last_fallback_not_executable")
 
 
 class TestFetchQuotes(unittest.TestCase):
@@ -229,6 +264,27 @@ class TestExecutionRiskRefresh(unittest.TestCase):
         self.assertFalse(result["risk_refresh_ok"])
         self.assertEqual(result["reason"], "no_pending")
         fetch_quotes.assert_not_called()
+
+    def test_all_stale_quote_source_does_not_commit_or_execute(self):
+        pending = _pending([{
+            "order_id": "a", "signal_date": "2026-07-10", "strategy": "s",
+            "bond_code": "110001", "action": "SELL", "planned_price": 100.0,
+            "planned_amount": 1000.0,
+        }])
+
+        with (patch.object(auto_fills, "_load_calendar", return_value={dt.date(2026, 7, 13)}),
+              patch.object(auto_fills, "gather_pending", return_value=pending),
+              patch.object(auto_fills, "_fetch_quotes", return_value={
+                  "110001": {"buy": 100.0, "sell": 100.1, "ticktime": "09:00:00"},
+              }),
+              patch("src.paper_trading.realistic_account.is_initialized", return_value=False)):
+            result = auto_fills.run(
+                now=dt.datetime(2026, 7, 13, 9, 35),
+                risk_refresher=lambda: pd.DataFrame(columns=["bond_code", "risk_action"]),
+            )
+
+        self.assertEqual(result["reason"], "quote_source_stale")
+        self.assertEqual(result["committed"], 0)
 
 
 class TestCommitFillsDataFrame(unittest.TestCase):

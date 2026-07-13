@@ -7,8 +7,8 @@
 配套 Windows 计划任务（每个交易日 09:35 自动跑），见 docs/paper_trading.md。
 
 口径（诚实边界，写进每行 notes 供审计）：
-    SPOT 模式（09:30~10:15 窗口内）：买单取卖一价、卖单取买一价（真实跨价差成交的
-      保守口径），盘口缺失退回最新价。这是"当时真能成交的市场价"，不是真实回报单。
+    SPOT 模式（09:30~10:15 窗口内）：买单只能取卖一价、卖单只能取买一价（真实跨价差成交的
+      保守口径）；盘口缺失、买卖盘交叉或报价陈旧都不成交，不再退回最新成交价。
     自动任务只在 SPOT 窗口成交。错过窗口就留单等待下一交易日，不用收盘后可见的
       今日开盘价倒填成交，也不拿日终成交量替早盘订单证明容量。
     t+1 纪律：只执行 signal_date < 今天 的待成交单，信号当日不执行。
@@ -16,8 +16,8 @@
       计划任务错过后重跑、一天跑多次都安全。
     没有报价的券跳过并警告，绝不硬造价格。
     盘口新鲜度护栏（SPOT 模式）：spot 的 ticktime 只有时分秒无日期，对停牌/退市券会
-      返回上一交易日残留快照。ticktime 晚于当前运行时刻、或早于 09:25 集合竞价出价的
-      券判为陈旧，剔除不成交，避免把昨收当今日成交价污染新旧两条台账。
+      返回上一交易日残留快照。ticktime 缺失/无法解析、晚于当前运行时刻、早于 09:25
+      集合竞价出价，或距离运行时刻超过 5 分钟，都判为陈旧，剔除不成交。
 """
 from __future__ import annotations
 
@@ -36,6 +36,7 @@ from src.paper_trading.prepare_fills import commit_fills, gather_pending
 SPOT_WINDOW = (dt.time(9, 30), dt.time(10, 15))
 # 集合竞价出开盘价的时刻：正常交易的券当日 ticktime 不应早于此
 AUCTION_OPEN = dt.time(9, 25)
+MAX_QUOTE_AGE = dt.timedelta(minutes=5)
 CALENDAR_PATH = DATA_DIR / "trade_calendar.csv"
 CALENDAR_TTL_DAYS = 30
 
@@ -122,18 +123,21 @@ def _to_pos_float(value) -> float | None:
 def _pick_price(action: str, quote: dict, mode: str) -> tuple[float | None, str]:
     """按模式和方向取价。返回 (价格或 None, 来源标签)。
 
-    SPOT：买单吃卖一、卖单砸买一（保守口径，把跨价差算进滑点）；盘口缺失退最新价。
+    SPOT：买单吃卖一、卖单砸买一（保守口径，把跨价差算进滑点）；盘口缺失即不成交。
     OPEN：今开（与引擎 t+1 开盘成交同口径）。
     """
     if mode == "OPEN":
         price = _to_pos_float(quote.get("open"))
         return (price, "open") if price is not None else (None, "none")
+    bid = _to_pos_float(quote.get("buy"))
+    ask = _to_pos_float(quote.get("sell"))
+    if bid is not None and ask is not None and bid >= ask:
+        return None, "crossed_book"
     side = "sell" if str(action).upper() == "BUY" else "buy"
     price = _to_pos_float(quote.get(side))
     if price is not None:
         return price, ("ask" if side == "sell" else "bid")
-    price = _to_pos_float(quote.get("trade"))
-    return (price, "last") if price is not None else (None, "none")
+    return None, "none"
 
 
 def _build_fills(pending: pd.DataFrame, quotes: dict[str, dict], mode: str,
@@ -183,7 +187,8 @@ def _quote_is_stale(quote: dict, mode: str, now: dt.time) -> bool:
     上一交易日的最后状态（买卖一常为 0、只剩昨收 trade）。用两条"物理上不可能是
     今日有效行情"的硬判据识别，几乎无误伤：
       - ticktime 晚于当前运行时刻：今天不可能已产生未来时间的成交 → 昨日残留；
-      - ticktime 早于 09:25 集合竞价出价：今天连开盘竞价都没参与 → 停牌/无成交。
+      - ticktime 早于 09:25 集合竞价出价：今天连开盘竞价都没参与 → 停牌/无成交；
+      - ticktime 距抓取完成时刻超过 5 分钟：盘口已经过旧，不足以代表当前可成交价格。
     OPEN 模式取今开、且补跑时刻本就晚于盘中，ticktime 判据不适用，一律不判陈旧。
     ticktime 缺失或无法解析时无法证明报价属于今天，SPOT 模式按陈旧报价拒绝。
     """
@@ -192,7 +197,11 @@ def _quote_is_stale(quote: dict, mode: str, now: dt.time) -> bool:
     tick = _parse_ticktime(quote.get("ticktime"))
     if tick is None:
         return True
-    return tick > now or tick < AUCTION_OPEN
+    if tick > now or tick < AUCTION_OPEN:
+        return True
+    today = dt.date.today()
+    age = dt.datetime.combine(today, now) - dt.datetime.combine(today, tick)
+    return age > MAX_QUOTE_AGE
 
 
 def _filter_fresh_quotes(quotes: dict[str, dict], mode: str,
@@ -221,6 +230,28 @@ def _fetch_quotes(fetcher=None) -> dict[str, dict]:
         code = normalize_bond_code(r.get("code", r.get("symbol", "")))
         out[code] = {k: r.get(k) for k in ("buy", "sell", "trade", "open", "volume", "ticktime")}
     return out
+
+
+def repair_last_fallback_trades(trades_path: Path = TRADES_PATH) -> int:
+    """把旧 AUTO_SPOT(last@...) 成交改成 REVIEW_ONLY；它们没有可验证盘口。"""
+    if not trades_path.exists():
+        return 0
+    trades = pd.read_csv(trades_path, dtype=str).reindex(columns=TRADE_COLUMNS).fillna("")
+    mask = (
+        trades["status"].astype(str).str.upper().eq("FILLED")
+        & trades["notes"].astype(str).str.contains(r"AUTO_SPOT\(last@", regex=True, na=False)
+    )
+    if not mask.any():
+        return 0
+    empty_reason = trades.loc[mask, "reason"].astype(str).str.len().eq(0)
+    reason_index = empty_reason[empty_reason].index
+    trades.loc[reason_index, "reason"] = "spot_last_fallback_not_executable"
+    trades.loc[mask, "status"] = "REVIEW_ONLY"
+    trades.loc[mask, "notes"] = trades.loc[mask, "notes"].astype(str) + "|REPAIRED_NO_BOOK"
+    tmp = trades_path.with_suffix(".tmp")
+    trades.to_csv(tmp, index=False, encoding="utf-8-sig")
+    tmp.replace(trades_path)
+    return int(mask.sum())
 
 
 def _is_trading_day(today: dt.date, trade_dates: set[dt.date] | None) -> bool:
@@ -257,6 +288,7 @@ def _load_calendar() -> set[dt.date] | None:
 
 def run(dry_run: bool = False, now: dt.datetime | None = None,
         risk_refresher=None) -> dict:
+    supplied_now = now is not None
     now = now or dt.datetime.now()
     today = now.date()
 
@@ -335,10 +367,22 @@ def run(dry_run: bool = False, now: dt.datetime | None = None,
                 "risk_refresh_ok": refresh_ok}
 
     quotes = _fetch_quotes()
-    quotes, stale = _filter_fresh_quotes(quotes, mode, now.time())
+    raw_quote_count = len(quotes)
+    quote_clock = now.time() if supplied_now else dt.datetime.now().time()
+    quotes, stale = _filter_fresh_quotes(quotes, mode, quote_clock)
     if stale:
         print(f"[auto_fills] 剔除 {len(stale)} 只陈旧盘口（ticktime 非今日有效行情，"
               f"停牌/无成交/退市残留），不当今日成交价：{stale}")
+    if raw_quote_count and not quotes:
+        print("[auto_fills] 行情源本次返回的盘口全部陈旧，暂停成交，不消耗订单尝试次数")
+        return {
+            "committed": 0,
+            "mode": mode,
+            "reason": "quote_source_stale",
+            "stale_quotes": len(stale),
+            "realistic": {"fills": 0, "remaining": len(real_todo), "failed": 0},
+            "risk_refresh_ok": refresh_ok,
+        }
     fills, missing = _build_fills(todo, quotes, mode, today) if not todo.empty else (
         pd.DataFrame(columns=TRADE_COLUMNS), []
     )
@@ -379,7 +423,12 @@ def run(dry_run: bool = False, now: dt.datetime | None = None,
 def main() -> None:
     parser = argparse.ArgumentParser(description="交易日实时窗口记录纸面盘成交价（不倒填今开）")
     parser.add_argument("--dry-run", action="store_true", help="只打印将记录什么，不写台账")
+    parser.add_argument("--repair-last-fallback", action="store_true",
+                        help="把旧 AUTO_SPOT(last@...) 成交改成 REVIEW_ONLY")
     args = parser.parse_args()
+    if args.repair_last_fallback:
+        print({"repaired": repair_last_fallback_trades()})
+        return
     run(dry_run=args.dry_run)
 
 

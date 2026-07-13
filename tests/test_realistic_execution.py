@@ -1,4 +1,6 @@
 import unittest
+import tempfile
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
@@ -71,6 +73,67 @@ class ExecutionVolumeTimingTest(unittest.TestCase):
 
         self.assertTrue(np.isnan(volume.loc[idx[0], "A"]))
         self.assertEqual(volume.loc[idx[1], "A"], 100.0)
+
+
+class SlippageCalibrationTest(unittest.TestCase):
+    def test_legacy_last_fallback_rows_are_ignored_and_quotes_are_deduped(self):
+        from src.backtest import realistic
+
+        idx = pd.to_datetime(["2026-07-06"])
+        open_wide = pd.DataFrame({"110001": [100.0], "110002": [100.0]}, index=idx)
+        with tempfile.TemporaryDirectory() as td:
+            old_dir = realistic.DATA_DIR
+            realistic.DATA_DIR = Path(td)
+            paper = realistic.DATA_DIR / "paper"
+            paper.mkdir(parents=True)
+            pd.DataFrame([
+                {"execution_date": "2026-07-06", "bond_code": "110001",
+                 "action": "BUY", "actual_price": 101.0, "status": "FILLED",
+                 "notes": "AUTO_SPOT(ask@09:35:00)"},
+                {"execution_date": "2026-07-06", "bond_code": "110001",
+                 "action": "BUY", "actual_price": 101.0, "status": "FILLED",
+                 "notes": "AUTO_SPOT(ask@09:35:00)"},
+                {"execution_date": "2026-07-06", "bond_code": "110002",
+                 "action": "SELL", "actual_price": 99.0, "status": "FILLED",
+                 "notes": "AUTO_SPOT(last@09:35:00)"},
+            ]).to_csv(paper / "trades.csv", index=False)
+            try:
+                out = realistic.calibrate_spot_slippage(open_wide, fallback_bps=1.0)
+            finally:
+                realistic.DATA_DIR = old_dir
+
+        self.assertEqual(out["raw_n"], 2)
+        self.assertEqual(out["unique_n"], 1)
+        self.assertEqual(out["n"], 1)
+        self.assertEqual(out["median_bps"], 100.0)
+
+    def test_realistic_fills_are_preferred_when_available(self):
+        from src.backtest import realistic
+
+        idx = pd.to_datetime(["2026-07-06"])
+        open_wide = pd.DataFrame({"110001": [100.0]}, index=idx)
+        with tempfile.TemporaryDirectory() as td:
+            old_dir = realistic.DATA_DIR
+            realistic.DATA_DIR = Path(td)
+            paper = realistic.DATA_DIR / "paper"
+            paper.mkdir(parents=True)
+            pd.DataFrame([
+                {"execution_date": "2026-07-06", "bond_code": "110001",
+                 "action": "BUY", "actual_price": 110.0, "status": "FILLED",
+                 "notes": "AUTO_SPOT(ask@09:35:00)"},
+            ]).to_csv(paper / "trades.csv", index=False)
+            pd.DataFrame([
+                {"execution_date": "2026-07-06", "bond_code": "110001",
+                 "action": "BUY", "price": 101.0, "price_source": "ask",
+                 "status": "FILLED", "notes": "REALISTIC_PAPER_SPOT"},
+            ]).to_csv(paper / "fills_realistic.csv", index=False)
+            try:
+                out = realistic.calibrate_spot_slippage(open_wide, fallback_bps=1.0)
+            finally:
+                realistic.DATA_DIR = old_dir
+
+        self.assertIn("realistic_account", out["note"])
+        self.assertEqual(out["median_bps"], 100.0)
 
 
 class SellFirstCashConstraintTest(unittest.TestCase):

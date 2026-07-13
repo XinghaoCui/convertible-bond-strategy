@@ -125,8 +125,10 @@ class TestRealisticAccount(unittest.TestCase):
         ]
         ra._write(ra.PENDING_PATH, pd.DataFrame(rows), ra.PENDING_COLUMNS)
         quotes = {
-            "110001": {"buy": 100.0, "sell": 100.1, "trade": 100.0, "volume": 100_000},
-            "110002": {"buy": 99.9, "sell": 100.0, "trade": 100.0, "volume": 100_000},
+            "110001": {"buy": 100.0, "sell": 100.1, "trade": 100.0,
+                       "volume": 100_000, "ticktime": "09:35:01"},
+            "110002": {"buy": 99.9, "sell": 100.0, "trade": 100.0,
+                       "volume": 100_000, "ticktime": "09:35:02"},
         }
         with patch.object(ra, "_previous_close_map", return_value={"110001": 100.0, "110002": 100.0}):
             result = ra.execute_pending(quotes, "SPOT", dt.date(2026, 7, 9))
@@ -137,6 +139,7 @@ class TestRealisticAccount(unittest.TestCase):
         self.assertEqual(list(fills["action"]), ["SELL", "BUY"])
         self.assertEqual(result["fills"], 2)
         self.assertEqual(int(fills.iloc[1]["shares"]), 90)
+        self.assertIn("@09:35:02", fills.iloc[1]["notes"])
 
     def test_same_day_is_idempotent_and_second_day_exhausts_retry(self):
         self._write_state(cash=100_000.0, shares=0)
@@ -149,6 +152,8 @@ class TestRealisticAccount(unittest.TestCase):
         pending = ra._read(ra.PENDING_PATH, ra.PENDING_COLUMNS).iloc[0]
         self.assertEqual(int(pending["attempts"]), 1)
         self.assertEqual(pending["status"], "PLANNED")
+        nav = ra._read(ra.NAV_PATH, ra.NAV_COLUMNS).iloc[-1]
+        self.assertEqual(nav["source"], "REALISTIC_PAPER_SPOT_NO_FRESH_QUOTES")
 
         with patch.object(ra, "_previous_close_map", return_value={}):
             ra.execute_pending({}, "SPOT", dt.date(2026, 7, 10))
@@ -350,13 +355,21 @@ class TestRealisticAccount(unittest.TestCase):
         self.assertEqual(marked.iloc[0]["source"], "MIGRATED_WEIGHT_SNAPSHOT")
         self.assertEqual(float(account["cash"]), 90_000.0)
         self.assertEqual(action["status"], "PLANNED")
-    def test_nan_book_price_falls_back_to_last(self):
+    def test_nan_book_price_does_not_fall_back_to_last(self):
         market, execution, source = ra._quote_price(
             "BUY", {"sell": float("nan"), "trade": 101.2}, "SPOT",
         )
-        self.assertAlmostEqual(market, 101.2)
-        self.assertAlmostEqual(execution, 101.2)
-        self.assertEqual(source, "last")
+        self.assertIsNone(market)
+        self.assertIsNone(execution)
+        self.assertEqual(source, "none")
+
+    def test_crossed_book_is_not_executable(self):
+        market, execution, source = ra._quote_price(
+            "BUY", {"buy": 101.3, "sell": 101.2, "trade": 101.2}, "SPOT",
+        )
+        self.assertIsNone(market)
+        self.assertIsNone(execution)
+        self.assertEqual(source, "crossed_book")
 
     @staticmethod
     def _order(order_id, code, action, shares, target_weight):

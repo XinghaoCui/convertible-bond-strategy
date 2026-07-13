@@ -44,21 +44,48 @@ def calibrate_spot_slippage(open_wide: pd.DataFrame,
     """
     path = DATA_DIR / "paper" / "trades.csv"
     empty = {
-        "n": 0, "median_bps": fallback_bps, "p75_bps": fallback_bps,
+        "n": 0, "raw_n": 0, "valid_n": 0, "unique_n": 0,
+        "median_bps": fallback_bps, "p75_bps": fallback_bps,
         "used_bps": fallback_bps,
         "note": "无足够09:35盘口样本，使用保守兜底值",
     }
-    if not path.exists():
-        return empty
-    trades = pd.read_csv(path, dtype={"bond_code": str})
-    if trades.empty or "notes" not in trades:
-        return empty
-    trades = trades[trades["notes"].astype(str).str.startswith("AUTO_SPOT")].copy()
+    realistic_path = DATA_DIR / "paper" / "fills_realistic.csv"
+    trades = pd.DataFrame()
+    source = "legacy"
+    if realistic_path.exists():
+        real = pd.read_csv(realistic_path, dtype={"bond_code": str})
+        if not real.empty and {"notes", "price_source", "price"}.issubset(real.columns):
+            real = real[
+                real["notes"].astype(str).str.startswith("REALISTIC_PAPER_SPOT")
+                & real["price_source"].astype(str).isin(["ask", "bid"])
+                & real["status"].astype(str).str.upper().isin(["FILLED", "PARTIAL"])
+            ].copy()
+            if not real.empty:
+                trades = pd.DataFrame({
+                    "execution_date": real["execution_date"],
+                    "bond_code": real["bond_code"],
+                    "action": real["action"],
+                    "actual_price": real["price"],
+                })
+                source = "realistic_account"
+    if trades.empty:
+        if not path.exists():
+            return empty
+        trades = pd.read_csv(path, dtype={"bond_code": str})
+        if trades.empty or "notes" not in trades:
+            return empty
+        trades = trades[
+            trades["notes"].astype(str).str.match(r"^AUTO_SPOT\((ask|bid)@")
+            & trades["status"].astype(str).str.upper().eq("FILLED")
+        ].copy()
     if trades.empty:
         return empty
+    raw_n = int(len(trades))
     trades["date"] = pd.to_datetime(trades["execution_date"], errors="coerce")
     trades["bond_code"] = trades["bond_code"].astype(str).str.zfill(6)
-    open_long = (open_wide.rename_axis("date").stack(future_stack=True)
+    trades = trades.drop_duplicates(["date", "bond_code", "action", "actual_price"])
+    open_long = (open_wide.rename_axis("date").rename_axis("bond_code", axis=1)
+                 .stack(future_stack=True)
                  .rename("open").reset_index())
     trades = trades.merge(open_long, on=["date", "bond_code"], how="left")
     actual = pd.to_numeric(trades["actual_price"], errors="coerce")
@@ -76,10 +103,13 @@ def calibrate_spot_slippage(open_wide: pd.DataFrame,
     used = max(float(fallback_bps), round(max(median, 0.0), 1))
     return {
         "n": int(len(adverse)),
+        "raw_n": raw_n,
+        "valid_n": int(valid.sum()),
+        "unique_n": int(len(trades)),
         "median_bps": round(median, 2),
         "p75_bps": round(p75, 2),
         "used_bps": used,
-        "note": "09:35买一/卖一代理价相对当日开盘，不是真实券商回报",
+        "note": f"{source} 09:35买一/卖一代理价相对当日开盘，不是真实券商回报",
     }
 
 

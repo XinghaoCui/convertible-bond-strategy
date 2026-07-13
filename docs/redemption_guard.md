@@ -35,6 +35,8 @@ official_announcements_coverage.json  # 最后提交的成功标记
 
 2026-07-12 首次真实 bootstrap 扫到 8,910 条原始公告，耗时约 287 秒，归一化缓存 491 条风险相关证据；首次完成后，3 天重叠的日常增量实跑约 8.3 秒。240 天初始化应在非交易日或晚间提前完成，不能临时压到 09:35 执行窗口。
 
+2026-07-13 又补了一条历史侧车：`fetch_corporate_action_history` 按巨潮标题关键词从 2018-09-04 覆盖到 2026-07-13，13,137 条原始公告中匹配 10,049 条公司行为事件，覆盖状态写入 `corporate_action_history_coverage.json`。这条线用于历史审计和事件感知预览，不替代当前执行守门；当前执行仍以 JSL 快照 + 近期 CNInfo 增量为准。
+
 ## 刷新时点
 
 ```text
@@ -70,7 +72,7 @@ data/paper/<信号日>/<策略>/redemption_alerts.csv
 
 ## “不提前赎回”的临时有效期
 
-目前系统只解析公告标题，尚未解析公告正文，因此 `ALLOW_OFFICIAL_NO_REDEEM` 是保守、临时的放行证据：
+当前执行守门只使用公告标题，因此 `ALLOW_OFFICIAL_NO_REDEEM` 是保守、临时的放行证据：
 
 ```text
 集思录状态只能是“已满足强赎条件”
@@ -81,7 +83,7 @@ data/paper/<信号日>/<策略>/redemption_alerts.csv
 
 超过 30 日、公告过旧、巨潮本轮失败或没有新的明确证据时，恢复 `EXIT_BLOCK_BUY`。若集思录已经显示“公告要强赎”或“已公告强赎”，即使存在不赎回旧公告也继续退出。
 
-30 日不是对公司承诺期限的法律解释，而是在正文解析接入前给标题级证据设置的保守上限。未来接入正文后，应按公告中明确承诺期限替代该临时规则。
+30 日不是对公司承诺期限的法律解释，而是在标题级证据上设置的保守上限。2026-07-13 已增加 PDF 正文解析侧车，可抽取部分最后交易日、登记日、兑付日和每张兑付金额；但结果仍标为 `PARSED_NEEDS_REVIEW`，先供人工核验，不自动解除强赎守门或写入现金清算。
 
 ## 卖单与余单
 
@@ -95,12 +97,15 @@ data/paper/<信号日>/<策略>/redemption_alerts.csv
 
 这套守门只用于当前纸面执行，**不进入历史主曲线**。当前快照无法回答某只券在历史某日是否已经公告强赎，把今天的状态套回过去会制造未来函数。
 
-历史主曲线目前仍缺逐券、逐公告日的强赎事件时间线。要让历史回测严格处理强赎，必须补齐公告日之后的禁买、次日成交、停牌、最后交易日和清偿金额，并接入事件引擎。在完成之前，任何历史绩效展示都必须披露这一限制，不能把实时守门上线写成“历史回测已覆盖强赎”。
+历史侧车现在已有逐券、逐公告日的标题级公司行为时间线，事件感知预览也已接入引擎：正式赎回/到期等事件会从 known_at 后首个交易日开始禁买并尝试退出，显式现金事件才清算持仓。但正式仪表盘主曲线仍未替换，因为公告正文中的最后交易日、登记日、个人税后金额和停复牌细节还没有批量复核。任何历史绩效展示都必须披露这一限制，不能把当前守门或预览曲线写成“主回测已完全覆盖强赎”。
 
 ## 操作命令
 
 ```powershell
 py -3.14 -B -m src.data.fetch_redemption_announcements
+py -3.14 -B -m src.data.fetch_corporate_action_history --start 2018-09-04 --end 2026-07-13 --chunk-days 180
+py -3.14 -B -m src.data.extract_corporate_action_pdf --held-only --since 2026-06-01 --max-docs 40
+py -3.14 -B -m src.backtest.run_corporate_action_audit
 py -3.14 -B -m src.paper_trading.evening_loop
 py -3.14 -B -m src.paper_trading.auto_fills
 py -3.14 -B -m src.paper_trading.realistic_account --enforce-redemption-as-of 2026-07-12

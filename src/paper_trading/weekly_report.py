@@ -155,6 +155,11 @@ def _status_counts(day: dt.date, strategy: str, trades: pd.DataFrame,
 def _slippage_series(trades: pd.DataFrame) -> pd.Series:
     if trades.empty:
         return pd.Series(dtype=float)
+    if "status" in trades:
+        status = trades["status"].fillna("").astype(str).str.upper()
+        trades = trades[status.eq("") | status.isin(["FILLED", "PARTIAL"])].copy()
+    if trades.empty:
+        return pd.Series(dtype=float)
     manual = pd.to_numeric(trades.get("slippage_bp"), errors="coerce")
     calc = trades.apply(_calc_slippage_bp, axis=1) if len(trades) else pd.Series(dtype=float)
     return manual.fillna(calc).dropna()

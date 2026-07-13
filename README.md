@@ -21,7 +21,7 @@
 
 当前纸面盘已接入强赎执行守门：集思录快照与巨潮全市场公告是两条独立发现线路，任一先命中都可禁止新买、让现有持仓进入持续卖出队列；仪表盘展示官方证据。晚间在非交易日也刷新，早晨执行前再次刷新；任一路失败时禁用买单，但保留卖单。当前状态不会倒灌历史回测，详见 `docs/redemption_guard.md`。
 
-历史主曲线仍缺逐券、逐公告日的强赎事件时间线。实时守门只改善当前纸面执行，不能表述成历史回测已经覆盖强赎。
+2026-07-13 起另有完整公司行为历史侧车：巨潮按关键词覆盖 2018-09-04 至 2026-07-13，落地 10,049 条匹配事件，并可做事件感知回测预览。但正式仪表盘历史主曲线尚未替换，原因是公告正文中的最后交易日、登记日、净兑付金额仍需复核；实时守门只改善当前纸面执行，不能表述成历史回测已经完全覆盖强赎。
 
 ## 基线策略
 
@@ -77,6 +77,8 @@ tests/      回测引擎单元测试
 ```powershell
 py -3.14 -B -m src.data.fetch_cb_list
 py -3.14 -B -m src.data.fetch_redemption_announcements # 巨潮全市场公告增量扫描
+py -3.14 -B -m src.data.fetch_corporate_action_history --start 2018-09-04 --end 2026-07-13 --chunk-days 180
+py -3.14 -B -m src.data.extract_corporate_action_pdf --held-only --since 2026-06-01 --max-docs 40
 py -3.14 -B -m src.data.fetch_daily
 py -3.14 -B -m src.data.build_panel
 py -3.14 -B -m src.data.build_double_low
@@ -99,11 +101,13 @@ py -3.14 -B -m src.backtest.run_rp_robustness          # RP_three 稳健性检�
 py -3.14 -B -m src.data.fetch_earnings_warning         # 抓业绩预告（供困境筛，无前视困境掩码用）
 py -3.14 -B -m src.backtest.run_earnings_distress      # 业绩预告困境筛违约事件研究闸门（诚实证否）
 py -3.14 -B -m src.backtest.run_stoploss              # 主策略单券止损实验
+py -3.14 -B -m src.backtest.run_corporate_action_audit # 公司行为事件感知预览，不替换正式主曲线
 py -3.14 -B -m src.reports.realistic_dashboard        # 10万元现实执行私人预览
 py -3.14 -B -m src.reports.build_charts
 py -3.14 -B -m src.paper_trading.run_daily --assume-paper-filled --update-positions
 py -3.14 -B -m src.paper_trading.evening_loop          # 晚间闭环一条龙（数据/面板/信号/日报/仪表盘）
 py -3.14 -B -m src.paper_trading.auto_fills            # 交易日自动记录真实成交价（配计划任务）
+py -3.14 -B -m src.paper_trading.auto_fills --repair-last-fallback # 旧 last@ 回退价改 REVIEW_ONLY
 py -3.14 -B -m src.paper_trading.realistic_account --enforce-redemption-as-of 2026-07-12 # 只同步风险订单，不成交
 py -3.14 -B -m src.paper_trading.weekly_report
 py -3.14 -B -m unittest discover -s tests
@@ -164,6 +168,10 @@ py -3.14 -B -m unittest discover -s tests
   塌缩保护；失败关闭、非交易日刷新、持续退出和移除自动 OPEN 倒填全部落地。真实 bootstrap 后发现
   三只 RP_three 到期持仓，已按官方个人税后金额入账并移除。新版仪表盘已生成，全仓 259 项测试通过。
   完整问题—修复—验证对照见 docs/audit_2026-07-12.md。
+2026-07-13 公司行为和执行真实性补齐：巨潮公司行为历史覆盖 2018-09-04 至 2026-07-13，13,137 条原始公告中匹配
+  10,049 条事件；引擎可选接入正式赎回/到期等事件，信号后下一交易日退出，并可按官方现金事件清算。
+  自动成交进一步收紧为只认买一/卖一：盘口缺失、交叉、陈旧或全源陈旧都不成交；旧 4 笔 `AUTO_SPOT(last@...)`
+  已改为 `REVIEW_ONLY`，周报和滑点校准排除这类审计行。详见 docs/audit_2026-07-13.md 和 docs/corporate_action_history.md。
 ```
 
 ## 可视化仪表盘
@@ -200,7 +208,7 @@ py -3.14 -B -m unittest discover -s tests
 初始资金  每个策略 100,000 元
 最小单位  10 张整手，目标张数向下取整
 执行纪律  每日更新数据和盯市，但只在每周最后交易日冻结调仓信号，下一交易日执行；同策略卖出优先，买入不得透支现金
-成交价格  09:35 实时窗口买取卖一/卖取买一；错过窗口不再用今开价倒填历史成交
+成交价格  09:35 实时窗口买取卖一/卖取买一；盘口缺失、交叉或陈旧不成交；错过窗口不再用今开价倒填历史成交
 流动性    常规 ±20% 涨跌停检查；最多吃实时累计成交量 1%；无量不成交
 未成交    普通余单次一交易日重试一次，第二次仍失败留 FAILED；强赎/到期退出持续保留到成交、持仓归零或风险解除
 风险守门  非交易日晚间也刷新；早晨执行前再刷新，刷新失败时全部 BUY 禁用，SELL 仍可继续
@@ -423,9 +431,9 @@ data/paper/weekly/2026-07-01_2026-07-07/weekly_report.md
 
 执行证据期的真实成交价记录已自动化（2026-07-06 起）：`auto_fills` 在交易日 09:35 由
 Windows 计划任务触发，自动抓实时盘口（买单取卖一、卖单取买一）写进 `data/paper/trades.csv`。
-自动延迟 OPEN 倒填正在移除：错过实时窗口就如实保留未成交，不拿已经发生的今开价补造一笔事后成交。
-实时表短暂断流会自动重试；SPOT 的 ticktime 缺失、早于 09:25 或晚于运行时刻时按陈旧快照拒绝，
-避免把昨收残留同时写进旧证据台账和现实账户。早晨成交前刷新强赎守门，刷新失败时买单全部停用、卖单仍可继续；晚间即使是非交易日也先刷新强赎证据，交易日才继续公司行为、盯市和信号链路。
+自动延迟 OPEN 倒填已移除：错过实时窗口就如实保留未成交，不拿已经发生的今开价补造一笔事后成交。
+实时表短暂断流会自动重试；SPOT 的 ticktime 缺失、早于 09:25、晚于运行时刻或距离运行时刻超过 5 分钟时按陈旧快照拒绝，
+盘口缺失、买卖盘交叉或只能拿到最新成交价时也不成交，避免把昨收残留同时写进旧证据台账和现实账户。早晨成交前刷新强赎守门，刷新失败时买单全部停用、卖单仍可继续；晚间即使是非交易日也先刷新强赎证据，交易日才继续公司行为、盯市和信号链路。
 `weekly_report` 与不带 `--assume-paper-filled` 的 `review_daily` 直接出真实滑点分布。
 截至 2026-07-08，成交台账已有 81 笔 FILLED。第一份周报覆盖 2026-07-01 至 2026-07-07，
 四套策略累计计划换手分别为 baseline 20.00%、layered 58.50%、rp_three 66.37%、dl_dv_blend 60.00%。
@@ -462,7 +470,9 @@ docs/tail_credit_guard.md         信用尾部/防爆雷：正股质量筛（唯
 docs/factor_scan_2026-07.md       因子扫描 + 前沿外推诚实结论（含业绩预告困境筛大工程到闸门证否）
 docs/stoploss.md                  主策略单券止损实验（2026-07-08，结论为不纳入主策略）
 docs/audit_2026-07-10.md          上次大审查后增量代码审查、问题清单与修复边界
+docs/audit_2026-07-13.md          公司行为历史侧车与盘口成交真实性补齐
 docs/realistic_backtest.md        10万元现实执行实验与私人预览仪表盘口径
+docs/corporate_action_history.md  巨潮历史公司行为侧车、PDF 解析和事件感知预览
 docs/multi_leg_research.md        多腿组合研究（RP_three：从双低瓶颈到风险平价组合）
 docs/charts.md                    图表索引
 docs/paper_trading.md             模拟盘环境

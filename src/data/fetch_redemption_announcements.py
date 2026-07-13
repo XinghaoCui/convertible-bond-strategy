@@ -62,13 +62,26 @@ def classify_title(title: object) -> str:
         return "UNKNOWN"
     if re.search(r"不提前赎回|不行使.{0,8}提前赎回|不实施.{0,8}赎回", text):
         return "OFFICIAL_NO_REDEEM"
-    if re.search(r"到期兑付暨摘牌|到期赎回|到期兑付|即将到期.{0,8}停止交易", text):
+    if re.search(r"未能按期兑付|不能按期兑付|无法按期兑付|实质性违约|违约处置|清偿安排|偿付风险", text):
+        return "OFFICIAL_DEFAULT"
+    if re.search(r"到期兑付暨摘牌|到期赎回|到期兑付|兑付结果|即将到期.{0,8}停止交易", text):
         return "OFFICIAL_MATURITY_REDEMPTION"
-    if re.search(r"提前赎回|赎回暨摘牌|实施.{0,8}赎回|强制赎回", text):
+    if re.search(r"提前赎回|赎回暨摘牌|实施.{0,8}赎回|强制赎回|赎回结果", text):
         return "OFFICIAL_REDEEM"
     if re.search(r"预计.{0,8}(满足|触发).{0,12}赎回|可能.{0,8}(满足|触发).{0,12}赎回|赎回条件", text):
         return "CONDITION_NOTICE"
+    if "回售" in text:
+        return "OFFICIAL_PUT"
+    if re.search(r"付息公告|派息公告", text):
+        return "OFFICIAL_COUPON"
     return "UNKNOWN"
+
+
+def announcement_id_from_url(value: object) -> str:
+    """Extract CNInfo's stable announcement id from a detail or attachment URL."""
+    text = _text(value)
+    match = re.search(r"(?:announcementId=|/)(\d{7,})(?:\.PDF|[&#?]|$)", text, re.I)
+    return match.group(1) if match else ""
 
 
 def _normalise_code(value: object) -> str:
@@ -419,11 +432,24 @@ def run(universe_path: Path = UNIVERSE_PATH, guard_path: Path = GUARD_PATH,
         combined = combined.reindex(columns=ANNOUNCEMENT_COLUMNS).fillna("")
         combined["bond_code"] = combined["bond_code"].map(_normalise_code)
         combined["stock_code"] = combined["stock_code"].map(_normalise_code)
+        # CNInfo sometimes returns the same announcement twice with only a
+        # differently formatted announcementTime query parameter.  The stable
+        # announcementId is the real document identity; use it when available so
+        # duplicated metadata cannot inflate evidence counts or parser work.
+        ids = combined["announcement_url"].map(announcement_id_from_url)
+        fallback = (
+            combined["stock_code"].astype(str) + "|"
+            + combined["bond_code"].astype(str) + "|"
+            + combined["announcement_date"].astype(str) + "|"
+            + combined["announcement_title"].astype(str)
+        )
+        combined["_announcement_key"] = ids.where(ids.ne(""), fallback)
         combined = combined.drop_duplicates(
-            subset=["stock_code", "bond_code", "announcement_date", "announcement_title",
-                    "announcement_url"],
+            subset=["bond_code", "_announcement_key"],
             keep="last",
-        ).sort_values(["bond_code", "announcement_date"], ascending=[True, False])
+        ).drop(columns="_announcement_key").sort_values(
+            ["bond_code", "announcement_date"], ascending=[True, False]
+        )
     guard = build_guard(universe, combined, verified_at=fetched_at, as_of=today)
     next_coverage = {
         "coverage_start": continuous_start.isoformat(),

@@ -27,7 +27,7 @@ UNSUPPORTED_MODES = {
     "orderbook": "缺 bid/ask 盘口与逐笔数据，无法做队列成交模拟。",
     "t0_intraday": "缺日内行情，无法模拟可转债 T+0 日内多次回转；日线引擎按 t+1 开盘成交。",
     "conversion_arbitrage": "缺转股申请日/到账日/正股 T+1 撮合链路，无法真实模拟转股套利。",
-    "redemption_timeline": "缺强赎/回售按公告日的历史事件时间线，仅有最新快照，无法按公告日驱动。",
+    "redemption_timeline": "已有标题级公司行为历史侧车和审计预览，但公告正文金额/最后交易日尚未全量复核，正式 runner 入口未默认启用。",
     "rating_timeline": "缺评级调整的历史时间线，仅有最新快照。",
 }
 
