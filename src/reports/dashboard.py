@@ -7,9 +7,8 @@
 设计见 docs/superpowers/specs/2026-06-24-strategy-dashboard-design.md。
 任一数据源缺失只降级该区块为"暂无数据"占位，不让整页崩。
 
-数据流（只读不重算原则）：
-    回测净值/回撤/分年   实时调 runner.run_cb_backtest（主策略 baseline_buffer）
-    多策略风险收益对比   读 reports/drawdown_optimizations_*.json 缓存
+数据流：
+    回测净值/回撤/分年   实时调 runner.run_cb_backtest（baseline / RP_three / dl_dv_blend）
     模拟盘持仓           读 data/paper/<信号日>/<策略>/orders.csv
 """
 from __future__ import annotations
@@ -27,7 +26,42 @@ import plotly.io as pio
 from src.config import DATA_DIR, REPORTS_DIR, ensure_dirs
 
 _PLACEHOLDER = '<div class="placeholder">暂无数据：{reason}</div>'
-_PAPER_STRATEGIES = ["baseline_buffer", "layered_vol18_floor70", "rp_three", "dl_dv_blend"]
+_PAPER_STRATEGIES = ("baseline_buffer", "rp_three", "dl_dv_blend")
+_STRATEGY_LABELS = {
+    "baseline_buffer": "双低主策略",
+    "rp_three": "三腿风险平价组合",
+    "dl_dv_blend": "双低深度价值组合",
+}
+_ACTION_LABELS = {"BUY": "买入", "SELL": "卖出", "HOLD": "持有"}
+_ORDER_KIND_LABELS = {
+    "": "常规调仓",
+    "REBALANCE": "常规调仓",
+    "REDEMPTION_EXIT": "强赎退出",
+}
+_REASON_LABELS = {
+    "": "等待执行",
+    "risk_guard_refresh_failed": "强赎守门刷新失败",
+    "no_quote_or_suspended": "无可靠报价或停牌",
+    "price_limit": "触及涨跌停",
+    "no_reliable_volume": "缺少可靠成交量",
+    "cash_or_capacity": "现金或成交容量不足",
+    "filled": "已成交",
+    "redemption_exit_partial_retry": "强赎退出部分成交，继续重试",
+    "retry_exhausted_after_partial": "部分成交后重试次数用尽",
+    "capacity_or_cash_partial": "受成交容量或现金限制，仅部分成交",
+    "superseded_by_new_signal": "已被新信号替代",
+}
+
+
+def _strategy_label(strategy: str) -> str:
+    """把内部策略代码翻译为仪表盘展示名。"""
+    return _STRATEGY_LABELS.get(str(strategy), "其他策略")
+
+
+def _code_label(value, labels: dict[str, str]) -> str:
+    """翻译执行台账枚举值；未知内部代码在老板版统一显示为“其他”。"""
+    text = str(value or "")
+    return labels.get(text, "其他")
 
 
 # ---------------------------------------------------------------------------
@@ -35,7 +69,7 @@ _PAPER_STRATEGIES = ["baseline_buffer", "layered_vol18_floor70", "rp_three", "dl
 # ---------------------------------------------------------------------------
 
 def collect_backtest() -> dict | None:
-    """实时跑主策略与 RP_three，返回净值/基准/指标，供曲线对比。
+    """实时跑主策略、RP_three 与 dl_dv_blend，返回净值/基准/指标。
 
     净值序列在引擎里算出，老脚本画完图即丢弃、JSON 里没有；这里直接调引擎门面
     拿 result.nav，自然得到净值曲线数据，且不污染既有脚本。面板缺失返回 None。
@@ -67,35 +101,68 @@ def collect_backtest() -> dict | None:
         bench_aligned = bench.reindex(result.nav.index).ffill().dropna()
     out = {"nav": result.nav, "benchmark": bench_aligned, "metrics": metrics}
 
-    # 叠加组合候选 RP_three 净值（同口径 10bp），用于和双低主策略对比曲线。
-    rp = _collect_rp_three(score, open_w, close_w)
+    # 三条曲线共用同一张主策略资格表，保证横向对比只改变信号与配权。
+    rp = _collect_rp_three(score, open_w, close_w, eligible)
     if rp is not None:
         out["rp_three_nav"] = rp["nav"]
         out["rp_three_metrics"] = rp["metrics"]
+    dldv = _collect_dl_dv_blend(score, open_w, close_w, eligible)
+    if dldv is not None:
+        out["dl_dv_blend_nav"] = dldv["nav"]
+        out["dl_dv_blend_metrics"] = dldv["metrics"]
     return out
 
 
-def _collect_rp_three(score, open_w, close_w) -> dict | None:
+def _collect_rp_three(score, open_w, close_w,
+                      eligible_wide: pd.DataFrame | None = None) -> dict | None:
     """RP_three 组合净值（风险平价 low_premium+cb_lowvol+debt_floor，固定配比）。失败返回 None。"""
     try:
         from src.backtest.metrics import compute_metrics
         from src.backtest.runner import run_cb_backtest
-        from src.strategy.filters import build_filter_masks, combine
+        from src.strategy.filters import main_strategy_eligible
         from src.strategy.multi_leg import (RP_THREE_DEFAULT_COEFFS, build_rp_three_weights,
                                             leg_signals)
         from src.strategy.signals import make_score
 
         raw = make_score("raw").reindex(index=score.index, columns=score.columns)
-        eligible = combine(build_filter_masks(raw), ["maturity"])
+        eligible = (eligible_wide.reindex(index=raw.index, columns=raw.columns)
+                    if eligible_wide is not None else main_strategy_eligible(raw))
         legs = leg_signals(score.index, score.columns, close_w)
         weights = build_rp_three_weights(legs, eligible, coeffs=list(RP_THREE_DEFAULT_COEFFS),
                                          n_hold=20, buffer_mult=2.0)
         # score_wide 传 raw 信号而非权重表：引擎用它做候选资格判定，
         # 权重表当 score 传只是碰巧能跑（权重行恰好稠密），不符合接口约定
         result = run_cb_backtest(raw, open_w, close_w, n_hold=20, freq="W",
-                                 cost_bps=10.0, target_weight_wide=weights)
+                                 cost_bps=10.0, eligible_wide=eligible,
+                                 target_weight_wide=weights)
         return {"nav": result.nav, "metrics": compute_metrics(result.nav, result.turnover)}
     except Exception:  # noqa: BLE001 - 组合候选失败不应拖垮整个仪表盘
+        return None
+
+
+def _collect_dl_dv_blend(score, open_w, close_w,
+                         eligible_wide: pd.DataFrame | None = None) -> dict | None:
+    """双低50%+深度价值50%的统一权重回测；失败时只降级该曲线。"""
+    try:
+        from src.backtest.metrics import compute_metrics
+        from src.backtest.runner import run_cb_backtest
+        from src.strategy.filters import main_strategy_eligible
+        from src.strategy.multi_leg import build_dl_dv_blend_weights
+        from src.strategy.signals import deep_value_signal, make_score
+
+        raw = make_score("raw").reindex(index=score.index, columns=score.columns)
+        eligible = (eligible_wide.reindex(index=raw.index, columns=raw.columns)
+                    if eligible_wide is not None else main_strategy_eligible(raw))
+        deep_value = deep_value_signal(score.index, score.columns)
+        weights = build_dl_dv_blend_weights(
+            raw, deep_value, eligible, dl_weight=0.5, n_hold=20, buffer_mult=2.0,
+        )
+        result = run_cb_backtest(
+            raw, open_w, close_w, n_hold=20, freq="W", cost_bps=10.0,
+            eligible_wide=eligible, target_weight_wide=weights,
+        )
+        return {"nav": result.nav, "metrics": compute_metrics(result.nav, result.turnover)}
+    except Exception:  # noqa: BLE001 - 防御组合失败不应拖垮主策略展示
         return None
 
 
@@ -165,10 +232,12 @@ def _freshness_line(f: dict | None) -> str:
         return ""
     # panel_end 必须渲染出来："数据静默变旧"正是这行要防的头号事故
     line = (f"面板最新日 {f.get('panel_end')} ｜ 最新横截面 {f.get('n_bonds_last_day')} 只券"
-            f"（premium 覆盖 {f.get('premium_covered')}）")
+            f"（溢价率覆盖 {f.get('premium_covered')}）")
     sig = f.get("signal_dates") or {}
     if sig:
-        line += " ｜ 信号日：" + "，".join(f"{k} {v}" for k, v in sig.items())
+        line += " ｜ 信号日：" + "，".join(
+            f"{_strategy_label(k)} {v}" for k, v in sig.items()
+        )
     return line
 
 
@@ -249,8 +318,25 @@ def collect_paper() -> dict:
 
     # Actual account data is preferred. Legacy target-weight estimates remain as an
     # explicitly labelled comparison and preserve the pre-migration audit history.
+    out = _dashboard_paper_only(out)
     useful = (out["actual_accounts"] or out["holdings"] or out["nav"] or out["periods"])
     return out if useful else {}
+
+
+def _dashboard_paper_only(paper: dict | None) -> dict:
+    """只保留仪表盘当前展示策略，避免已下线策略从账户侧车重新混入。"""
+    if not paper:
+        return {}
+    allowed = set(_PAPER_STRATEGIES)
+    out = dict(paper)
+    for key in ("holdings", "nav", "periods", "actual_accounts", "actual_holdings", "actual_nav"):
+        values = out.get(key) or {}
+        out[key] = {name: value for name, value in values.items() if name in allowed}
+    for key in ("actual_pending", "redemption_alerts"):
+        frame = out.get(key)
+        if isinstance(frame, pd.DataFrame) and "strategy" in frame.columns:
+            out[key] = frame[frame["strategy"].isin(allowed)].copy()
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -258,14 +344,19 @@ def collect_paper() -> dict:
 # ---------------------------------------------------------------------------
 
 def _nav_figure(nav: pd.Series, benchmark: pd.Series | None,
-                rp_nav: pd.Series | None = None) -> go.Figure:
+                rp_nav: pd.Series | None = None,
+                dldv_nav: pd.Series | None = None) -> go.Figure:
     fig = go.Figure()
     base = nav / nav.iloc[0]
     fig.add_trace(go.Scatter(x=base.index, y=base.values,
                              name="双低主策略（研究回测）", mode="lines"))
     if rp_nav is not None and len(rp_nav):
         r = rp_nav / rp_nav.iloc[0]
-        fig.add_trace(go.Scatter(x=r.index, y=r.values, name="RP_three 组合候选", mode="lines"))
+        fig.add_trace(go.Scatter(x=r.index, y=r.values, name="三腿风险平价组合", mode="lines"))
+    if dldv_nav is not None and len(dldv_nav):
+        d = dldv_nav / dldv_nav.iloc[0]
+        fig.add_trace(go.Scatter(x=d.index, y=d.values,
+                                 name="双低深度价值组合", mode="lines"))
     if benchmark is not None and len(benchmark):
         b = benchmark / benchmark.iloc[0]
         fig.add_trace(go.Scatter(x=b.index, y=b.values, name="中证转债指数", mode="lines"))
@@ -274,7 +365,8 @@ def _nav_figure(nav: pd.Series, benchmark: pd.Series | None,
     return fig
 
 
-def _drawdown_figure(nav: pd.Series, rp_nav: pd.Series | None = None) -> go.Figure:
+def _drawdown_figure(nav: pd.Series, rp_nav: pd.Series | None = None,
+                     dldv_nav: pd.Series | None = None) -> go.Figure:
     fig = go.Figure()
     base = nav / nav.iloc[0]
     dd = (base / base.cummax() - 1.0) * 100
@@ -283,22 +375,32 @@ def _drawdown_figure(nav: pd.Series, rp_nav: pd.Series | None = None) -> go.Figu
     if rp_nav is not None and len(rp_nav):
         r = rp_nav / rp_nav.iloc[0]
         rdd = (r / r.cummax() - 1.0) * 100
-        fig.add_trace(go.Scatter(x=rdd.index, y=rdd.values, name="RP_three 组合候选",
+        fig.add_trace(go.Scatter(x=rdd.index, y=rdd.values, name="三腿风险平价组合",
                                  line=dict(color="#2563eb")))
+    if dldv_nav is not None and len(dldv_nav):
+        d = dldv_nav / dldv_nav.iloc[0]
+        ddd = (d / d.cummax() - 1.0) * 100
+        fig.add_trace(go.Scatter(x=ddd.index, y=ddd.values, name="双低深度价值组合",
+                                 line=dict(color="#16a34a")))
     fig.update_layout(title="回撤水位图", xaxis_title="日期", yaxis_title="回撤 %",
                       hovermode="x unified")
     return fig
 
 
-def _year_figure(by_year_pct: dict, rp_by_year: dict | None = None) -> go.Figure:
+def _year_figure(by_year_pct: dict, rp_by_year: dict | None = None,
+                 dldv_by_year: dict | None = None) -> go.Figure:
     years = list(by_year_pct.keys())
     vals = [float(by_year_pct[y]) for y in years]
     fig = go.Figure(go.Bar(x=years, y=vals, name="双低主策略", marker_color="#2563eb"))
     if rp_by_year:
         rp_vals = [float(rp_by_year.get(y, 0.0)) for y in years]
-        fig.add_trace(go.Bar(x=years, y=rp_vals, name="RP_three 组合候选",
+        fig.add_trace(go.Bar(x=years, y=rp_vals, name="三腿风险平价组合",
                              marker_color="#dc2626"))
-    if rp_by_year:
+    if dldv_by_year:
+        dldv_vals = [float(dldv_by_year.get(y, 0.0)) for y in years]
+        fig.add_trace(go.Bar(x=years, y=dldv_vals, name="双低深度价值组合",
+                             marker_color="#16a34a"))
+    if rp_by_year or dldv_by_year:
         fig.update_layout(barmode="group")
     fig.update_layout(title="分年收益", xaxis_title="年份", yaxis_title="收益 %")
     return fig
@@ -313,11 +415,11 @@ def _scatter_figure(variants: list) -> go.Figure:
         textposition="top center",
         marker=dict(size=12, color=[v["sharpe"] for v in variants],
                     colorscale="Viridis", showscale=True, colorbar=dict(title="夏普")),
-        hovertemplate="%{text}<br>回撤 %{x:.1f}%<br>CAGR %{y:.1f}%<extra></extra>",
+        hovertemplate="%{text}<br>回撤 %{x:.1f}%<br>年化收益率 %{y:.1f}%<extra></extra>",
     ))
-    fig.update_layout(title="策略风险收益对比（20bp）",
+    fig.update_layout(title="策略风险收益对比（20个基点）",
                       xaxis_title="最大回撤 %（越低越好）",
-                      yaxis_title="CAGR %（越高越好）")
+                      yaxis_title="年化收益率 %（越高越好）")
     return fig
 
 
@@ -328,31 +430,33 @@ def _holdings_figure(strat: str, held: pd.DataFrame) -> go.Figure:
         x=labels, y=pd.to_numeric(held["target_weight"], errors="coerce") * 100,
         marker_color="#16a34a",
         hovertemplate="%{x}<br>权重 %{y:.2f}%<extra></extra>"))
-    fig.update_layout(title=f"{strat} 持仓权重", xaxis_title="转债", yaxis_title="权重 %")
+    fig.update_layout(title=f"{_strategy_label(strat)}持仓权重",
+                      xaxis_title="转债", yaxis_title="权重 %")
     return fig
 
 
 def _paper_nav_figure(nav_by_strat: dict) -> go.Figure:
-    """口径 B：纸面盯市净值曲线（英文标签，per 用户偏好）。"""
+    """旧目标权重口径的纸面盯市净值曲线。"""
     fig = go.Figure()
     for strat, nav in nav_by_strat.items():
         base = nav / nav.iloc[0]
-        fig.add_trace(go.Scatter(x=base.index, y=base.values, name=strat, mode="lines"))
-    fig.update_layout(title="Legacy Target-Weight NAV (estimate, not executable fills)",
-                      xaxis_title="Date", yaxis_title="NAV (start=1.0)",
+        fig.add_trace(go.Scatter(x=base.index, y=base.values,
+                                 name=_strategy_label(strat), mode="lines"))
+    fig.update_layout(title="旧目标权重净值（估算值，不代表实际成交）",
+                      xaxis_title="日期", yaxis_title="净值（起点=1.0）",
                       hovermode="x unified")
     return fig
 
 
 def _actual_paper_nav_figure(nav_by_strat: dict) -> go.Figure:
-    """Executable account NAV from actual shares, cash, fees and constrained fills."""
+    """基于实际张数、现金、费用和受约束成交的可执行账户净值。"""
     fig = go.Figure()
     for strat, nav in nav_by_strat.items():
         base = nav / nav.iloc[0]
-        fig.add_trace(go.Scatter(x=base.index, y=base.values, name=strat,
+        fig.add_trace(go.Scatter(x=base.index, y=base.values, name=_strategy_label(strat),
                                  mode="lines+markers"))
-    fig.update_layout(title="Executable Paper Account NAV (post-migration actual ledger)",
-                      xaxis_title="Date", yaxis_title="NAV (start=1.0)",
+    fig.update_layout(title="可执行纸面账户净值（迁移后实际账本）",
+                      xaxis_title="日期", yaxis_title="净值（起点=1.0）",
                       hovermode="x unified")
     return fig
 
@@ -371,21 +475,21 @@ def _actual_holdings_figure(strat: str, held: pd.DataFrame) -> go.Figure:
         marker_color=["#dc2626" if value else "#0f766e" for value in risky],
         hovertemplate=("%{x}<br>实际权重 %{y:.2f}%<br>持有 %{customdata[0]:.0f} 张"
                        "<br>强赎状态 %{customdata[1]}<br>最后交易日 %{customdata[2]}<extra></extra>")))
-    fig.update_layout(title=f"{strat} Executable Holdings",
+    fig.update_layout(title=f"{_strategy_label(strat)}可执行账户持仓",
                       xaxis_title="转债", yaxis_title="实际权重 %")
     return fig
 
 
 def _period_pnl_figure(periods_by_strat: dict) -> go.Figure:
-    """口径 A：分持仓区间组合收益柱状（英文标签）。"""
+    """分持仓区间组合收益柱状图。"""
     fig = go.Figure()
     for strat, periods in periods_by_strat.items():
         labels = [f'{p["start"]}→{p["end"]}' for p in periods]
         vals = [p["portfolio_return_pct"] for p in periods]
-        fig.add_trace(go.Bar(name=strat, x=labels, y=vals,
+        fig.add_trace(go.Bar(name=_strategy_label(strat), x=labels, y=vals,
                              hovertemplate="%{x}<br>%{y:.2f}%<extra></extra>"))
-    fig.update_layout(title="Holding-Period P&L (paper mark-to-market)",
-                      xaxis_title="Holding period", yaxis_title="Return %",
+    fig.update_layout(title="持仓区间盈亏（纸面盯市）",
+                      xaxis_title="持仓区间", yaxis_title="收益率 %",
                       barmode="group")
     return fig
 
@@ -408,30 +512,35 @@ def _backtest_section_html(backtest: dict | None) -> str:
     m = backtest["metrics"]
     ex = (m.get("excess") or {}).get("excess_cagr_pct")
     ex_txt = f' ｜ 对中证转债超额年化 {ex}%' if ex is not None else ""
-    cards = ('<div class="cards"><strong>研究回测（非可执行账户）：</strong>'
-             '上方主曲线不包含 frozen-target（信号日冻结目标）、whole-lot（整手离散）、'
-             '现金约束、volume（成交量容量约束）或 retry（余单重试）等可执行逻辑；'
-             '历史强赎、回售、到期赎回事件时间线也未接入。请勿把它视为下方可执行纸面账户的历史复现。'
-             '</div>')
-    cards += ('<div class="meta">研究回测口径：N=20 周度调仓 到期≥1年过滤 正股质量筛(正股<2元) '
-             '缓冲带x2 10bp，与 AGENTS.md 主口径一致</div>')
-    cards += (f'<div class="cards">双低主策略：CAGR {m.get("cagr_pct")}% ｜ '
+    cards = ('<div class="meta">历史研究口径：每周产生信号、下一交易日开盘成交、单边交易成本10个基点。'
+             '三条曲线统一使用到期不少于1年、正股价格不低于2元的资格条件。主策略持有20只并使用'
+             '2倍缓冲区；双低深度价值组合由'
+             '双低前20只与深度价值前20只各占一半，两部分分别使用2倍缓冲区。现实执行结果见下方纸面账户。</div>')
+    cards += (f'<div class="cards">双低主策略：年化收益率 {m.get("cagr_pct")}% ｜ '
               f'最大回撤 {m.get("max_drawdown_pct")}% ｜ 夏普 {m.get("sharpe")} ｜ '
-              f'年化换手 {m.get("annual_turnover_pct")}%{ex_txt}</div>')
-    cards += ('<div class="meta">说明：上方历史回测曲线只展示已经接入实时回测采集的策略；'
-              '下方模拟盘持仓展示四套纸面跟踪策略。因此 layered_vol18_floor70 和 dl_dv_blend '
-              '可能只出现在持仓或 Paper NAV 区，不出现在上方历史回测曲线里。</div>')
+              f'年化换手率 {m.get("annual_turnover_pct")}%{ex_txt}</div>')
+    cards += ('<div class="meta">说明：本页统一展示双低主策略、三腿风险平价组合与'
+              '双低深度价值组合的历史研究回测和纸面跟踪。</div>')
     rp_nav = backtest.get("rp_three_nav")
     rpm = backtest.get("rp_three_metrics")
     if rpm is not None:
-        cards += (f'<div class="cards">RP_three 组合候选：CAGR {rpm.get("cagr_pct")}% ｜ '
-                  f'最大回撤 {rpm.get("max_drawdown_pct")}% ｜ 夏普 {rpm.get("sharpe")} '
-                  f'（与双低并行跟踪，详见 docs/multi_leg_research.md）</div>')
+        cards += (f'<div class="cards">三腿风险平价组合：年化收益率 {rpm.get("cagr_pct")}% ｜ '
+                  f'最大回撤 {rpm.get("max_drawdown_pct")}% ｜ 夏普 {rpm.get("sharpe")} ｜ '
+                  f'年化换手率 {rpm.get("annual_turnover_pct")}% '
+                  f'（与双低主策略并行跟踪）</div>')
+    dldv_nav = backtest.get("dl_dv_blend_nav")
+    dldvm = backtest.get("dl_dv_blend_metrics")
+    if dldvm is not None:
+        cards += (f'<div class="cards">双低深度价值组合：年化收益率 {dldvm.get("cagr_pct")}% ｜ '
+                  f'最大回撤 {dldvm.get("max_drawdown_pct")}% ｜ 夏普 {dldvm.get("sharpe")} ｜ '
+                  f'年化换手率 {dldvm.get("annual_turnover_pct")}% '
+                  f'（双低占50%，深度价值占50%）</div>')
     divs = [
-        _fig_div(_nav_figure(backtest["nav"], backtest.get("benchmark"), rp_nav)),
-        _fig_div(_drawdown_figure(backtest["nav"], rp_nav)),
+        _fig_div(_nav_figure(backtest["nav"], backtest.get("benchmark"), rp_nav, dldv_nav)),
+        _fig_div(_drawdown_figure(backtest["nav"], rp_nav, dldv_nav)),
         _fig_div(_year_figure(m.get("by_year_pct", {}),
-                              rp_by_year=(rpm or {}).get("by_year_pct"))),
+                              rp_by_year=(rpm or {}).get("by_year_pct"),
+                              dldv_by_year=(dldvm or {}).get("by_year_pct"))),
     ]
     return cards + "\n".join(divs)
 
@@ -459,6 +568,7 @@ def _optimization_section_html(optimization: list | None) -> str:
 def _paper_section_html(paper: dict | None) -> str:
     if not paper:
         return _placeholder("模拟盘数据不可用（data/paper 下无信号产物）")
+    paper = _dashboard_paper_only(paper)
     parts = [f'<div class="cards">最新信号日：{paper.get("signal_date", "?")} ｜ '
              '优先展示可执行账户；旧权重净值仅保留为迁移前审计参照</div>']
 
@@ -474,7 +584,7 @@ def _paper_section_html(paper: dict | None) -> str:
                         f'{html.escape(title)}</a>') if link else html.escape(title)
             rows.append(
                 "<tr>"
-                f"<td>{html.escape(str(item.get('strategy', '')))}</td>"
+                f"<td>{html.escape(_strategy_label(item.get('strategy', '')))}</td>"
                 f"<td>{html.escape(str(item.get('bond_code', '')))} {html.escape(str(item.get('bond_name', '')))}</td>"
                 f"<td>{html.escape(str(item.get('redeem_status', '')))}</td>"
                 f"<td>{html.escape(str(item.get('shares', '')))}</td>"
@@ -494,7 +604,7 @@ def _paper_section_html(paper: dict | None) -> str:
         account_text = []
         for strat, item in accounts.items():
             account_text.append(
-                f'{strat}: 资产 {item["nav"]:,.2f} 元 ｜ 现金 {item["cash"]:,.2f} 元 '
+                f'{_strategy_label(strat)}：资产 {item["nav"]:,.2f} 元 ｜ 现金 {item["cash"]:,.2f} 元 '
                 f'({item["cash_pct"]:.2f}%)'
             )
         parts.append('<div class="cards">可执行纸面账户（真实张数/现金/费用）：<br>'
@@ -506,18 +616,18 @@ def _paper_section_html(paper: dict | None) -> str:
         for _, item in pending.iterrows():
             rows.append(
                 "<tr>"
-                f"<td>{html.escape(str(item.get('strategy', '')))}</td>"
+                f"<td>{html.escape(_strategy_label(item.get('strategy', '')))}</td>"
                 f"<td>{html.escape(str(item.get('bond_code', '')))} {html.escape(str(item.get('bond_name', '')))}</td>"
-                f"<td>{html.escape(str(item.get('action', '')))}</td>"
+                f"<td>{html.escape(_code_label(item.get('action', ''), _ACTION_LABELS))}</td>"
                 f"<td>{html.escape(str(item.get('remaining_shares', '')))}</td>"
                 f"<td>{html.escape(str(item.get('attempts', '')))}</td>"
-                f"<td>{html.escape(str(item.get('order_kind', '')))}</td>"
-                f"<td>{html.escape(str(item.get('last_reason', '')))}</td>"
+                f"<td>{html.escape(_code_label(item.get('order_kind', ''), _ORDER_KIND_LABELS))}</td>"
+                f"<td>{html.escape(_code_label(item.get('last_reason', ''), _REASON_LABELS))}</td>"
                 f"<td>{html.escape(str(item.get('updated_at', '')))}</td>"
                 "</tr>"
             )
         parts.append(
-            '<div class="risk-alert"><strong>待执行/待重试订单（PLANNED/PARTIAL）</strong>'
+            '<div class="risk-alert"><strong>待执行或待重试订单（计划中/部分成交）</strong>'
             '<table><thead><tr><th>策略</th><th>转债</th><th>方向</th><th>剩余张数</th>'
             '<th>尝试</th><th>类型</th><th>原因</th><th>更新时间</th></tr></thead><tbody>'
             + "".join(rows) + "</tbody></table></div>"
@@ -567,9 +677,7 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
 {freshness_html}
 <h2>研究回测：净值、回撤与分年收益</h2>
 {backtest}
-<h2>策略风险收益对比</h2>
-{optimization}
-<h2>模拟盘：持仓与纸面 P&L</h2>
+<h2>模拟盘：持仓与纸面盈亏</h2>
 {paper}
 </body>
 </html>"""
@@ -611,13 +719,12 @@ def run() -> str:
     """生成仪表盘 HTML，返回文件路径。"""
     ensure_dirs()
     backtest = collect_backtest()
-    optimization = collect_optimizations()
     paper = collect_paper()
     data_date = "未知"
     if backtest and len(backtest["nav"]):
         data_date = str(backtest["nav"].index.max().date())
     freshness = _freshness_line(collect_freshness())
-    body = embed_plotlyjs(assemble_html(backtest, optimization, paper, data_date,
+    body = embed_plotlyjs(assemble_html(backtest, None, paper, data_date,
                                         freshness=freshness))
     today = dt.date.today().isoformat()
     path = REPORTS_DIR / f"dashboard_{today}.html"

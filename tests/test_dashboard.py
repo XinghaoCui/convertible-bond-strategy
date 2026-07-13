@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -54,6 +55,7 @@ class TestAssembleHtml(unittest.TestCase):
         self.assertIn("净值", html)
         self.assertIn("模拟盘", html)
         self.assertIn("2026-06-24", html)
+        self.assertNotIn("策略风险收益对比", html)
         # 自包含：内嵌 plotly.js，不依赖外网
         self.assertIn("<html", html.lower())
 
@@ -76,6 +78,11 @@ class TestFreshnessLine(unittest.TestCase):
         })
         self.assertIn("306", line)
         self.assertIn("2026-07-03", line)
+        self.assertIn("溢价率覆盖", line)
+        self.assertIn("双低主策略", line)
+        self.assertIn("三腿风险平价组合", line)
+        self.assertNotIn("baseline_buffer", line)
+        self.assertNotIn("rp_three", line)
 
     def test_none_degrades_to_empty(self):
         self.assertEqual(dashboard._freshness_line(None), "")
@@ -91,6 +98,31 @@ class TestFreshnessLine(unittest.TestCase):
         self.assertIsInstance(html2, str)
 
 
+class TestBacktestSharedEligibility(unittest.TestCase):
+    def test_all_three_curves_receive_the_same_main_strategy_mask(self):
+        idx = pd.date_range("2024-01-01", periods=3, freq="D")
+        score = pd.DataFrame({"110001": [100.0, 99.0, 98.0]}, index=idx)
+        eligible = pd.DataFrame({"110001": [True, False, True]}, index=idx)
+        result = SimpleNamespace(
+            nav=pd.Series([1.0, 1.01, 1.02], index=idx),
+            turnover=pd.Series([0.0, 0.1, 0.0], index=idx),
+        )
+        with (
+            patch("src.backtest.loader.aligned_wides", return_value=(score, score, score)),
+            patch("src.strategy.signals.make_score", return_value=score),
+            patch("src.strategy.filters.main_strategy_eligible", return_value=eligible),
+            patch("src.backtest.runner.run_cb_backtest", return_value=result),
+            patch("src.backtest.benchmark.load_cbond_index", return_value=None),
+            patch("src.backtest.metrics.compute_metrics", return_value={}),
+            patch.object(dashboard, "_collect_rp_three", return_value=None) as collect_rp,
+            patch.object(dashboard, "_collect_dl_dv_blend", return_value=None) as collect_dldv,
+        ):
+            dashboard.collect_backtest()
+
+        self.assertIs(collect_rp.call_args.args[3], eligible)
+        self.assertIs(collect_dldv.call_args.args[3], eligible)
+
+
 class TestYearFigureWithRp(unittest.TestCase):
     def test_second_series_adds_grouped_trace(self):
         fig = dashboard._year_figure({2024: 5.0, 2025: 8.0},
@@ -101,6 +133,14 @@ class TestYearFigureWithRp(unittest.TestCase):
         fig = dashboard._year_figure({2024: 5.0, 2025: 8.0})
         self.assertEqual(len(fig.data), 1)
 
+    def test_dldv_adds_grouped_trace(self):
+        fig = dashboard._year_figure(
+            {2024: 5.0, 2025: 8.0},
+            dldv_by_year={2024: 4.0, 2025: 7.0},
+        )
+        self.assertEqual(len(fig.data), 2)
+        self.assertEqual(fig.data[1].name, "双低深度价值组合")
+
 
 class TestNavFigure(unittest.TestCase):
     def test_nav_figure_from_series(self):
@@ -110,9 +150,17 @@ class TestNavFigure(unittest.TestCase):
         fig = dashboard._nav_figure(nav, benchmark=None)
         self.assertEqual(len(fig.data), 1)
 
+    def test_dldv_nav_adds_named_trace(self):
+        idx = pd.date_range("2024-01-01", periods=10, freq="D")
+        nav = pd.Series(range(100, 110), index=idx, dtype=float)
+        dldv = pd.Series(range(100, 120, 2), index=idx, dtype=float)
+        fig = dashboard._nav_figure(nav, benchmark=None, dldv_nav=dldv)
+        self.assertEqual(len(fig.data), 2)
+        self.assertEqual(fig.data[1].name, "双低深度价值组合")
+
 
 class TestBacktestSectionScope(unittest.TestCase):
-    def test_backtest_section_shows_scope_note_without_stoploss(self):
+    def test_backtest_section_uses_concise_boss_facing_scope(self):
         idx = pd.date_range("2024-01-01", periods=4, freq="D")
         nav = pd.Series([1.0, 1.01, 1.02, 1.03], index=idx)
         metrics = {"cagr_pct": 10.0, "max_drawdown_pct": -2.0, "sharpe": 1.2,
@@ -121,17 +169,21 @@ class TestBacktestSectionScope(unittest.TestCase):
             "nav": nav,
             "benchmark": None,
             "metrics": metrics,
+            "dl_dv_blend_nav": nav,
+            "dl_dv_blend_metrics": metrics,
         })
         self.assertNotIn("10%止损", html)
-        self.assertIn("研究回测（非可执行账户）", html)
-        self.assertIn("frozen-target", html)
-        self.assertIn("whole-lot", html)
-        self.assertIn("现金约束", html)
-        self.assertIn("成交量容量约束", html)
-        self.assertIn("余单重试", html)
-        self.assertIn("历史强赎、回售、到期赎回事件时间线也未接入", html)
-        self.assertIn("历史回测曲线只展示", html)
-        self.assertIn("dl_dv_blend", html)
+        self.assertNotIn("研究回测（非可执行账户）", html)
+        self.assertNotIn("frozen-target", html)
+        self.assertNotIn("whole-lot", html)
+        self.assertIn("现实执行结果见下方纸面账户", html)
+        self.assertIn("双低深度价值组合", html)
+        self.assertIn("双低占50%，深度价值占50%", html)
+        self.assertIn("年化收益率", html)
+        self.assertNotIn("dl_dv_blend", html)
+        self.assertNotIn("Deep Value", html)
+        self.assertNotIn("CAGR", html)
+        self.assertNotIn("layered_vol18_floor70", html)
 
     def test_nav_figure_is_labeled_as_research_backtest(self):
         idx = pd.date_range("2024-01-01", periods=4, freq="D")
@@ -139,6 +191,64 @@ class TestBacktestSectionScope(unittest.TestCase):
         fig = dashboard._nav_figure(nav, benchmark=None)
         self.assertIn("研究回测", fig.layout.title.text)
         self.assertIn("研究回测", fig.data[0].name)
+
+
+class TestDashboardStrategyScope(unittest.TestCase):
+    def test_layered_is_filtered_from_every_paper_surface(self):
+        idx = pd.date_range("2026-07-09", periods=2, freq="D")
+        keep = "baseline_buffer"
+        retired = "layered_vol18_floor70"
+        holding = pd.DataFrame([{
+            "bond_code": "110001", "bond_name": "测试转债", "target_weight": 0.05,
+        }])
+        actual_holding = pd.DataFrame([{
+            "bond_code": "110001", "bond_name": "测试转债", "current_weight": 0.05,
+            "shares": 10,
+        }])
+        paper = {
+            "signal_date": "2026-07-10",
+            "holdings": {keep: holding, retired: holding},
+            "nav": {
+                keep: pd.Series([1.0, 1.01], index=idx),
+                retired: pd.Series([1.0, 0.99], index=idx),
+            },
+            "periods": {keep: [], retired: []},
+            "actual_accounts": {
+                keep: {"nav": 100000.0, "cash": 1000.0, "cash_pct": 1.0},
+                retired: {"nav": 99000.0, "cash": 2000.0, "cash_pct": 2.0},
+            },
+            "actual_holdings": {keep: actual_holding, retired: actual_holding},
+            "actual_nav": {
+                keep: pd.Series([100000.0, 101000.0], index=idx),
+                retired: pd.Series([100000.0, 99000.0], index=idx),
+            },
+            "actual_pending": pd.DataFrame([
+                {"strategy": keep, "status": "PLANNED", "action": "BUY",
+                 "bond_code": "110001", "order_id": "keep-1"},
+                {"strategy": retired, "status": "PLANNED", "action": "SELL",
+                 "bond_code": "110002", "order_id": "retired-1"},
+            ]),
+            "redemption_alerts": pd.DataFrame([
+                {"strategy": keep, "bond_code": "110001"},
+                {"strategy": retired, "bond_code": "110002"},
+            ]),
+        }
+
+        filtered = dashboard._dashboard_paper_only(paper)
+        for key in ("holdings", "nav", "periods", "actual_accounts",
+                    "actual_holdings", "actual_nav"):
+            self.assertIn(keep, filtered[key])
+            self.assertNotIn(retired, filtered[key])
+        for key in ("actual_pending", "redemption_alerts"):
+            self.assertEqual(set(filtered[key]["strategy"]), {keep})
+
+        html = dashboard._paper_section_html(paper)
+        self.assertIn("双低主策略", html)
+        self.assertIn("买入", html)
+        self.assertIn("常规调仓", html)
+        self.assertNotIn(keep, html)
+        self.assertNotIn("BUY", html)
+        self.assertNotIn(retired, html)
 
 
 class TestOptimizationFreshness(unittest.TestCase):

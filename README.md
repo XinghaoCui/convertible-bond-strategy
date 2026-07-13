@@ -52,10 +52,12 @@ N=20
 
 AA- 以下评级、ST 标签和固定流动性阈值不是当前 `baseline_buffer` 的硬过滤。流动性风险在执行层通过成交量容量、停牌、涨跌停和盘口新鲜度约束处理。
 
-优化候选：
+并行候选与研究归档：
 
 ```text
-layered_vol18_floor70 = 三层组合 + 层内缓冲 + 波动目标18%/底仓70%
+rp_three      = low_premium + cb_lowvol + debt_floor 风险平价组合
+dl_dv_blend   = 双低50% + Deep Value 50%的防御组合
+layered_vol18_floor70 = 真全历史下表现不佳，转为研究归档，不再进入仪表盘
 ```
 
 ## 目录结构
@@ -100,6 +102,9 @@ py -3.14 -B -m src.backtest.run_portfolio_combo        # 多腿组合验证（�
 py -3.14 -B -m src.backtest.run_rp_robustness          # RP_three 稳健性检验
 py -3.14 -B -m src.data.fetch_earnings_warning         # 抓业绩预告（供困境筛，无前视困境掩码用）
 py -3.14 -B -m src.backtest.run_earnings_distress      # 业绩预告困境筛违约事件研究闸门（诚实证否）
+py -3.14 -B -m src.backtest.run_ml_reranker             # ML双低前60重排序：2022验证选模、2023+逐年样本外
+py -3.14 -B -m src.backtest.run_recent_attribution      # 近期弱化归因：缓冲、漏买赢家、持有输家、特征分档
+py -3.14 -B -m src.backtest.run_hard_value_residual     # 冻结硬价值残差原型（结果已否决）
 py -3.14 -B -m src.backtest.run_stoploss              # 主策略单券止损实验
 py -3.14 -B -m src.backtest.run_corporate_action_audit # 公司行为事件感知预览，不替换正式主曲线
 py -3.14 -B -m src.reports.realistic_dashboard        # 10万元现实执行私人预览
@@ -112,6 +117,27 @@ py -3.14 -B -m src.paper_trading.realistic_account --enforce-redemption-as-of 20
 py -3.14 -B -m src.paper_trading.weekly_report
 py -3.14 -B -m unittest discover -s tests
 ```
+
+## 近期表现归因与硬价值残差
+
+2026-07-13 先诊断“为什么近两年变弱”，再只做一个由诊断支持的透明原型。10bp 下，2025+ 的正式
+2倍缓冲主策略为 6.89% CAGR、-8.96% 回撤、0.69 夏普，严格前20为 -1.44%、-13.08%、-0.08，
+换手几乎翻倍；因此缓冲带不是拖累，去缓冲方向被否决。同期双低逐周 rank IC 均值 -0.0027，近期弱化
+主要来自双低横截面排序失去解释力，市场更偏好高转股价值、高正股价格且低溢价的股性券。
+
+据此冻结硬价值残差 `（价格-max(债底,转股价值)）/价格`，并用价格/债底不低于0.90隔离信用污染。
+它在20bp、2025+ 达到 21.97% CAGR/1.31 夏普，但2023+只有10.52%/-19.72%/0.82，主策略为
+10.61%/-10.44%/0.91；换手是主策略2.109倍，50bp相对CAGR低3.02pp。预注册经济闸门失败，结论
+`REJECT`，不接主策略、纸面盘或仪表盘。详见 `docs/recent_performance_attribution.md` 和
+`docs/hard_value_residual.md`。
+
+## ML 双低重排序实验
+
+2026-07-13 完成首个机器学习增强实验。它不让模型全市场黑箱选券，而只在主策略过滤后的双低前 60 中重排；主版本固定为 `70% 双低排名 + 30% ML 排名`，持有 20 只、缓冲带 x2。2022 年只用于 Ridge/HGB 二选一，2023 年以后逐年 walk-forward，训练标签结束日必须严格早于预测年。
+
+验证集选择 Ridge。2023 年以后平均 Rank IC 为 0.0550，但 10bp 下 ML 重排序只有 6.47% CAGR、-13.50% 回撤、0.61 夏普，对比同构双低 9.48%、-10.54%、0.82。无缓冲的前20标签诊断约改善 3.26bp/期，加入 x2 缓冲带后反转为 -4.11bp/期，说明微弱全截面排序信息没有改善实际目标名单。
+
+结论为 `REJECT_KEEP_RESEARCH`：不接主策略、纸面盘或仪表盘。完整设计、审计修正、成本压力与解释见 `docs/ml_reranker.md`；运行产物在 `reports/ml_reranker_<日期>.md/json/png`。
 
 ## 统一回测引擎
 
@@ -129,7 +155,7 @@ py -3.14 -B -m unittest discover -s tests
 
 ## 当前状态
 
-最近更新：2026-07-12。
+最近更新：2026-07-13。
 
 已完成：
 
@@ -143,7 +169,7 @@ py -3.14 -B -m unittest discover -s tests
 多方向优化、第二层重点优化、第三层收益/回撤优化、参数稳健性检查
 实盘前执行可行性统一实验、高优先级执行/数据/组合优化补测
 纸面模拟日报、周报、可视化仪表盘、聚宽外部模拟盘脚本
-四次代码审查（2026-07-03、2026-07-05、2026-07-10、2026-07-12）；最新一轮修复强赎发现、数据完整性和报告口径，全仓 259 项测试通过
+五次增量代码审查（2026-07-03、2026-07-05、2026-07-10、2026-07-12、2026-07-13）；当前全仓 302 项测试通过
 ```
 
 近期里程碑：
@@ -172,6 +198,9 @@ py -3.14 -B -m unittest discover -s tests
   10,049 条事件；引擎可选接入正式赎回/到期等事件，信号后下一交易日退出，并可按官方现金事件清算。
   自动成交进一步收紧为只认买一/卖一：盘口缺失、交叉、陈旧或全源陈旧都不成交；旧 4 笔 `AUTO_SPOT(last@...)`
   已改为 `REVIEW_ONLY`，周报和滑点校准排除这类审计行。详见 docs/audit_2026-07-13.md 和 docs/corporate_action_history.md。
+2026-07-13 老板版仪表盘收敛：移除 layered 全部展示，加入 dl_dv_blend 历史曲线，页面文案全中文；三条
+  历史曲线共用主策略资格矩阵。RP_three 统一过滤后为 12.80%/-9.80%/夏普1.54。纸面持仓和冻结
+  订单未追溯改写；相关 README、研究、纸面盘、策略简报、交接和私人学习材料已同步。
 ```
 
 ## 可视化仪表盘
@@ -179,10 +208,11 @@ py -3.14 -B -m unittest discover -s tests
 ```text
 入口    py -3.14 -B -m src.reports.dashboard
 产物    reports/dashboard_<日期>.html（Plotly 交互式单页，双击浏览器打开，离线自包含）
-内容    历史净值/回撤/分年收益/风险收益散点 + 四套可执行纸面账户卡片、实际张数持仓、迁移后净值 + 旧权重 P&L 审计参照
+内容    双低主策略、三腿风险平价组合、双低深度价值组合的历史净值/回撤/分年收益 + 三套可执行纸面账户卡片、实际张数持仓、迁移后净值 + 旧权重盈亏审计参照
 交互    悬停看数值、框选缩放、图例点击开关曲线
 数据流  回测实时调 runner.run_cb_backtest；模拟盘优先读 *_realistic.csv 实际账户账本，旧 orders/positions/paper_nav 只作历史参照
-口径    上方历史回测曲线只展示已接入实时回测采集的策略；下方持仓区展示四套纸面跟踪策略，所以 layered_vol18_floor70 和 dl_dv_blend 可能只在持仓/Paper NAV 区出现
+口径    三条历史曲线统一使用主策略资格条件（到期不少于1年 + 正股价格不低于2元），周度信号、下一交易日开盘、单边10bp；纸面展示范围同为三套，但纸面账户规则见下方单独说明
+范围    layered_vol18_floor70 的指标卡、曲线、持仓、净值、余单、强赎提醒和旧优化散点均不再展示；研究代码和旧账本只为复现、审计保留
 降级    任一数据缺失显示"暂无数据"占位，不让整页崩
 自包含  embed_plotlyjs() 用官方 plotly.offline.get_plotlyjs() 把完整库本体整段内嵌 <head>，
         断网也能打开（不依赖 CDN）；TestEmbedPlotlyjs 锁住库本体完整嵌入，防止退回脆弱字符串切片
@@ -195,7 +225,7 @@ py -3.14 -B -m unittest discover -s tests
 模块    src/paper_trading/pnl.py（盈亏逻辑独立于展示，纯函数可测）
 口径A   holding_period_pnl：相邻信号日区间的组合收益 + 每只券贡献排名（买入持有口径）
 口径B   paper_nav：纸面目标权重喂 runner.run_cb_backtest 连续逐日盯市，出净值曲线（走引擎，不自己累乘）
-展示    仪表盘优先显示 Executable Paper Account NAV 和实际张数持仓；旧 Paper NAV 与区间 P&L 保留为审计参照
+展示    仪表盘优先显示“可执行纸面账户净值”和实际张数持仓；“旧目标权重净值”与区间盈亏保留为审计参照
 诚实边界 口径A/B仍是旧权重盯市估算；2026-07-09 起另有整手、现金、费用、成交量和余单约束的可执行账户，但仍不是券商真实回报
 ```
 
@@ -216,6 +246,16 @@ py -3.14 -B -m unittest discover -s tests
 公司行为  只按 corporate_actions_realistic.csv 的显式净回收事件入账；event_id 防重复，不从缺价自动猜违约
 费用      成交金额万分之 2.6
 ```
+
+2026-07-13 最新仪表盘可比口径（数据截至 2026-07-10）：
+
+| 策略 | 年化收益 | 最大回撤 | 夏普 | 年化换手 |
+| --- | ---: | ---: | ---: | ---: |
+| 双低主策略 | 18.48% | -16.61% | 1.42 | 854.43% |
+| 三腿风险平价组合 | 12.80% | -9.80% | 1.54 | 634.11% |
+| 双低深度价值组合 | 15.08% | -13.45% | 1.46 | 733.78% |
+
+这张表只用于同一资格池、同一成本和同一成交时序下的历史曲线比较。三腿风险平价组合没有重新优化三条腿或配比；变化只来自把正股低于 2 元的信用尾部券也排除。当前纸面盘持仓、冻结订单和现实账户账本没有随本次历史回测改写。
 
 迁移快照显示，整手约束下 `baseline_buffer` 实际投入约 83,686 元、现金约 16,314 元；`rp_three` 因许多小权重不足一手，实际投入约 64,413 元、现金约 35,587 元。复杂分散策略在 10 万元资金量下的现金拖累现在会真实留在账户里，不再归一化成满仓。
 ## 数据口径
@@ -361,7 +401,7 @@ stk_mom 正股动量第四腿（RP_four）：reject。OOS 夏普不升反降（-
 1. 回测引擎已做到跨进程逐位可复现，数据为真全历史口径，但主策略年化换手 852% 意味着
    执行成本敏感度高，必须先积累真实成交与滑点证据。
 2. 主策略规则简单、成本韧性最好，适合做模拟盘主线。
-3. layered_vol18_floor70 在真全域口径下相对优势基本消失，候选地位待重估。
+3. layered_vol18_floor70 在真全域口径下相对优势消失，已转为研究归档并从仪表盘移除；代码和旧账本仅为复现、审计保留。
 4. 动态滑点只是成交额 proxy，不能替代真实成交记录。
 5. 聚宽外部模拟盘：候选池链路稳定（final_candidates=310/target_count=20），但 2026-07-06
    两轮实测（分钟级 + 天级复测）证实聚宽回测引擎无可转债行情数据，一切可转债订单被判
@@ -382,6 +422,12 @@ RP_three = 风险平价(low_premium 进攻腿 + cb_lowvol 防守腿 + debt_floor
   参数网格无孤峰（OOS [0.84, 1.12]），配比不敏感（等权 1.02 相当）
   配比 (0.145, 0.458, 0.397)：进攻腿真实波动远高于幸存者面板时代的认知
 ```
+
+2026-07-13 为了让老板版仪表盘的三条曲线能公平比较，`RP_three` 的仪表盘历史回测也改用
+`main_strategy_eligible`。在数据截至 2026-07-10、周度、下一交易日开盘、单边 10bp 下，
+它由旧口径 12.69% / -13.60% / 夏普 1.47 变为 12.80% / -9.80% / 夏普 1.54，年化换手
+634.11%。这是统一资格池后的可比结果，不替代上方 20bp/50bp 的原始稳健性研究，也不代表
+`rp_three` 纸面账户已经迁移到新过滤条件。
 
 诚实边界（2026-07-05 重写）：它的黄金期在 2019~2021（滚动夏普最高 2.34），近年优势
 收敛到 1.0~1.3；OOS 领先双低靠的是回撤和成本韧性而非收益。旧的"IS 弱、吃 2023+ regime"
@@ -404,12 +450,12 @@ RP_three = 风险平价(low_premium 进攻腿 + cb_lowvol 防守腿 + debt_floor
 
 ## 模拟盘
 
-本地纸面模拟并行跟踪四套策略：
+底层纸面流程暂仍维护四套策略账本，仪表盘只展示三套有效研究对象：
 
 ```text
 baseline_buffer          主策略：双低 + 到期过滤 + 正股质量筛(<2元) + 缓冲带x2；当前执行再加实时强赎守门
-layered_vol18_floor70    优化候选（真全域口径下候选地位待重估）
-rp_three                 组合候选：风险平价三腿组合（配比 0.145/0.458/0.397）
+layered_vol18_floor70    研究归档（旧账户和复现代码保留，仪表盘不展示）
+rp_three                 组合候选：风险平价三腿组合（配比 0.145/0.458/0.397）；仪表盘历史曲线使用主策略资格池，当前纸面账本尚未迁移该变化
 dl_dv_blend              防御 blend 候选：双低50% + 深度价值篮子50%（2026-07-05，见下）
 ```
 
@@ -419,7 +465,7 @@ dl_dv_blend              防御 blend 候选：双低50% + 深度价值篮子50%
 真全域 20bp 全 14.5/夏普1.40、样本外夏普 1.01、50bp 样本外 0.80，全面优于早先的 RP_three 版。
 已做成 dl_dv_blend 候选并行跟踪，**不替换主策略**，主偏进攻、blend 偏防御，由真实表现决定。
 
-当前最新有效周度信号目录为 2026-07-10；四套策略的新信号、日报、整手订单和仪表盘由 run_daily/auto_fills 闭环产出。晚间任务每日更新数据和盯市，但只在每周最后交易日冻结新订单：
+当前最新有效周度信号目录为 2026-07-10；底层四套策略账本仍由 run_daily/auto_fills 闭环维护，仪表盘只读取 baseline_buffer、rp_three、dl_dv_blend。晚间任务每日更新数据和盯市，但只在每周最后交易日冻结新订单：
 
 ```text
 data/paper/2026-07-10/daily_run.md
@@ -457,6 +503,7 @@ platforms/joinquant/README.md                聚宽接入说明
 
 ```text
 docs/data_sources.md              数据源、字段和覆盖率
+docs/strategy_brief.md            当前三套策略、统一回测口径与现实执行状态简报
 docs/data_coverage_audit.md       数据覆盖审计
 docs/backtest.md                  回测方法和基线结果
 docs/enhancements.md              信号增强、下修事件、配比扫描
@@ -468,12 +515,15 @@ docs/practical_optimizations.md   实盘前执行可行性
 docs/maturity_buffer_ablation.md  到期过滤×缓冲带真全域消融（阶段 3 结论重估）
 docs/tail_credit_guard.md         信用尾部/防爆雷：正股质量筛（唯一通过判据的手段）
 docs/factor_scan_2026-07.md       因子扫描 + 前沿外推诚实结论（含业绩预告困境筛大工程到闸门证否）
+docs/recent_performance_attribution.md  2025+双低弱化归因：缓冲带、排序、漏买赢家与持有输家
+docs/hard_value_residual.md       硬价值残差预注册、统一回测、非冗余检查与否决结论
 docs/stoploss.md                  主策略单券止损实验（2026-07-08，结论为不纳入主策略）
 docs/audit_2026-07-10.md          上次大审查后增量代码审查、问题清单与修复边界
 docs/audit_2026-07-13.md          公司行为历史侧车与盘口成交真实性补齐
 docs/realistic_backtest.md        10万元现实执行实验与私人预览仪表盘口径
 docs/corporate_action_history.md  巨潮历史公司行为侧车、PDF 解析和事件感知预览
 docs/multi_leg_research.md        多腿组合研究（RP_three：从双低瓶颈到风险平价组合）
+docs/ml_reranker.md               ML双低重排序（2022验证选模、2023+滚动样本外，结论不通过）
 docs/charts.md                    图表索引
 docs/paper_trading.md             模拟盘环境
 docs/superpowers/specs/2026-06-24-strategy-dashboard-design.md  可视化仪表盘设计
