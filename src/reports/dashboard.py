@@ -32,6 +32,7 @@ _STRATEGY_LABELS = {
     "rp_three": "三腿风险平价组合",
     "dl_dv_blend": "双低深度价值组合",
 }
+_ANNOUNCEMENT_SOURCE_LABELS = {"SSE": "上交所", "SZSE": "深交所", "CNINFO": "巨潮"}
 _ACTION_LABELS = {"BUY": "买入", "SELL": "卖出", "HOLD": "持有"}
 _ORDER_KIND_LABELS = {
     "": "常规调仓",
@@ -582,6 +583,15 @@ def _paper_section_html(paper: dict | None) -> str:
             last_trade = "" if pd.isna(last_trade) else str(last_trade)
             evidence = (f'<a href="{html.escape(link)}" target="_blank" rel="noopener">'
                         f'{html.escape(title)}</a>') if link else html.escape(title)
+            source_code = str(item.get("announcement_source", "") or "")
+            source_text = _ANNOUNCEMENT_SOURCE_LABELS.get(source_code, source_code or "待核验")
+            confirmations = [
+                _ANNOUNCEMENT_SOURCE_LABELS.get(value, value)
+                for value in str(item.get("evidence_sources", "") or "").split(",")
+                if value
+            ]
+            if len(confirmations) > 1:
+                source_text += f"（{'、'.join(confirmations)}交叉确认）"
             rows.append(
                 "<tr>"
                 f"<td>{html.escape(_strategy_label(item.get('strategy', '')))}</td>"
@@ -589,13 +599,14 @@ def _paper_section_html(paper: dict | None) -> str:
                 f"<td>{html.escape(str(item.get('redeem_status', '')))}</td>"
                 f"<td>{html.escape(str(item.get('shares', '')))}</td>"
                 f"<td>{html.escape(last_trade)}</td>"
+                f"<td>{html.escape(source_text)}</td>"
                 f"<td>{evidence}</td>"
                 "</tr>"
             )
         parts.append(
             '<div class="risk-alert"><strong>强赎风控：以下实际持仓已进入退出队列，禁止新买。</strong>'
             '<table><thead><tr><th>策略</th><th>转债</th><th>状态</th><th>张数</th>'
-            '<th>最后交易日</th><th>官方证据</th></tr></thead><tbody>'
+            '<th>最后交易日</th><th>公告源</th><th>官方证据</th></tr></thead><tbody>'
             + "".join(rows) + "</tbody></table></div>"
         )
 

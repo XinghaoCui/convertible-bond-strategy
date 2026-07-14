@@ -8,8 +8,8 @@
 
 为什么交易日必须是完整六步链：信号读的 data/daily/double_low_panel.csv 只有
 build_double_low 会写；只跑 fetch_daily 不重建面板，信号就建在旧面板上
-（本项目反复踩过的新鲜度病）。两条强赎发现线路会各自尝试；其中任一失败都不再
-进入行情和信号链。后续步骤仍按首个非零返回码立即停链，坏数据不往下传。
+（本项目反复踩过的新鲜度病）。JSL 状态快照和三家官方公告源会分别刷新；其中任一
+失败都不再进入行情和信号链。后续步骤仍按首个非零返回码立即停链，坏数据不往下传。
 """
 from __future__ import annotations
 
@@ -70,8 +70,8 @@ def run(force: bool = False, trading_day: bool | None = None, runner=None) -> di
         print(f"[evening] 结束 {module} rc={rc} 耗时 {elapsed:.0f}s")
         return rc
 
-    # JSL 快照与 CNInfo 全市场公告是两条独立发现线路。即使前者失败，也必须用上一版
-    # universe 尝试后者；只有两条都尝试完，才决定是否停止后续数据和信号链。
+    # JSL 快照是一条发现线；fetch_redemption_announcements 内部独立查询 CNInfo、SSE、SZSE
+    # 三家官方源。即使 JSL 失败，也必须用上一版 universe 尝试官方源；全部尝试后再决定停链。
     risk_failures = []
     for module, args in RISK_STEPS:
         rc = execute(module, args)

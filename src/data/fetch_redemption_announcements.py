@@ -1,7 +1,7 @@
-"""Build the live strong-redemption guard from Jisilu and CNInfo evidence.
+"""Build the live strong-redemption guard from Jisilu and three official feeds.
 
-Jisilu and the market-wide CNInfo scan are independent discovery sources. A
-CNInfo outage never turns a risky Jisilu status into an allowed buy.
+CNInfo, SSE and SZSE are fetched and coverage-accounted independently.  No
+official-source outage can turn a previously risky status into an allowed buy.
 """
 from __future__ import annotations
 
@@ -10,11 +10,15 @@ import datetime as dt
 import json
 import re
 from pathlib import Path
-from typing import Callable
+from collections.abc import Callable, Mapping
 
 import pandas as pd
 
 from src.config import CB_UNIVERSE_DIR, DATA_DIR, ensure_dirs
+from src.data.exchange_announcements import (
+    SSE_QUERY_VERSION, SZSE_QUERY_VERSION, fetch_sse_announcements,
+    fetch_szse_announcements,
+)
 
 REDEMPTION_DIR = DATA_DIR / "redemption"
 GUARD_PATH = REDEMPTION_DIR / "redemption_guard_latest.csv"
@@ -31,17 +35,29 @@ NO_REDEEM_MAX_AGE_DAYS = 30
 CONDITION_NOTICE_MAX_AGE_DAYS = 30
 INITIAL_LOOKBACK_DAYS = 240
 QUERY_OVERLAP_DAYS = 3
-QUERY_VERSION = "cninfo_market_v1"
+CNINFO_QUERY_VERSION = "cninfo_market_v1"
+QUERY_VERSION = "official_multi_source_v2"
+REQUIRED_OFFICIAL_SOURCES = ("CNINFO", "SSE", "SZSE")
+SOURCE_QUERY_VERSIONS = {
+    "CNINFO": CNINFO_QUERY_VERSION,
+    "SSE": SSE_QUERY_VERSION,
+    "SZSE": SZSE_QUERY_VERSION,
+}
+SOURCE_PRIORITY = {"SSE": 3, "SZSE": 3, "CNINFO": 2, "LEGACY": 1}
+SOURCE_LABELS = {"SSE": "上交所", "SZSE": "深交所", "CNINFO": "巨潮"}
 GUARD_COLUMNS = [
     "bond_code", "bond_name", "stock_code", "stock_name", "jsl_status",
     "risk_action", "official_status", "announcement_date", "announcement_title",
-    "announcement_url", "last_trade_date", "verification_state", "verified_at", "reason",
+    "announcement_url", "announcement_source", "evidence_sources",
+    "last_trade_date", "verification_state", "verified_at", "reason",
 ]
 ANNOUNCEMENT_COLUMNS = [
     "stock_code", "bond_code", "bond_name", "announcement_date", "announcement_title",
-    "announcement_url", "official_status", "fetched_at", "match_state", "match_method",
-    "match_detail",
+    "announcement_url", "official_status", "source", "source_announcement_id",
+    "fetched_at", "match_state", "match_method", "match_detail",
 ]
+
+SourceFetcher = Callable[[dt.date, dt.date, pd.DataFrame], pd.DataFrame]
 
 
 def _text(value: object) -> str:
@@ -98,12 +114,12 @@ def _first_value(row: pd.Series, names: tuple[str, ...]) -> object:
 
 
 def _normalise_market_official(raw: pd.DataFrame | None, universe: pd.DataFrame,
-                               fetched_at: str) -> pd.DataFrame:
-    """Match one CNInfo market response to the current convertible-bond universe."""
+                               fetched_at: str, source: str = "CNINFO") -> pd.DataFrame:
+    """Match one official market response to the current convertible-bond universe."""
     if raw is None:
         return pd.DataFrame(columns=ANNOUNCEMENT_COLUMNS)
     if not isinstance(raw, pd.DataFrame):
-        raise TypeError("巨潮全市场查询未返回 DataFrame")
+        raise TypeError(f"{SOURCE_LABELS.get(source, source)}公告查询未返回 DataFrame")
     if raw.empty:
         return pd.DataFrame(columns=ANNOUNCEMENT_COLUMNS)
 
@@ -113,9 +129,9 @@ def _normalise_market_official(raw: pd.DataFrame | None, universe: pd.DataFrame,
     issuer_code_columns = ("代码", "证券代码", "公司代码", "stock_code", "secCode")
     issuer_name_columns = ("简称", "证券简称", "公司简称", "stock_name", "secName")
     if not any(col in raw.columns for col in title_columns):
-        raise ValueError("巨潮全市场公告缺少公告标题字段")
+        raise ValueError(f"{SOURCE_LABELS.get(source, source)}公告缺少公告标题字段")
     if not any(col in raw.columns for col in date_columns):
-        raise ValueError("巨潮全市场公告缺少公告时间字段")
+        raise ValueError(f"{SOURCE_LABELS.get(source, source)}公告缺少公告时间字段")
 
     market = universe.copy()
     market["_bond_code"] = (market["bond_code"].map(_normalise_code)
@@ -129,6 +145,7 @@ def _normalise_market_official(raw: pd.DataFrame | None, universe: pd.DataFrame,
     market = market[market["_bond_code"].ne("")].drop_duplicates("_bond_code", keep="last")
     bond_codes = set(market["_bond_code"])
     records: list[dict] = []
+    prepared: list[dict[str, object]] = []
 
     for _, raw_row in raw.iterrows():
         title = clean_title(_first_value(raw_row, title_columns))
@@ -141,6 +158,10 @@ def _normalise_market_official(raw: pd.DataFrame | None, universe: pd.DataFrame,
         if pd.isna(announcement_day):
             continue
         url = _text(_first_value(raw_row, url_columns))
+        row_source = _text(raw_row.get("source", "")) or source
+        source_announcement_id = _text(raw_row.get("source_announcement_id", ""))
+        if not source_announcement_id and row_source == "CNINFO":
+            source_announcement_id = announcement_id_from_url(url)
         source_code = _normalise_code(_first_value(raw_row, issuer_code_columns))
         source_name = clean_title(_first_value(raw_row, issuer_name_columns))
 
@@ -152,6 +173,13 @@ def _normalise_market_official(raw: pd.DataFrame | None, universe: pd.DataFrame,
             lambda name: bool(name) and (name in title or name == source_name)
         )
         name_matches = set(market.loc[name_mask, "_bond_code"])
+        if len(name_matches) > 1 and source_code:
+            issuer_matches = set(market.loc[
+                market["_stock_code"].eq(source_code), "_bond_code",
+            ])
+            narrowed_names = name_matches & issuer_matches
+            if narrowed_names:
+                name_matches = narrowed_names
 
         if code_matches and name_matches:
             overlap = code_matches & name_matches
@@ -161,9 +189,47 @@ def _normalise_market_official(raw: pd.DataFrame | None, universe: pd.DataFrame,
             explicit = code_matches | name_matches
             explicit_method = "BOND_CODE" if code_matches else "BOND_NAME"
 
+        event_key = (
+            row_source, source_code or source_name,
+            announcement_day.date().isoformat(), status,
+        )
+        prepared.append({
+            "title": title,
+            "status": status,
+            "announcement_day": announcement_day,
+            "url": url,
+            "row_source": row_source,
+            "source_announcement_id": source_announcement_id,
+            "source_code": source_code,
+            "source_name": source_name,
+            "explicit": explicit,
+            "explicit_method": explicit_method,
+            "event_key": event_key,
+        })
+
+    # Exchange feeds often publish a named main notice and generic legal/adviser
+    # opinions on the same day.  The named notice disambiguates those companion
+    # files when an issuer has multiple generations of convertible bonds.
+    explicit_by_event: dict[tuple[object, ...], set[str]] = {}
+    for item in prepared:
+        explicit = set(item["explicit"])
+        if explicit:
+            explicit_by_event.setdefault(item["event_key"], set()).update(explicit)
+
+    for prepared_row in prepared:
+        title = str(prepared_row["title"])
+        status = str(prepared_row["status"])
+        announcement_day = pd.Timestamp(prepared_row["announcement_day"])
+        url = str(prepared_row["url"])
+        row_source = str(prepared_row["row_source"])
+        source_announcement_id = str(prepared_row["source_announcement_id"])
+        source_code = str(prepared_row["source_code"])
+        source_name = str(prepared_row["source_name"])
+        explicit = set(prepared_row["explicit"])
+
         if explicit:
             candidates = sorted(explicit)
-            match_method = explicit_method
+            match_method = str(prepared_row["explicit_method"])
         else:
             by_issuer_code = set(market.loc[
                 market["_stock_code"].eq(source_code) & market["_stock_code"].ne(""),
@@ -173,8 +239,15 @@ def _normalise_market_official(raw: pd.DataFrame | None, universe: pd.DataFrame,
                 market["_stock_name"].eq(source_name) & market["_stock_name"].ne(""),
                 "_bond_code",
             ])
-            if by_issuer_code and by_issuer_name and by_issuer_code != by_issuer_name:
-                candidates = sorted(by_issuer_code | by_issuer_name)
+            issuer_candidates = by_issuer_code | by_issuer_name
+            event_candidates = (
+                explicit_by_event.get(prepared_row["event_key"], set()) & issuer_candidates
+            )
+            if event_candidates:
+                candidates = sorted(event_candidates)
+                match_method = "SAME_DAY_EXPLICIT"
+            elif by_issuer_code and by_issuer_name and by_issuer_code != by_issuer_name:
+                candidates = sorted(issuer_candidates)
                 match_method = "ISSUER_ID_CONFLICT"
             else:
                 candidates = sorted(by_issuer_code or by_issuer_name)
@@ -189,13 +262,15 @@ def _normalise_market_official(raw: pd.DataFrame | None, universe: pd.DataFrame,
             matched = market.loc[market["_bond_code"].eq(code)]
             item = matched.iloc[0] if not matched.empty else pd.Series(dtype=object)
             records.append({
-                "stock_code": _normalise_code(item.get("stock_code", source_code)) or source_code,
+                "stock_code": source_code or _normalise_code(item.get("stock_code", "")),
                 "bond_code": code,
                 "bond_name": _text(item.get("bond_name", "")),
                 "announcement_date": announcement_day.date().isoformat(),
                 "announcement_title": title,
                 "announcement_url": url,
                 "official_status": status,
+                "source": row_source,
+                "source_announcement_id": source_announcement_id,
                 "fetched_at": fetched_at,
                 "match_state": match_state,
                 "match_method": match_method if candidates else "NONE",
@@ -228,9 +303,65 @@ def _read_cache(path: Path) -> pd.DataFrame:
         legacy = out["match_state"].eq("") & out["bond_code"].ne("")
         out.loc[legacy, "match_state"] = "MATCHED"
         out.loc[legacy, "match_method"] = "LEGACY_CACHE"
+        out.loc[out["source"].eq(""), "source"] = "CNINFO"
+        missing_id = out["source_announcement_id"].eq("") & out["source"].eq("CNINFO")
+        out.loc[missing_id, "source_announcement_id"] = out.loc[
+            missing_id, "announcement_url"
+        ].map(announcement_id_from_url)
         return out
     except (OSError, pd.errors.ParserError):
         return pd.DataFrame(columns=ANNOUNCEMENT_COLUMNS)
+
+
+def _disambiguate_cached_companions(frame: pd.DataFrame) -> pd.DataFrame:
+    """Migrate old ambiguous companion files using same-day named evidence."""
+    if frame.empty:
+        return frame
+    out = frame.copy()
+    explicit_methods = {"BOND_CODE", "BOND_NAME", "BOND_CODE_NAME", "BOND_ID_CONFLICT"}
+    drop_indexes: set[object] = set()
+
+    def narrow(group: pd.DataFrame) -> None:
+        explicit_codes = set(group.loc[
+            group["match_state"].eq("MATCHED")
+            & group["match_method"].isin(explicit_methods),
+            "bond_code",
+        ].astype(str))
+        if not explicit_codes:
+            return
+        ambiguous = group[group["match_state"].eq("AMBIGUOUS")]
+        for index, row in ambiguous.iterrows():
+            if str(row.get("bond_code", "")) not in explicit_codes:
+                drop_indexes.add(index)
+            else:
+                out.loc[index, "match_state"] = "MATCHED"
+                out.loc[index, "match_method"] = "SAME_DAY_EXPLICIT"
+                out.loc[index, "match_detail"] = ""
+
+    if "source_announcement_id" in out:
+        identified = out[out["source_announcement_id"].fillna("").astype(str).ne("")]
+        for _, group in identified.groupby(["source", "source_announcement_id"], dropna=False):
+            narrow(group)
+            if not group["match_state"].eq("MATCHED").any():
+                url_codes: set[str] = set()
+                for url in group.get("announcement_url", pd.Series(dtype=object)).astype(str):
+                    url_codes.update(re.findall(r"/(\d{6})_\d{8}_", url))
+                    url_codes.update(re.findall(r"[?&]stockCode=(\d{6})", url))
+                issuer_rows = group[group["stock_code"].astype(str).isin(url_codes)]
+                issuer_codes = set(issuer_rows["bond_code"].astype(str))
+                if len(issuer_codes) == 1:
+                    keep_code = next(iter(issuer_codes))
+                    for index, row in group[group["match_state"].eq("AMBIGUOUS")].iterrows():
+                        if str(row.get("bond_code", "")) != keep_code:
+                            drop_indexes.add(index)
+                        else:
+                            out.loc[index, "match_state"] = "MATCHED"
+                            out.loc[index, "match_method"] = "SOURCE_URL_ISSUER"
+                            out.loc[index, "match_detail"] = ""
+    group_columns = ["source", "stock_code", "announcement_date", "official_status"]
+    for _, group in out.groupby(group_columns, dropna=False):
+        narrow(group)
+    return out.drop(index=drop_indexes) if drop_indexes else out
 
 
 def _atomic_csv(frame: pd.DataFrame, path: Path) -> None:
@@ -263,10 +394,11 @@ def _atomic_json(value: dict, path: Path) -> None:
         tmp.unlink(missing_ok=True)
 
 
-def _coverage_window(today: dt.date, state: dict) -> tuple[dt.date, dt.date]:
+def _coverage_window(today: dt.date, state: dict,
+                     query_version: str = CNINFO_QUERY_VERSION) -> tuple[dt.date, dt.date]:
     """Return query start and the beginning of contiguous successful coverage."""
     fallback = today - dt.timedelta(days=INITIAL_LOOKBACK_DAYS)
-    if state.get("complete") is not True or state.get("query_version") != QUERY_VERSION:
+    if state.get("complete") is not True or state.get("query_version") != query_version:
         return fallback, fallback
     try:
         covered_through = dt.date.fromisoformat(str(state["covered_through"]))
@@ -276,6 +408,31 @@ def _coverage_window(today: dt.date, state: dict) -> tuple[dt.date, dt.date]:
     if coverage_start > covered_through or covered_through > today:
         return fallback, fallback
     return covered_through - dt.timedelta(days=QUERY_OVERLAP_DAYS), coverage_start
+
+
+def _source_coverage_state(coverage: dict, source: str) -> dict:
+    """Read one source state, including the pre-migration CNInfo manifest."""
+    if coverage.get("query_version") == QUERY_VERSION:
+        sources = coverage.get("sources", {})
+        if isinstance(sources, Mapping) and isinstance(sources.get(source), dict):
+            return dict(sources[source])
+    if source == "CNINFO" and coverage.get("query_version") == CNINFO_QUERY_VERSION:
+        return dict(coverage)
+    return {}
+
+
+def _default_source_fetchers() -> dict[str, SourceFetcher]:
+    def fetch_cninfo(start_date: dt.date, end_date: dt.date,
+                     _universe: pd.DataFrame) -> pd.DataFrame:
+        return _default_fetcher(
+            "", start_date.strftime("%Y%m%d"), end_date.strftime("%Y%m%d"),
+        )
+
+    return {
+        "CNINFO": fetch_cninfo,
+        "SSE": fetch_sse_announcements,
+        "SZSE": fetch_szse_announcements,
+    }
 
 
 def build_guard(universe: pd.DataFrame, official: pd.DataFrame,
@@ -293,6 +450,8 @@ def build_guard(universe: pd.DataFrame, official: pd.DataFrame,
     evidence_frame = evidence_frame.fillna("")
     evidence_frame["bond_code"] = evidence_frame["bond_code"].map(_normalise_code)
     evidence_frame["match_state"] = evidence_frame["match_state"].astype(str)
+    evidence_frame["source"] = evidence_frame["source"].astype(str).str.upper()
+    evidence_frame.loc[evidence_frame["source"].eq(""), "source"] = "LEGACY"
     legacy = evidence_frame["match_state"].eq("") & evidence_frame["bond_code"].ne("")
     evidence_frame.loc[legacy, "match_state"] = "MATCHED"
 
@@ -310,11 +469,22 @@ def build_guard(universe: pd.DataFrame, official: pd.DataFrame,
             evidence["_blocking_priority"] = evidence["official_status"].isin(
                 OFFICIAL_BLOCKING_STATUSES
             ).astype(int)
+            evidence["_source_priority"] = evidence["source"].map(SOURCE_PRIORITY).fillna(0)
             evidence = evidence.sort_values(
-                ["announcement_date", "_blocking_priority"], ascending=[False, False]
+                ["announcement_date", "_blocking_priority", "_source_priority"],
+                ascending=[False, False, False],
             )
             latest = evidence.iloc[0]
             official_status = str(latest.get("official_status", "UNKNOWN"))
+            announcement_source = str(latest.get("source", "LEGACY"))
+            latest_day = latest.get("announcement_date")
+            same_event = evidence[
+                evidence["official_status"].eq(official_status)
+                & evidence["announcement_date"].eq(latest_day)
+            ]
+            evidence_sources = ",".join(sorted({
+                str(value) for value in same_event["source"] if str(value)
+            }))
             if code in fetch_errors:
                 state = "CACHED"
             elif str(latest.get("match_state", "")) == "AMBIGUOUS":
@@ -324,6 +494,8 @@ def build_guard(universe: pd.DataFrame, official: pd.DataFrame,
         else:
             latest = pd.Series(dtype=object)
             official_status = "UNKNOWN"
+            announcement_source = ""
+            evidence_sources = ""
             state = "UNVERIFIED"
 
         announcement_day = pd.to_datetime(latest.get("announcement_date"), errors="coerce")
@@ -344,7 +516,8 @@ def build_guard(universe: pd.DataFrame, official: pd.DataFrame,
         if jsl_risky:
             reason = f"集思录当前状态为“{status}”，禁止新买并退出持仓"
         else:
-            reason = "巨潮全市场公告独立命中强赎风险，禁止新买并退出持仓"
+            source_label = SOURCE_LABELS.get(announcement_source, announcement_source or "官方")
+            reason = f"{source_label}公告独立命中强赎风险，禁止新买并退出持仓"
         no_redeem_age = announcement_age
         no_redeem_is_current = (
             state == "OFFICIAL"
@@ -355,20 +528,22 @@ def build_guard(universe: pd.DataFrame, official: pd.DataFrame,
                 and official_status == "OFFICIAL_NO_REDEEM"
                 and no_redeem_is_current):
             action = "ALLOW_OFFICIAL_NO_REDEEM"
-            reason = "虽已满足强赎条件，但最新巨潮公告明确不提前赎回，当前不触发退出"
+            source_label = SOURCE_LABELS.get(announcement_source, announcement_source or "官方")
+            reason = f"虽已满足强赎条件，但最新{source_label}公告明确不提前赎回，当前不触发退出"
+        source_label = SOURCE_LABELS.get(announcement_source, announcement_source or "官方")
         if official_status == "OFFICIAL_REDEEM":
-            reason += "；巨潮已找到正式赎回公告"
+            reason += f"；{source_label}已找到正式赎回公告"
         elif official_status == "OFFICIAL_MATURITY_REDEMPTION":
-            reason += "；巨潮显示到期兑付暨摘牌"
+            reason += f"；{source_label}显示到期兑付暨摘牌"
         elif official_status == "CONDITION_NOTICE":
-            reason += "；巨潮已发布赎回条件提示公告"
+            reason += f"；{source_label}已发布赎回条件提示公告"
         elif state == "UNVERIFIED":
-            reason += "；巨潮暂未核验成功，按预警从严处理"
+            reason += "；三家官方公告源暂未核验成功，按预警从严处理"
         if state == "AMBIGUOUS":
             detail = _text(latest.get("match_detail", ""))
             reason += f"；公告匹配存在歧义，按保守口径阻断{f'（{detail}）' if detail else ''}"
         elif official_status == "OFFICIAL_NO_REDEEM" and state == "CACHED":
-            reason += "；本轮巨潮查询失败，旧的不赎回缓存不得解除禁买"
+            reason += "；本轮官方查询失败，旧的不赎回缓存不得解除禁买"
         elif official_status == "OFFICIAL_NO_REDEEM" and not no_redeem_is_current:
             reason += f"；不赎回公告已超过{NO_REDEEM_MAX_AGE_DAYS}天保守有效期，需重新核验"
         rows.append({
@@ -382,6 +557,8 @@ def build_guard(universe: pd.DataFrame, official: pd.DataFrame,
             "announcement_date": latest.get("announcement_date", ""),
             "announcement_title": latest.get("announcement_title", ""),
             "announcement_url": latest.get("announcement_url", ""),
+            "announcement_source": announcement_source,
+            "evidence_sources": evidence_sources,
             "last_trade_date": item.get("last_trade_date", ""),
             "verification_state": state,
             "verified_at": verified_at,
@@ -395,7 +572,8 @@ def run(universe_path: Path = UNIVERSE_PATH, guard_path: Path = GUARD_PATH,
         fetcher: Callable[[str, str, str], pd.DataFrame] | None = None,
         today: dt.date | None = None,
         market_fetcher: Callable[[str, str], pd.DataFrame] | None = None,
-        coverage_path: Path | None = None) -> pd.DataFrame:
+        coverage_path: Path | None = None,
+        source_fetchers: Mapping[str, SourceFetcher] | None = None) -> pd.DataFrame:
     ensure_dirs()
     universe_path = Path(universe_path)
     guard_path = Path(guard_path)
@@ -410,40 +588,86 @@ def run(universe_path: Path = UNIVERSE_PATH, guard_path: Path = GUARD_PATH,
             raise ValueError(f"可转债快照缺少强赎守门必需字段：{col}")
 
     today = today or dt.date.today()
-    coverage = _read_coverage(coverage_path)
-    query_start, continuous_start = _coverage_window(today, coverage)
-    continuous_start = min(continuous_start, query_start)
-    start = query_start.strftime("%Y%m%d")
-    end = today.strftime("%Y%m%d")
     fetched_at = dt.datetime.now().isoformat(timespec="seconds")
     if fetcher is not None and market_fetcher is not None:
         raise ValueError("fetcher 与 market_fetcher 只能注入一个")
-    if market_fetcher is not None:
-        raw = market_fetcher(start, end)
+
+    if source_fetchers is not None and (fetcher is not None or market_fetcher is not None):
+        raise ValueError("source_fetchers 不能与旧 fetcher 注入点同时使用")
+    if source_fetchers is not None:
+        configured_fetchers = {str(key).upper(): value for key, value in source_fetchers.items()}
+    elif fetcher is not None or market_fetcher is not None:
+        # Keep the legacy single-source injection point for focused unit tests.
+        def injected_cninfo(start_date: dt.date, end_date: dt.date,
+                            _universe: pd.DataFrame) -> pd.DataFrame:
+            start = start_date.strftime("%Y%m%d")
+            end = end_date.strftime("%Y%m%d")
+            if market_fetcher is not None:
+                return market_fetcher(start, end)
+            return fetcher("", start, end)  # type: ignore[misc]
+
+        configured_fetchers = {"CNINFO": injected_cninfo}
     else:
-        # The legacy three-argument injection point stays available, but now receives
-        # symbol="" exactly once instead of being fanned out by bond.
-        raw = (fetcher or _default_fetcher)("", start, end)
-    row_count = 0 if raw is None else len(raw)
-    fresh = _normalise_market_official(raw, universe, fetched_at)
+        configured_fetchers = _default_source_fetchers()
+    unknown_sources = set(configured_fetchers) - set(REQUIRED_OFFICIAL_SOURCES)
+    if unknown_sources:
+        raise ValueError(f"未知官方公告源：{sorted(unknown_sources)}")
+    if not configured_fetchers:
+        raise ValueError("至少需要一个官方公告源")
+
+    coverage = _read_coverage(coverage_path)
+    source_states: dict[str, dict] = {}
+    fresh_frames: list[pd.DataFrame] = []
+    for source in REQUIRED_OFFICIAL_SOURCES:
+        if source not in configured_fetchers:
+            continue
+        query_version = SOURCE_QUERY_VERSIONS[source]
+        previous_state = _source_coverage_state(coverage, source)
+        query_start, continuous_start = _coverage_window(
+            today, previous_state, query_version,
+        )
+        continuous_start = min(continuous_start, query_start)
+        raw = configured_fetchers[source](query_start, today, universe)
+        row_count = 0 if raw is None else len(raw)
+        request_count = int(getattr(raw, "attrs", {}).get("request_count", 1))
+        fresh = _normalise_market_official(raw, universe, fetched_at, source=source)
+        fresh_frames.append(fresh)
+        source_states[source] = {
+            "coverage_start": continuous_start.isoformat(),
+            "covered_through": today.isoformat(),
+            "checked_at": fetched_at,
+            "query_version": query_version,
+            "complete": True,
+            "row_count": int(row_count),
+            "normalised_count": int(len(fresh)),
+            "request_count": request_count,
+        }
+
     cache = _read_cache(cache_path)
-    combined = pd.concat([cache, fresh], ignore_index=True) if not fresh.empty else cache.copy()
+    pieces = [cache] + [frame for frame in fresh_frames if not frame.empty]
+    combined = pd.concat(pieces, ignore_index=True) if len(pieces) > 1 else cache.copy()
     if not combined.empty:
         combined = combined.reindex(columns=ANNOUNCEMENT_COLUMNS).fillna("")
         combined["bond_code"] = combined["bond_code"].map(_normalise_code)
         combined["stock_code"] = combined["stock_code"].map(_normalise_code)
-        # CNInfo sometimes returns the same announcement twice with only a
-        # differently formatted announcementTime query parameter.  The stable
-        # announcementId is the real document identity; use it when available so
-        # duplicated metadata cannot inflate evidence counts or parser work.
-        ids = combined["announcement_url"].map(announcement_id_from_url)
+        combined["source"] = combined["source"].astype(str).str.upper()
+        combined.loc[combined["source"].eq(""), "source"] = "CNINFO"
+        combined = _disambiguate_cached_companions(combined)
+        ids = combined["source_announcement_id"].astype(str)
+        cninfo_missing = ids.eq("") & combined["source"].eq("CNINFO")
+        ids.loc[cninfo_missing] = combined.loc[
+            cninfo_missing, "announcement_url"
+        ].map(announcement_id_from_url)
         fallback = (
             combined["stock_code"].astype(str) + "|"
             + combined["bond_code"].astype(str) + "|"
             + combined["announcement_date"].astype(str) + "|"
-            + combined["announcement_title"].astype(str)
+            + combined["announcement_title"].astype(str) + "|"
+            + combined["announcement_url"].astype(str)
         )
-        combined["_announcement_key"] = ids.where(ids.ne(""), fallback)
+        combined["_announcement_key"] = (
+            combined["source"].astype(str) + "|" + ids.where(ids.ne(""), fallback)
+        )
         combined = combined.drop_duplicates(
             subset=["bond_code", "_announcement_key"],
             keep="last",
@@ -451,13 +675,18 @@ def run(universe_path: Path = UNIVERSE_PATH, guard_path: Path = GUARD_PATH,
             ["bond_code", "announcement_date"], ascending=[True, False]
         )
     guard = build_guard(universe, combined, verified_at=fetched_at, as_of=today)
+    common_start = max(
+        dt.date.fromisoformat(state["coverage_start"]) for state in source_states.values()
+    )
     next_coverage = {
-        "coverage_start": continuous_start.isoformat(),
+        "coverage_start": common_start.isoformat(),
         "covered_through": today.isoformat(),
         "checked_at": fetched_at,
         "query_version": QUERY_VERSION,
         "complete": True,
-        "row_count": int(row_count),
+        "required_sources": list(configured_fetchers),
+        "sources": source_states,
+        "row_count": int(sum(state["row_count"] for state in source_states.values())),
     }
 
     # Coverage is the commit marker: never advance it until both CSV artifacts
@@ -465,13 +694,18 @@ def run(universe_path: Path = UNIVERSE_PATH, guard_path: Path = GUARD_PATH,
     _atomic_csv(combined.reindex(columns=ANNOUNCEMENT_COLUMNS), cache_path)
     _atomic_csv(guard, guard_path)
     _atomic_json(next_coverage, coverage_path)
+    source_summary = ", ".join(
+        f"{SOURCE_LABELS[source]} {state['row_count']}条/{state['normalised_count']}条命中"
+        for source, state in source_states.items()
+    )
     print(f"[redemption] 风险券 {len(guard)} 只，官方核验 "
-          f"{int(guard['verification_state'].eq('OFFICIAL').sum()) if len(guard) else 0} 只：{guard_path}")
+          f"{int(guard['verification_state'].eq('OFFICIAL').sum()) if len(guard) else 0} 只；"
+          f"{source_summary}：{guard_path}")
     return guard
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="强赎风险发现、巨潮官方核验与执行守门缓存")
+    parser = argparse.ArgumentParser(description="强赎风险发现、三官方源核验与执行守门缓存")
     parser.parse_args()
     run()
 

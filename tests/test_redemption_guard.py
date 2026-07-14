@@ -9,7 +9,8 @@ from pathlib import Path
 import pandas as pd
 
 from src.data.fetch_redemption_announcements import (
-    QUERY_VERSION, build_guard, classify_title, run,
+    CNINFO_QUERY_VERSION, QUERY_VERSION, SOURCE_QUERY_VERSIONS, build_guard,
+    classify_title, run, _disambiguate_cached_companions,
 )
 from src.data.fetch_cb_list import _validate_jsl_snapshot
 from src.paper_trading.redemption_guard import (
@@ -138,6 +139,16 @@ class TestGuardPolicy(unittest.TestCase):
                 "query_version": QUERY_VERSION,
                 "complete": True,
                 "row_count": 0,
+                "sources": {
+                    source: {
+                        "coverage_start": "2026-01-01",
+                        "covered_through": today.isoformat(),
+                        "checked_at": "2026-07-13T09:35:00",
+                        "query_version": version,
+                        "complete": True,
+                    }
+                    for source, version in SOURCE_QUERY_VERSIONS.items()
+                },
             }), encoding="utf-8")
             loaded = load_guard(
                 guard_path, require_fresh=True, as_of=today,
@@ -148,13 +159,22 @@ class TestGuardPolicy(unittest.TestCase):
             stale = json.loads(coverage_path.read_text(encoding="utf-8"))
             stale["covered_through"] = "2026-07-12"
             coverage_path.write_text(json.dumps(stale), encoding="utf-8")
-            with self.assertRaisesRegex(RuntimeError, "巨潮"):
+            with self.assertRaisesRegex(RuntimeError, "官方源"):
                 load_guard(
                     guard_path, require_fresh=True, as_of=today,
                     coverage_path=coverage_path, universe_path=universe_path,
                 )
 
             stale["covered_through"] = today.isoformat()
+            stale["sources"]["SSE"]["covered_through"] = "2026-07-12"
+            coverage_path.write_text(json.dumps(stale), encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "上交所"):
+                load_guard(
+                    guard_path, require_fresh=True, as_of=today,
+                    coverage_path=coverage_path, universe_path=universe_path,
+                )
+
+            stale["sources"]["SSE"]["covered_through"] = today.isoformat()
             coverage_path.write_text(json.dumps(stale), encoding="utf-8")
             pd.DataFrame([{"snapshot_date": "2026-07-12"}]).to_csv(
                 universe_path, index=False,
@@ -230,6 +250,60 @@ class TestFetchWorkflow(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             _validate_jsl_snapshot(collapsed, previous_count=318)
 
+    def test_legacy_ambiguous_companion_cache_is_narrowed_by_named_notice(self):
+        frame = pd.DataFrame([
+            {
+                "source": "SZSE", "stock_code": "000703", "bond_code": "127022",
+                "source_announcement_id": "doc-1",
+                "announcement_date": "2026-03-03", "official_status": "OFFICIAL_REDEEM",
+                "match_state": "MATCHED", "match_method": "BOND_NAME", "match_detail": "",
+            },
+            {
+                "source": "SZSE", "stock_code": "000703", "bond_code": "127022",
+                "source_announcement_id": "doc-2",
+                "announcement_date": "2026-03-03", "official_status": "OFFICIAL_REDEEM",
+                "match_state": "AMBIGUOUS", "match_method": "ISSUER_AMBIGUOUS",
+                "match_detail": "候选转债:127022,127067",
+            },
+            {
+                "source": "SZSE", "stock_code": "000703", "bond_code": "127067",
+                "source_announcement_id": "doc-2",
+                "announcement_date": "2026-03-03", "official_status": "OFFICIAL_REDEEM",
+                "match_state": "AMBIGUOUS", "match_method": "ISSUER_AMBIGUOUS",
+                "match_detail": "候选转债:127022,127067",
+            },
+        ])
+        cleaned = _disambiguate_cached_companions(frame)
+        self.assertEqual(set(cleaned["bond_code"]), {"127022"})
+        companion = cleaned.iloc[1]
+        self.assertEqual(companion["match_state"], "MATCHED")
+        self.assertEqual(companion["match_method"], "SAME_DAY_EXPLICIT")
+
+    def test_legacy_sse_name_collision_is_narrowed_by_official_url_issuer(self):
+        url = "https://static.sse.com.cn/disclosure/600061_20260702_K4VY.pdf"
+        frame = pd.DataFrame([
+            {
+                "source": "SSE", "source_announcement_id": "doc-1",
+                "stock_code": "600061", "bond_code": "110073",
+                "announcement_url": url, "announcement_date": "2026-07-02",
+                "official_status": "OFFICIAL_MATURITY_REDEMPTION",
+                "match_state": "AMBIGUOUS", "match_method": "BOND_NAME",
+                "match_detail": "候选转债:110013,110073",
+            },
+            {
+                "source": "SSE", "source_announcement_id": "doc-1",
+                "stock_code": "600886", "bond_code": "110013",
+                "announcement_url": url, "announcement_date": "2026-07-02",
+                "official_status": "OFFICIAL_MATURITY_REDEMPTION",
+                "match_state": "AMBIGUOUS", "match_method": "BOND_NAME",
+                "match_detail": "候选转债:110013,110073",
+            },
+        ])
+        cleaned = _disambiguate_cached_companions(frame)
+        self.assertEqual(list(cleaned["bond_code"]), ["110073"])
+        self.assertEqual(cleaned.iloc[0]["match_state"], "MATCHED")
+        self.assertEqual(cleaned.iloc[0]["match_method"], "SOURCE_URL_ISSUER")
+
     def test_healthy_jsl_snapshot_passes_coverage_guard(self):
         healthy = pd.DataFrame({
             "bond_code": [f"11{i:04d}" for i in range(300)],
@@ -301,7 +375,7 @@ class TestFetchWorkflow(unittest.TestCase):
     def test_market_failure_does_not_advance_coverage(self):
         initial = {
             "coverage_start": "2026-01-01", "covered_through": "2026-07-10",
-            "checked_at": "2026-07-10T20:00:00", "query_version": QUERY_VERSION,
+            "checked_at": "2026-07-10T20:00:00", "query_version": CNINFO_QUERY_VERSION,
             "complete": True, "row_count": 4,
         }
 
@@ -328,7 +402,7 @@ class TestFetchWorkflow(unittest.TestCase):
     def test_weekend_overlap_uses_three_calendar_days(self):
         initial = {
             "coverage_start": "2026-01-01", "covered_through": "2026-07-10",
-            "checked_at": "2026-07-10T20:00:00", "query_version": QUERY_VERSION,
+            "checked_at": "2026-07-10T20:00:00", "query_version": CNINFO_QUERY_VERSION,
             "complete": True, "row_count": 2,
         }
         calls = []
@@ -389,6 +463,65 @@ class TestFetchWorkflow(unittest.TestCase):
         self.assertTrue(ambiguous_guard["verification_state"].eq("AMBIGUOUS").all())
         self.assertTrue(ambiguous_guard["reason"].str.contains("歧义").all())
         self.assertTrue(ambiguous_cache["match_state"].eq("AMBIGUOUS").all())
+
+    def test_named_same_day_notice_disambiguates_generic_companion_files(self):
+        raw = pd.DataFrame([
+            {
+                "代码": "603733", "简称": "仙鹤股份",
+                "公告标题": "关于提前赎回鹤21转债的公告",
+                "公告时间": "2026-07-12", "公告链接": "https://example.test/main",
+            },
+            {
+                "代码": "603733", "简称": "仙鹤股份",
+                "公告标题": "关于提前赎回可转换公司债券的法律意见书",
+                "公告时间": "2026-07-12", "公告链接": "https://example.test/legal",
+            },
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            universe = root / "universe.csv"
+            self._write_universe(universe, [
+                self._row(redeem_status=""),
+                self._row(bond_code="113699", bond_name="仙鹤转2", redeem_status=""),
+            ])
+            guard = run(
+                universe, root / "guard.csv", root / "cache.csv",
+                today=dt.date(2026, 7, 13), market_fetcher=lambda *_: raw,
+                coverage_path=root / "coverage.json",
+            )
+            cache = pd.read_csv(root / "cache.csv", dtype=str).fillna("")
+
+        self.assertEqual(set(guard["bond_code"]), {"113632"})
+        self.assertEqual(set(cache["bond_code"]), {"113632"})
+        legal = cache[cache["announcement_url"].eq("https://example.test/legal")]
+        self.assertEqual(legal.iloc[0]["match_method"], "SAME_DAY_EXPLICIT")
+        self.assertEqual(legal.iloc[0]["match_state"], "MATCHED")
+
+    def test_duplicate_bond_name_is_narrowed_by_issuer_code(self):
+        raw = pd.DataFrame([{
+            "代码": "600061", "简称": "国投资本",
+            "公告标题": "国投资本关于国投转债到期兑付暨摘牌的公告",
+            "公告时间": "2026-07-12", "公告链接": "https://example.test/600061",
+        }])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            universe = root / "universe.csv"
+            self._write_universe(universe, [
+                self._row(bond_code="110073", bond_name="国投转债", stock_code="600061",
+                          stock_name="国投资本", redeem_status=""),
+                self._row(bond_code="110013", bond_name="国投转债", stock_code="600886",
+                          stock_name="国投电力", redeem_status=""),
+            ])
+            guard = run(
+                universe, root / "guard.csv", root / "cache.csv",
+                today=dt.date(2026, 7, 13), market_fetcher=lambda *_: raw,
+                coverage_path=root / "coverage.json",
+            )
+            cache = pd.read_csv(root / "cache.csv", dtype=str).fillna("")
+
+        self.assertEqual(set(guard["bond_code"]), {"110073"})
+        self.assertEqual(set(cache["bond_code"]), {"110073"})
+        self.assertEqual(cache.iloc[0]["match_state"], "MATCHED")
 
     def test_official_fetch_writes_guard_and_cache(self):
         raw = pd.DataFrame([{
