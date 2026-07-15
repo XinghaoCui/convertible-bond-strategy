@@ -53,6 +53,7 @@ class TestAssembleHtml(unittest.TestCase):
         )
         self.assertIn("可转债策略", html)
         self.assertIn("净值", html)
+        self.assertIn("单券追踪止损实验", html)
         self.assertIn("模拟盘", html)
         self.assertIn("2026-06-24", html)
         self.assertNotIn("策略风险收益对比", html)
@@ -116,6 +117,7 @@ class TestBacktestSharedEligibility(unittest.TestCase):
             patch("src.backtest.metrics.compute_metrics", return_value={}),
             patch.object(dashboard, "_collect_rp_three", return_value=None) as collect_rp,
             patch.object(dashboard, "_collect_dl_dv_blend", return_value=None) as collect_dldv,
+            patch.object(dashboard, "_collect_stoploss_comparison", return_value=None),
         ):
             dashboard.collect_backtest()
 
@@ -157,6 +159,106 @@ class TestNavFigure(unittest.TestCase):
         fig = dashboard._nav_figure(nav, benchmark=None, dldv_nav=dldv)
         self.assertEqual(len(fig.data), 2)
         self.assertEqual(fig.data[1].name, "双低深度价值组合")
+
+
+class TestWeeklyPaperDisplay(unittest.TestCase):
+    def test_daily_nav_is_sampled_to_one_point_per_week(self):
+        idx = pd.bdate_range("2026-06-01", periods=10)
+        nav = pd.Series(range(1, 11), index=idx, dtype=float)
+        weekly = dashboard._weekly_display_series(nav)
+        self.assertEqual(list(weekly.index), [pd.Timestamp("2026-06-05"),
+                                              pd.Timestamp("2026-06-12")])
+        self.assertEqual(list(weekly.values), [5.0, 10.0])
+
+    def test_paper_figures_and_section_name_the_weekly_scope(self):
+        idx = pd.bdate_range("2026-06-01", periods=10)
+        nav = pd.Series(range(1, 11), index=idx, dtype=float)
+        actual = dashboard._actual_paper_nav_figure({"baseline_buffer": nav})
+        legacy = dashboard._paper_nav_figure({"baseline_buffer": nav})
+        self.assertEqual(len(actual.data[0].x), 2)
+        self.assertEqual(len(legacy.data[0].x), 2)
+        self.assertIn("周度", actual.layout.title.text)
+        self.assertIn("周度", legacy.layout.title.text)
+        html = dashboard._paper_section_html({
+            "signal_date": "2026-06-12",
+            "actual_nav": {"baseline_buffer": nav},
+        })
+        self.assertIn("底层每日盯市记账", html)
+        self.assertIn("只按周度展示", html)
+
+
+class TestStoplossComparison(unittest.TestCase):
+    @staticmethod
+    def _comparison():
+        idx = pd.date_range("2024-01-01", periods=4, freq="D")
+        metrics = {"cagr_pct": 10.0, "max_drawdown_pct": -5.0,
+                   "sharpe": 1.0, "annual_turnover_pct": 800.0}
+        return {"variants": [
+            {"key": "baseline", "label": "主策略（同口径无止损）", "stop_loss_pct": None,
+             "nav": pd.Series([1.0, 1.01, 1.02, 1.03], index=idx), "metrics": metrics,
+             "stop_triggers": 0, "stop_executions": 0},
+            {"key": "stop_8", "label": "8%追踪止损", "stop_loss_pct": 0.08,
+             "nav": pd.Series([1.0, 1.0, 1.01, 1.02], index=idx), "metrics": metrics,
+             "stop_triggers": 8, "stop_executions": 7},
+            {"key": "stop_10", "label": "10%追踪止损", "stop_loss_pct": 0.10,
+             "nav": pd.Series([1.0, 1.0, 1.02, 1.01], index=idx), "metrics": metrics,
+             "stop_triggers": 5, "stop_executions": 4},
+            {"key": "stop_15", "label": "15%追踪止损", "stop_loss_pct": 0.15,
+             "nav": pd.Series([1.0, 1.01, 1.01, 1.02], index=idx), "metrics": metrics,
+             "stop_triggers": 2, "stop_executions": 2},
+        ]}
+
+    def test_figure_contains_baseline_and_all_three_stop_levels(self):
+        fig = dashboard._stoploss_nav_figure(self._comparison())
+        self.assertEqual(len(fig.data), 4)
+        self.assertEqual(
+            [trace.name for trace in fig.data],
+            ["主策略（同口径无止损）", "8%追踪止损", "10%追踪止损", "15%追踪止损"],
+        )
+
+    def test_section_is_separate_and_marks_variants_as_research_only(self):
+        html = dashboard._stoploss_section_html(self._comparison())
+        self.assertIn("主策略（同口径无止损）", html)
+        self.assertIn("8%追踪止损", html)
+        self.assertIn("10%追踪止损", html)
+        self.assertIn("15%追踪止损", html)
+        self.assertIn("未纳入当前主策略或纸面账户", html)
+        self.assertIn("高水位以买入日开盘价初始化", html)
+        self.assertIn("可能与上方沿用历史简化执行口径", html)
+
+    def test_collector_runs_four_variants_with_identical_execution_inputs(self):
+        idx = pd.date_range("2024-01-01", periods=3, freq="D")
+        wide = pd.DataFrame({"110001": [100.0, 99.0, 98.0]}, index=idx)
+        eligible = pd.DataFrame(True, index=idx, columns=wide.columns)
+        result = SimpleNamespace(
+            nav=pd.Series([1.0, 1.01, 1.02], index=idx),
+            turnover=pd.Series([0.0, 0.1, 0.0], index=idx),
+            risk_log=[],
+        )
+        with (
+            patch("src.backtest.realistic.execution_wides",
+                  return_value=(wide, wide, wide)),
+            patch("src.backtest.runner.run_cb_backtest", return_value=result) as run_bt,
+            patch("src.backtest.metrics.compute_metrics", return_value={}),
+        ):
+            comparison = dashboard._collect_stoploss_comparison(
+                wide, wide, wide, eligible, benchmark=None,
+            )
+
+        self.assertIsNotNone(comparison)
+        self.assertEqual(len(comparison["variants"]), 4)
+        self.assertEqual(
+            [call.kwargs["stop_loss_pct"] for call in run_bt.call_args_list],
+            [None, 0.08, 0.10, 0.15],
+        )
+        self.assertTrue(all(call.kwargs["eligible_wide"] is eligible
+                            for call in run_bt.call_args_list))
+        self.assertTrue(all(call.kwargs["limit_up_wide"] is wide
+                            for call in run_bt.call_args_list))
+        self.assertTrue(all(call.kwargs["limit_down_wide"] is wide
+                            for call in run_bt.call_args_list))
+        self.assertTrue(all(call.kwargs["rules"] is not None
+                            for call in run_bt.call_args_list))
 
 
 class TestBacktestSectionScope(unittest.TestCase):

@@ -9,6 +9,7 @@
 
 数据流：
     回测净值/回撤/分年   实时调 runner.run_cb_backtest（baseline / RP_three / dl_dv_blend）
+    止损实验             同口径实时重跑无止损 / 8% / 10% / 15% 单券追踪止损
     模拟盘持仓           读 data/paper/<信号日>/<策略>/orders.csv
 """
 from __future__ import annotations
@@ -111,6 +112,9 @@ def collect_backtest() -> dict | None:
     if dldv is not None:
         out["dl_dv_blend_nav"] = dldv["nav"]
         out["dl_dv_blend_metrics"] = dldv["metrics"]
+    stoploss = _collect_stoploss_comparison(raw, open_w, close_w, eligible, bench)
+    if stoploss is not None:
+        out["stoploss_comparison"] = stoploss
     return out
 
 
@@ -164,6 +168,49 @@ def _collect_dl_dv_blend(score, open_w, close_w,
         )
         return {"nav": result.nav, "metrics": compute_metrics(result.nav, result.turnover)}
     except Exception:  # noqa: BLE001 - 防御组合失败不应拖垮主策略展示
+        return None
+
+
+def _collect_stoploss_comparison(raw, open_w, close_w, eligible_wide,
+                                 benchmark: pd.Series | None = None) -> dict | None:
+    """同一执行口径重跑无止损与三档追踪止损；失败只降级独立图。"""
+    try:
+        from src.backtest.metrics import compute_metrics
+        from src.backtest.realistic import execution_wides
+        from src.backtest.run_stoploss import BASE, STOP_LEVELS, STOPLOSS_RULES
+        from src.backtest.runner import run_cb_backtest
+
+        _, limit_up, limit_down = execution_wides(open_w, close_w)
+        specs = [("baseline", "主策略（同口径无止损）", None)]
+        specs.extend(
+            (f"stop_{int(level * 100)}", f"{int(level * 100)}%追踪止损", level)
+            for level in STOP_LEVELS
+        )
+        variants = []
+        for key, label, stop_pct in specs:
+            result = run_cb_backtest(
+                raw, open_w, close_w, eligible_wide=eligible_wide,
+                stop_loss_pct=stop_pct, rules=STOPLOSS_RULES,
+                limit_up_wide=limit_up, limit_down_wide=limit_down,
+                **BASE,
+            )
+            events = result.risk_log
+            variants.append({
+                "key": key,
+                "label": label,
+                "stop_loss_pct": stop_pct,
+                "nav": result.nav,
+                "metrics": compute_metrics(result.nav, result.turnover, benchmark),
+                "stop_triggers": sum(
+                    event.get("event") == "stop_loss_triggered" for event in events
+                ),
+                "stop_executions": sum(
+                    event.get("event") == "stop_loss_executed" for event in events
+                ),
+            })
+        return {"variants": variants}
+    except Exception as exc:  # noqa: BLE001 - 止损研究失败不拖垮正式策略与纸面账户
+        print(f"[dashboard] 止损实验生成失败，独立图降级为占位：{exc!r}")
         return None
 
 
@@ -407,6 +454,38 @@ def _year_figure(by_year_pct: dict, rp_by_year: dict | None = None,
     return fig
 
 
+def _stoploss_nav_figure(comparison: dict) -> go.Figure:
+    """无止损与8%/10%/15%追踪止损的独立净值对照图。"""
+    colors = {
+        "baseline": "#111827",
+        "stop_8": "#dc2626",
+        "stop_10": "#d97706",
+        "stop_15": "#2563eb",
+    }
+    fig = go.Figure()
+    for variant in comparison.get("variants") or []:
+        nav = variant.get("nav")
+        if not isinstance(nav, pd.Series) or nav.empty:
+            continue
+        base = nav / nav.iloc[0]
+        key = str(variant.get("key", ""))
+        fig.add_trace(go.Scatter(
+            x=base.index,
+            y=base.values,
+            name=str(variant.get("label", key)),
+            mode="lines",
+            line={"color": colors.get(key, "#6b7280"),
+                  "width": 3 if key == "baseline" else 2},
+        ))
+    fig.update_layout(
+        title="主策略单券追踪止损同口径对照（起点=1.0）",
+        xaxis_title="日期",
+        yaxis_title="净值",
+        hovermode="x unified",
+    )
+    return fig
+
+
 def _scatter_figure(variants: list) -> go.Figure:
     fig = go.Figure(go.Scatter(
         x=[v["mdd"] for v in variants],
@@ -437,26 +516,42 @@ def _holdings_figure(strat: str, held: pd.DataFrame) -> go.Figure:
 
 
 def _paper_nav_figure(nav_by_strat: dict) -> go.Figure:
-    """旧目标权重口径的纸面盯市净值曲线。"""
+    """旧目标权重口径的周度纸面盯市净值曲线。"""
     fig = go.Figure()
     for strat, nav in nav_by_strat.items():
-        base = nav / nav.iloc[0]
+        weekly = _weekly_display_series(nav)
+        if weekly.empty:
+            continue
+        base = weekly / weekly.iloc[0]
         fig.add_trace(go.Scatter(x=base.index, y=base.values,
                                  name=_strategy_label(strat), mode="lines"))
-    fig.update_layout(title="旧目标权重净值（估算值，不代表实际成交）",
+    fig.update_layout(title="旧目标权重周度净值（估算值，不代表实际成交）",
                       xaxis_title="日期", yaxis_title="净值（起点=1.0）",
                       hovermode="x unified")
     return fig
 
 
+def _weekly_display_series(series: pd.Series) -> pd.Series:
+    """展示层每个自然周只保留最后一个可用点；底层日频账本保持不变。"""
+    if not isinstance(series, pd.Series) or series.empty:
+        return pd.Series(dtype=float)
+    clean = series.copy()
+    clean.index = pd.DatetimeIndex(pd.to_datetime(clean.index))
+    clean = clean[~clean.index.duplicated(keep="last")].sort_index()
+    return clean.groupby(clean.index.to_period("W")).tail(1)
+
+
 def _actual_paper_nav_figure(nav_by_strat: dict) -> go.Figure:
-    """基于实际张数、现金、费用和受约束成交的可执行账户净值。"""
+    """基于实际张数、现金、费用和受约束成交的可执行账户周度净值。"""
     fig = go.Figure()
     for strat, nav in nav_by_strat.items():
-        base = nav / nav.iloc[0]
+        weekly = _weekly_display_series(nav)
+        if weekly.empty:
+            continue
+        base = weekly / weekly.iloc[0]
         fig.add_trace(go.Scatter(x=base.index, y=base.values, name=_strategy_label(strat),
                                  mode="lines+markers"))
-    fig.update_layout(title="可执行纸面账户净值（迁移后实际账本）",
+    fig.update_layout(title="可执行纸面账户周度净值（迁移后实际账本）",
                       xaxis_title="日期", yaxis_title="净值（起点=1.0）",
                       hovermode="x unified")
     return fig
@@ -482,15 +577,15 @@ def _actual_holdings_figure(strat: str, held: pd.DataFrame) -> go.Figure:
 
 
 def _period_pnl_figure(periods_by_strat: dict) -> go.Figure:
-    """分持仓区间组合收益柱状图。"""
+    """按相邻周度信号日划分的持仓区间组合收益柱状图。"""
     fig = go.Figure()
     for strat, periods in periods_by_strat.items():
         labels = [f'{p["start"]}→{p["end"]}' for p in periods]
         vals = [p["portfolio_return_pct"] for p in periods]
         fig.add_trace(go.Bar(name=_strategy_label(strat), x=labels, y=vals,
                              hovertemplate="%{x}<br>%{y:.2f}%<extra></extra>"))
-    fig.update_layout(title="持仓区间盈亏（纸面盯市）",
-                      xaxis_title="持仓区间", yaxis_title="收益率 %",
+    fig.update_layout(title="周度持仓区间盈亏（纸面盯市）",
+                      xaxis_title="周度信号区间", yaxis_title="收益率 %",
                       barmode="group")
     return fig
 
@@ -546,6 +641,35 @@ def _backtest_section_html(backtest: dict | None) -> str:
     return cards + "\n".join(divs)
 
 
+def _stoploss_section_html(comparison: dict | None) -> str:
+    if not comparison or not comparison.get("variants"):
+        return _placeholder("止损实验数据不可用；正式三策略回测与纸面账户不受影响")
+    rows = []
+    for variant in comparison["variants"]:
+        metrics = variant.get("metrics") or {}
+        label = html.escape(str(variant.get("label", "")))
+        execution = ""
+        if variant.get("stop_loss_pct") is not None:
+            execution = (f' ｜ 触发 {variant.get("stop_triggers", 0)} 次'
+                         f' ｜ 执行 {variant.get("stop_executions", 0)} 次')
+        rows.append(
+            f'<strong>{label}</strong>：年化收益率 {metrics.get("cagr_pct")}% ｜ '
+            f'最大回撤 {metrics.get("max_drawdown_pct")}% ｜ 夏普 {metrics.get("sharpe")} ｜ '
+            f'年化换手率 {metrics.get("annual_turnover_pct")}%{execution}'
+        )
+    note = (
+        '<div class="meta">独立研究实验：四条曲线共用双低主策略、到期与正股质量过滤、'
+        '周度调仓、2倍缓冲区、下一交易日开盘、显式单边10个基点费用和日线涨跌停近似；'
+        '唯一变化是止损阈值。高水位以买入日开盘价初始化，此后随有效收盘价上移；'
+        '收盘触发后在下一交易日开盘卖出，并持有现金到下一次正常周度调仓。'
+        '本图的无止损基准也应用日线涨跌停阻断，因此可能与上方沿用历史简化执行口径的'
+        '正式主曲线略有差异。'
+        '8%、10%和15%止损均未纳入当前主策略或纸面账户。</div>'
+    )
+    summary = '<div class="cards">' + '<br>'.join(rows) + '</div>'
+    return note + summary + _fig_div(_stoploss_nav_figure(comparison))
+
+
 def _optimization_section_html(optimization: list | None) -> str:
     if not optimization:
         return _placeholder("优化对比数据不可用（reports 下无 *_optimizations_*.json）")
@@ -571,7 +695,8 @@ def _paper_section_html(paper: dict | None) -> str:
         return _placeholder("模拟盘数据不可用（data/paper 下无信号产物）")
     paper = _dashboard_paper_only(paper)
     parts = [f'<div class="cards">最新信号日：{paper.get("signal_date", "?")} ｜ '
-             '优先展示可执行账户；旧权重净值仅保留为迁移前审计参照</div>']
+             '优先展示可执行账户；底层每日盯市记账，净值图和持仓区间只按周度展示；'
+             '旧权重净值仅保留为迁移前审计参照</div>']
 
     alerts = paper.get("redemption_alerts")
     if isinstance(alerts, pd.DataFrame) and not alerts.empty:
@@ -651,7 +776,7 @@ def _paper_section_html(paper: dict | None) -> str:
 
     nav_by_strat = paper.get("nav", {})
     if nav_by_strat:
-        parts.append('<div class="meta">以下为旧目标权重连续盯市估算，不代表整手、现金约束或真实成交。</div>')
+        parts.append('<div class="meta">以下为旧目标权重连续盯市估算的周度采样，不代表整手、现金约束或真实成交。</div>')
         parts.append(_fig_div(_paper_nav_figure(nav_by_strat)))
     periods_by_strat = paper.get("periods", {})
     if periods_by_strat:
@@ -688,6 +813,8 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
 {freshness_html}
 <h2>研究回测：净值、回撤与分年收益</h2>
 {backtest}
+<h2>单券追踪止损实验：无止损与8% / 10% / 15%</h2>
+{stoploss}
 <h2>模拟盘：持仓与纸面盈亏</h2>
 {paper}
 </body>
@@ -704,6 +831,9 @@ def assemble_html(backtest: dict | None, optimization: list | None,
         today=today,
         freshness_html=freshness_html,
         backtest=_backtest_section_html(backtest),
+        stoploss=_stoploss_section_html(
+            backtest.get("stoploss_comparison") if backtest else None
+        ),
         optimization=_optimization_section_html(optimization),
         paper=_paper_section_html(paper),
     )

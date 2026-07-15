@@ -65,6 +65,17 @@ def _signal_dates() -> list[str]:
     return days
 
 
+def _weekly_signal_dates(signal_dates: list[str], trade_dates=None) -> list[str]:
+    """按纸面下单同一份交易日历只保留周度信号日，剔除历史日频目录。"""
+    if not signal_dates:
+        return []
+    from src.paper_trading.generate_signals import _is_weekly_signal_day, _load_trade_dates
+
+    calendar = _load_trade_dates() if trade_dates is None else trade_dates
+    return [day for day in signal_dates
+            if _is_weekly_signal_day(pd.Timestamp(day), calendar)]
+
+
 def _orders_weights(signal_date: str, strategy: str) -> dict:
     """读某信号日某策略的目标权重 {bond_code: target_weight}。无则空 dict。"""
     path = _PAPER_DIR / signal_date / strategy / "orders.csv"
@@ -99,10 +110,11 @@ def holding_period_pnl(strategy: str) -> list:
     all_dates = _signal_dates()
     if not _PANEL_PATH.exists():
         return []
-    dates = [d for d in all_dates if _orders_weights(d, strategy)]
+    panel = pd.read_csv(_PANEL_PATH, dtype={"bond_code": str}, parse_dates=["date"])
+    dates = [d for d in _weekly_signal_dates(all_dates)
+             if _orders_weights(d, strategy)]
     if len(dates) < 2:
         return []
-    panel = pd.read_csv(_PANEL_PATH, dtype={"bond_code": str}, parse_dates=["date"])
     out = []
     for start, end in zip(dates[:-1], dates[1:]):
         weights = _orders_weights(start, strategy)
@@ -184,7 +196,7 @@ def paper_nav(strategy: str) -> dict | None:
         return None
 
     day_weights = {}
-    for d in dates:
+    for d in _weekly_signal_dates(dates):
         weights = _orders_weights(d, strategy)
         if weights and pd.Timestamp(d) in score.index:
             day_weights[d] = weights

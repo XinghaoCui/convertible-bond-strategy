@@ -48,6 +48,21 @@ class TestHoldingPeriodReturn(unittest.TestCase):
         self.assertEqual(skipped, 1)
 
 
+class TestWeeklySignalDates(unittest.TestCase):
+    def test_keeps_only_each_weeks_last_available_trading_day(self):
+        signal_calendar = pd.to_datetime([
+            "2026-06-01", "2026-06-02", "2026-06-03", "2026-06-04", "2026-06-05",
+            "2026-06-08", "2026-06-09", "2026-06-10", "2026-06-11",
+        ])
+        # 06-12 假设休市；未来日历里的 06-15 证明 06-11 是该缩短周最后交易日。
+        trade_calendar = signal_calendar.append(pd.DatetimeIndex(["2026-06-15"]))
+        signal_dates = [day.strftime("%Y-%m-%d") for day in signal_calendar]
+        self.assertEqual(
+            pnl._weekly_signal_dates(signal_dates, trade_calendar),
+            ["2026-06-05", "2026-06-11"],
+        )
+
+
 class TestSignalWeightsToTargetWide(unittest.TestCase):
     """口径 B 的权重铺表：信号日权重要落到引擎会真正读取的周调仓日上。
 
