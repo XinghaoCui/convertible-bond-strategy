@@ -4,9 +4,10 @@
 所以这里算的是"对纸面目标权重的盯市估算"，不是真实账户盈亏。展示层须标注
 'paper mark-to-market, not real fills'。
 
-两个口径：
+三个口径：
     holding_period_pnl  口径 A：相邻信号日区间的持仓收益（买入持有，区间内不再平衡）
     paper_nav           口径 B：把纸面权重喂统一回测引擎，连续逐日盯市出净值曲线
+    executable_nav_history  迁移前纸面信号按整手、现金、费用和成交约束重建
 """
 from __future__ import annotations
 
@@ -20,6 +21,8 @@ from src.config import DATA_DIR
 _PANEL_PATH = DATA_DIR / "daily" / "double_low_panel.csv"
 _PAPER_DIR = DATA_DIR / "paper"
 _FIRST_PAPER_DATE = "2026-06-03"
+_EXECUTABLE_DISPLAY_START = "2026-06-15"
+_EXECUTABLE_CAPITAL = 100_000.0
 
 
 # ---------------------------------------------------------------------------
@@ -76,6 +79,25 @@ def _weekly_signal_dates(signal_dates: list[str], trade_dates=None) -> list[str]
             if _is_weekly_signal_day(pd.Timestamp(day), calendar)]
 
 
+def _last_recorded_signal_each_week(signal_dates: list[str]) -> list[str]:
+    """每个 W-FRI 自然周保留最后一份真实留存信号。
+
+    纸面盘早期不是每天都自动运行。例如 2026-06-24 是当周唯一、也是当时实际
+    冻结下来的信号；事后用完整交易日历要求它必须恰好落在周末，会把这段真实
+    留痕删掉。另一方面 2026-07-06 至 07-10 曾有日频补跑，同一周只能采用最后
+    一份 07-10 信号。先按策略过滤有订单的日期，再调用本函数，即可同时满足这
+    两种情况。
+    """
+    if not signal_dates:
+        return []
+    frame = pd.DataFrame({"date": pd.to_datetime(signal_dates, errors="coerce")}).dropna()
+    if frame.empty:
+        return []
+    frame["week"] = frame["date"].dt.to_period("W-FRI")
+    chosen = frame.sort_values("date").groupby("week", sort=True)["date"].last()
+    return [day.date().isoformat() for day in chosen]
+
+
 def _orders_weights(signal_date: str, strategy: str) -> dict:
     """读某信号日某策略的目标权重 {bond_code: target_weight}。无则空 dict。"""
     path = _PAPER_DIR / signal_date / strategy / "orders.csv"
@@ -111,8 +133,8 @@ def holding_period_pnl(strategy: str) -> list:
     if not _PANEL_PATH.exists():
         return []
     panel = pd.read_csv(_PANEL_PATH, dtype={"bond_code": str}, parse_dates=["date"])
-    dates = [d for d in _weekly_signal_dates(all_dates)
-             if _orders_weights(d, strategy)]
+    strategy_dates = [d for d in all_dates if _orders_weights(d, strategy)]
+    dates = _last_recorded_signal_each_week(strategy_dates)
     if len(dates) < 2:
         return []
     out = []
@@ -138,6 +160,89 @@ def holding_period_pnl(strategy: str) -> list:
             "worst_contributors": contribs[-5:][::-1],
         })
     return out
+
+
+# ---------------------------------------------------------------------------
+# 迁移前可执行口径重建：只用于补足现实账户建账前的展示历史
+# ---------------------------------------------------------------------------
+
+def _signal_weights_to_daily_target_wide(day_weights: dict, index: pd.Index,
+                                         columns: pd.Index) -> pd.DataFrame:
+    """把真实留存信号原样放在信号日；引擎在下一交易日开盘执行。
+
+    新信号行用 0 打底，代表目标名单外的旧持仓需要卖出；其它日期保持 NaN，
+    代表没有新指令。配合 ``freq='D'`` 时，引擎每天检查，但只会在有显式目标的
+    信号日建立待执行目标，因此不会把周频策略退化成日频选券。
+    """
+    out = pd.DataFrame(index=index, columns=columns, dtype=float)
+    for day in sorted(day_weights):
+        ts = pd.Timestamp(day)
+        if ts not in out.index:
+            continue
+        row = pd.Series(0.0, index=columns)
+        for code, weight in day_weights[day].items():
+            code = str(code)
+            if code in row.index:
+                row[code] = float(weight)
+        out.loc[ts] = row
+    return out
+
+
+def executable_nav_history(strategies, display_start: str = _EXECUTABLE_DISPLAY_START) -> dict:
+    """按现实规则重建迁移前纸面账户净值，返回 ``strategy -> nav``。
+
+    这不是券商成交回报，也不会改写 ``*_realistic.csv``。它只使用当时已经冻结的
+    ``orders.csv`` 名单，并走统一引擎模拟 10 万元、10 张整手、卖出优先、现金
+    约束、2.6bp 显式费用、12bp 单边不利滑点、上一交易日成交量 1% 容量、普通
+    涨跌停和未成交重试。仪表盘仅把迁移日前的这一段标为“规则重建”，迁移日后
+    继续使用现实账户实际账本。
+    """
+    all_dates = _signal_dates()
+    if not all_dates:
+        return {}
+    try:
+        from src.backtest.loader import aligned_wides
+        from src.backtest.realistic import execution_wides
+        from src.backtest.runner import run_cb_backtest
+        from src.backtest.trading_rules import CBTradingRules
+        from src.strategy.signals import make_score
+
+        score, open_wide, close_wide = aligned_wides()
+        raw = make_score("raw").reindex(index=score.index, columns=score.columns)
+        volume, limit_up, limit_down = execution_wides(open_wide, close_wide)
+    except (FileNotFoundError, ImportError, ValueError):
+        return {}
+
+    rules = CBTradingRules(slippage_bps=12.0, min_lot=10, volume_cap_pct=0.01)
+    output = {}
+    for strategy in strategies:
+        strategy_dates = [day for day in all_dates if _orders_weights(day, strategy)]
+        weekly_dates = _last_recorded_signal_each_week(strategy_dates)
+        day_weights = {day: _orders_weights(day, strategy) for day in weekly_dates}
+        day_weights = {day: weights for day, weights in day_weights.items() if weights}
+        if not day_weights:
+            continue
+        target = _signal_weights_to_daily_target_wide(
+            day_weights, score.index, score.columns,
+        )
+        if not target.notna().any().any():
+            continue
+        try:
+            result = run_cb_backtest(
+                raw, open_wide, close_wide,
+                n_hold=20, freq="D", target_weight_wide=target,
+                rules=rules, volume_wide=volume,
+                limit_up_wide=limit_up, limit_down_wide=limit_down,
+                initial_capital=_EXECUTABLE_CAPITAL, freeze_targets=True,
+                retry_unfilled_days=2, start=min(day_weights),
+            )
+        except (ValueError, KeyError):
+            continue
+        nav = result.nav.dropna()
+        nav = nav[nav.index >= pd.Timestamp(display_start)]
+        if not nav.empty:
+            output[strategy] = nav
+    return output
 
 
 # ---------------------------------------------------------------------------

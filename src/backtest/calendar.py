@@ -7,10 +7,13 @@ import pandas as pd
 def rebalance_dates(calendar: pd.DatetimeIndex, freq: str) -> list[pd.Timestamp]:
     """生成调仓信号日（在该交易日收盘打分，下一交易日开盘成交）。
 
-    freq='W' 取每个自然周的最后一个交易日，'M' 取每个自然月的最后一个交易日。
+    freq='D' 取每个交易日，'W' 取每个自然周的最后一个交易日，
+    'M' 取每个自然月的最后一个交易日。
     """
     cal = pd.DatetimeIndex(sorted(pd.DatetimeIndex(calendar).unique()))
     s = pd.Series(cal, index=cal)
+    if freq.upper().startswith("D"):
+        return list(cal)
     if freq.upper().startswith("W"):
         key = s.index.to_period("W")
     elif freq.upper().startswith("M"):

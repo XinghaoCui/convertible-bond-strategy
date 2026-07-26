@@ -60,6 +60,7 @@ def build_opportunity_rows(
     features: Mapping[str, pd.DataFrame] | None = None,
     n_hold: int = 20,
     buffer_mult: float = 2.0,
+    missing_exit_policy: str = "drop",
 ) -> pd.DataFrame:
     """Build one row per eligible candidate and complete weekly window.
 
@@ -71,12 +72,18 @@ def build_opportunity_rows(
     - holdings more than ten trading days beyond their final close are removed,
       matching the engine's legacy terminal heuristic.
 
-    ``forward_return`` is hindsight and may be NaN when the exit open is absent.
+    ``forward_return`` is hindsight.  The default keeps it missing when the
+    scheduled exit open is absent.  ``missing_exit_policy='prior_close_mark'``
+    instead values the bond at its last valid close strictly before the exit
+    date.  That mirrors a stuck account's mark rather than inventing a fill;
+    ``exit_price_source`` keeps the proxy explicit for sensitivity checks.
     """
     if n_hold <= 0:
         raise ValueError("n_hold must be positive")
     if buffer_mult < 1.0:
         raise ValueError("buffer_mult must be at least 1")
+    if missing_exit_policy not in {"drop", "prior_close_mark"}:
+        raise ValueError("missing_exit_policy must be 'drop' or 'prior_close_mark'")
     if windows.empty:
         return _empty_rows(features)
 
@@ -87,6 +94,7 @@ def build_opportunity_rows(
     opens.columns = opens.columns.astype(str)
     closes = close_wide.reindex(index=score.index, columns=columns).copy()
     closes.columns = closes.columns.astype(str)
+    prior_close_marks = closes.ffill().shift(1)
     eligible = None
     if eligible_wide is not None:
         eligible = eligible_wide.reindex(index=score.index, columns=columns)
@@ -146,6 +154,9 @@ def build_opportunity_rows(
         if not ranked:
             continue
         exit_open = pd.to_numeric(opens.loc[exit_day], errors="coerce")
+        prior_close_mark = pd.to_numeric(
+            prior_close_marks.loc[exit_day], errors="coerce",
+        )
         frame = pd.DataFrame({
             "signal_date": signal,
             "entry_date": entry,
@@ -163,13 +174,25 @@ def build_opportunity_rows(
         frame["stuck_holdings_count"] = len(stuck)
         frame["entry_open"] = frame["bond_code"].map(entry_open)
         frame["exit_open"] = frame["bond_code"].map(exit_open)
-        valid_exit = frame["exit_open"].gt(0) & np.isfinite(frame["exit_open"])
+        valid_open = frame["exit_open"].gt(0) & np.isfinite(frame["exit_open"])
+        frame["exit_label_price"] = frame["exit_open"]
+        frame["exit_price_source"] = np.where(valid_open, "open", "missing")
+        if missing_exit_policy == "prior_close_mark":
+            fallback = frame["bond_code"].map(prior_close_mark)
+            valid_fallback = fallback.gt(0) & np.isfinite(fallback) & ~valid_open
+            frame.loc[valid_fallback, "exit_label_price"] = fallback[valid_fallback]
+            frame.loc[valid_fallback, "exit_price_source"] = "prior_close_mark"
+        valid_label = (
+            frame["exit_label_price"].gt(0)
+            & np.isfinite(frame["exit_label_price"])
+        )
         frame["forward_return"] = np.where(
-            valid_exit,
-            frame["exit_open"] / frame["entry_open"] - 1.0,
+            valid_label,
+            frame["exit_label_price"] / frame["entry_open"] - 1.0,
             np.nan,
         )
-        frame["label_complete"] = valid_exit
+        frame["label_complete"] = valid_label
+        frame["label_is_proxy"] = frame["exit_price_source"].eq("prior_close_mark")
         for name, wide in feature_wides.items():
             values = pd.to_numeric(wide.loc[signal], errors="coerce")
             frame[name] = frame["bond_code"].map(values)
@@ -384,8 +407,9 @@ def _empty_rows(features: Mapping[str, pd.DataFrame] | None) -> pd.DataFrame:
     columns = [
         "signal_date", "entry_date", "exit_date", "bond_code", "score", "rank",
         "rank_pct", "selected", "strict_topn", "buffer_only", "retained", "new_entry",
-        "stuck_holdings_count", "entry_open", "exit_open", "forward_return",
-        "label_complete", "realized_rank", "return_pct_rank", "realized_topn",
+        "stuck_holdings_count", "entry_open", "exit_open", "exit_label_price",
+        "exit_price_source", "forward_return", "label_complete", "label_is_proxy",
+        "realized_rank", "return_pct_rank", "realized_topn",
         "missed_winner", "held_loser",
     ] + list((features or {}).keys())
     return pd.DataFrame(columns=columns)

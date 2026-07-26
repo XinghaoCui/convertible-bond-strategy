@@ -74,6 +74,39 @@ class RecentAttributionTest(unittest.TestCase):
         self.assertFalse(bool(row["label_complete"]))
         self.assertTrue(np.isnan(row["forward_return"]))
 
+    def test_missing_exit_open_can_use_disclosed_prior_close_mark(self):
+        calendar = pd.bdate_range("2025-01-06", "2025-01-31")
+        cols = list("ABCDE")
+        score = pd.DataFrame(1.0, index=calendar, columns=cols)
+        opens = pd.DataFrame(100.0, index=calendar, columns=cols)
+        closes = opens.copy()
+        opens.loc["2025-01-20", "E"] = np.nan
+        closes.loc["2025-01-17", "E"] = 80.0
+        windows = complete_signal_windows(calendar)
+
+        rows = build_opportunity_rows(
+            score, opens, closes, None, windows,
+            n_hold=2, buffer_mult=1.0,
+            missing_exit_policy="prior_close_mark",
+        )
+        row = rows[(rows["signal_date"].eq(pd.Timestamp("2025-01-10")))
+                   & rows["bond_code"].eq("E")].iloc[0]
+
+        self.assertTrue(bool(row["label_complete"]))
+        self.assertTrue(bool(row["label_is_proxy"]))
+        self.assertEqual(row["exit_price_source"], "prior_close_mark")
+        self.assertAlmostEqual(float(row["forward_return"]), -0.20)
+
+    def test_rejects_unknown_missing_exit_policy(self):
+        calendar = pd.bdate_range("2025-01-06", "2025-01-31")
+        wide = pd.DataFrame(100.0, index=calendar, columns=["A"])
+        windows = complete_signal_windows(calendar)
+        with self.assertRaises(ValueError):
+            build_opportunity_rows(
+                wide, wide, wide, None, windows,
+                missing_exit_policy="invent_fill",
+            )
+
     def test_factor_quintiles_equal_weight_weeks(self):
         rows = pd.DataFrame({
             "signal_date": ([pd.Timestamp("2025-01-03")] * 5

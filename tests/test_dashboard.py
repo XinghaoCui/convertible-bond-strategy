@@ -174,17 +174,43 @@ class TestWeeklyPaperDisplay(unittest.TestCase):
         idx = pd.bdate_range("2026-06-01", periods=10)
         nav = pd.Series(range(1, 11), index=idx, dtype=float)
         actual = dashboard._actual_paper_nav_figure({"baseline_buffer": nav})
-        legacy = dashboard._paper_nav_figure({"baseline_buffer": nav})
         self.assertEqual(len(actual.data[0].x), 2)
-        self.assertEqual(len(legacy.data[0].x), 2)
         self.assertIn("周度", actual.layout.title.text)
-        self.assertIn("周度", legacy.layout.title.text)
         html = dashboard._paper_section_html({
             "signal_date": "2026-06-12",
             "actual_nav": {"baseline_buffer": nav},
         })
         self.assertIn("底层每日盯市记账", html)
         self.assertIn("只按周度展示", html)
+        self.assertNotIn("旧目标权重周度净值", html)
+
+    def test_pre_migration_reconstruction_is_chained_to_actual_ledger(self):
+        reconstructed_idx = pd.to_datetime([
+            "2026-06-15", "2026-06-18", "2026-06-26", "2026-07-03", "2026-07-09",
+        ])
+        actual_idx = pd.to_datetime(["2026-07-09", "2026-07-10", "2026-07-15"])
+        reconstructed = pd.Series([1.0, 1.01, 1.02, 1.03, 1.04], index=reconstructed_idx)
+        actual = pd.Series([100000.0, 101000.0, 102000.0], index=actual_idx)
+        combined, sources, migration = dashboard._stitched_weekly_nav(actual, reconstructed)
+        self.assertEqual(combined.index.min(), pd.Timestamp("2026-06-18"))
+        self.assertAlmostEqual(combined.iloc[0], 1.0)
+        self.assertAlmostEqual(
+            combined.loc[pd.Timestamp("2026-07-15")], (1.04 / 1.01) * 1.02,
+        )
+        self.assertEqual(migration, pd.Timestamp("2026-07-09"))
+        self.assertIn("迁移前规则重建", sources)
+        self.assertIn("迁移后实际账本", sources)
+        self.assertFalse(combined.index.to_period("W").duplicated().any())
+
+    def test_paper_section_discloses_reconstruction_and_removes_legacy_chart(self):
+        idx = pd.to_datetime(["2026-06-18", "2026-06-26", "2026-07-03"])
+        html = dashboard._paper_section_html({
+            "signal_date": "2026-07-10",
+            "reconstructed_nav": {"baseline_buffer": pd.Series([1.0, 1.01, 1.02], index=idx)},
+        })
+        self.assertIn("6月15日至7月8日", html)
+        self.assertIn("不是历史券商成交回报", html)
+        self.assertNotIn("旧目标权重周度净值", html)
 
 
 class TestStoplossComparison(unittest.TestCase):
@@ -315,6 +341,10 @@ class TestDashboardStrategyScope(unittest.TestCase):
                 retired: pd.Series([1.0, 0.99], index=idx),
             },
             "periods": {keep: [], retired: []},
+            "reconstructed_nav": {
+                keep: pd.Series([1.0, 1.01], index=idx),
+                retired: pd.Series([1.0, 0.99], index=idx),
+            },
             "actual_accounts": {
                 keep: {"nav": 100000.0, "cash": 1000.0, "cash_pct": 1.0},
                 retired: {"nav": 99000.0, "cash": 2000.0, "cash_pct": 2.0},
@@ -337,7 +367,7 @@ class TestDashboardStrategyScope(unittest.TestCase):
         }
 
         filtered = dashboard._dashboard_paper_only(paper)
-        for key in ("holdings", "nav", "periods", "actual_accounts",
+        for key in ("holdings", "nav", "periods", "reconstructed_nav", "actual_accounts",
                     "actual_holdings", "actual_nav"):
             self.assertIn(keep, filtered[key])
             self.assertNotIn(retired, filtered[key])

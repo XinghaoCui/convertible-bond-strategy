@@ -10,6 +10,7 @@ import unittest
 import pandas as pd
 
 from src.paper_trading import pnl
+from src.backtest.calendar import rebalance_dates
 
 
 class TestHoldingPeriodReturn(unittest.TestCase):
@@ -62,6 +63,22 @@ class TestWeeklySignalDates(unittest.TestCase):
             ["2026-06-05", "2026-06-11"],
         )
 
+    def test_recorded_weekly_history_keeps_last_snapshot_in_each_week(self):
+        # 06-24 虽不是周末，却是该周唯一真实留存快照，不能事后删除；
+        # 07-06~07-10 同周多次补跑则只采用最后的 07-10。
+        signal_dates = [
+            "2026-06-24", "2026-07-03", "2026-07-06",
+            "2026-07-07", "2026-07-08", "2026-07-09", "2026-07-10",
+        ]
+        self.assertEqual(
+            pnl._last_recorded_signal_each_week(signal_dates),
+            ["2026-06-24", "2026-07-03", "2026-07-10"],
+        )
+
+    def test_daily_rebalance_calendar_supports_explicit_signal_replay(self):
+        calendar = pd.bdate_range("2026-06-22", periods=5)
+        self.assertEqual(rebalance_dates(calendar, "D"), list(calendar))
+
 
 class TestSignalWeightsToTargetWide(unittest.TestCase):
     """口径 B 的权重铺表：信号日权重要落到引擎会真正读取的周调仓日上。
@@ -95,6 +112,15 @@ class TestSignalWeightsToTargetWide(unittest.TestCase):
         self.assertAlmostEqual(wide.loc[pd.Timestamp("2026-06-12"), "B"], 1.0)
         # 新信号行用显式 0 打底：A=0 是"卖出 A"的明确指令，不是 NaN（无指令）
         self.assertAlmostEqual(wide.loc[pd.Timestamp("2026-06-12"), "A"], 0.0)
+
+    def test_executable_replay_keeps_original_signal_date(self):
+        index = pd.bdate_range("2026-06-22", periods=8)
+        wide = pnl._signal_weights_to_daily_target_wide(
+            {"2026-06-24": {"A": 0.6}}, index, ["A", "B"],
+        )
+        self.assertAlmostEqual(wide.loc[pd.Timestamp("2026-06-24"), "A"], 0.6)
+        self.assertAlmostEqual(wide.loc[pd.Timestamp("2026-06-24"), "B"], 0.0)
+        self.assertTrue(wide.loc[pd.Timestamp("2026-06-25")].isna().all())
 
 
 class TestHoldingPeriodPnl(unittest.TestCase):

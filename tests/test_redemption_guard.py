@@ -45,14 +45,17 @@ class TestGuardPolicy(unittest.TestCase):
             "announcement_url": "https://example.test/cninfo", "official_status": "OFFICIAL_REDEEM",
             "fetched_at": "2026-07-11T09:00:00",
         }])
+        self.as_of = pd.Timestamp("2026-07-11")
 
     def test_risky_status_blocks_even_without_official_record(self):
-        guard = build_guard(self.universe, self.official.iloc[0:0])
+        guard = build_guard(
+            self.universe, self.official.iloc[0:0], as_of=self.as_of,
+        )
         self.assertEqual(guard.iloc[0]["risk_action"], "EXIT_BLOCK_BUY")
         self.assertEqual(guard.iloc[0]["verification_state"], "UNVERIFIED")
 
     def test_live_guard_removes_target_and_current_day_eligibility(self):
-        guard = build_guard(self.universe, self.official)
+        guard = build_guard(self.universe, self.official, as_of=self.as_of)
         day = pd.Timestamp("2026-07-10")
         eligible = pd.DataFrame([[True, True]], index=[day], columns=["113632", "110001"])
         filtered = apply_to_eligibility(eligible, day, guard)
@@ -61,7 +64,7 @@ class TestGuardPolicy(unittest.TestCase):
         self.assertNotIn("113632", target.index)
 
     def test_enrich_carries_official_evidence(self):
-        guard = build_guard(self.universe, self.official)
+        guard = build_guard(self.universe, self.official, as_of=self.as_of)
         marked = enrich(pd.DataFrame([{"bond_code": "113632", "shares": 40}]), guard)
         self.assertEqual(marked.iloc[0]["official_status"], "OFFICIAL_REDEEM")
         self.assertEqual(marked.iloc[0]["announcement_url"], "https://example.test/cninfo")
@@ -72,7 +75,7 @@ class TestGuardPolicy(unittest.TestCase):
         official = self.official.copy()
         official["official_status"] = "OFFICIAL_NO_REDEEM"
         official["announcement_title"] = "关于不提前赎回鹤21转债的公告"
-        guard = build_guard(universe, official)
+        guard = build_guard(universe, official, as_of=self.as_of)
         self.assertEqual(guard.iloc[0]["risk_action"], "ALLOW_OFFICIAL_NO_REDEEM")
 
     def test_cached_no_redeem_never_unblocks_after_fetch_failure(self):
@@ -105,7 +108,7 @@ class TestGuardPolicy(unittest.TestCase):
             with self.subTest(official_status=official_status):
                 official = self.official.copy()
                 official["official_status"] = official_status
-                guard = build_guard(universe, official)
+                guard = build_guard(universe, official, as_of=self.as_of)
                 self.assertEqual(len(guard), 1)
                 self.assertEqual(guard.iloc[0]["risk_action"], "EXIT_BLOCK_BUY")
                 self.assertEqual(guard.iloc[0]["jsl_status"], "")
@@ -186,7 +189,7 @@ class TestGuardPolicy(unittest.TestCase):
                 )
 
     def test_new_alert_overrides_existing_signal_guard(self):
-        guard = build_guard(self.universe, self.official)
+        guard = build_guard(self.universe, self.official, as_of=self.as_of)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
             pd.DataFrame([{"bond_code": "113632", "target_weight": 0.05}]).to_csv(
@@ -196,7 +199,7 @@ class TestGuardPolicy(unittest.TestCase):
             self.assertTrue(_redemption_revision(guard).startswith("redeem_"))
 
     def test_unversioned_risk_reissue_is_migrated_once(self):
-        guard = build_guard(self.universe, self.official)
+        guard = build_guard(self.universe, self.official, as_of=self.as_of)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
             pd.DataFrame([{

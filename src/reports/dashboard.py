@@ -11,6 +11,7 @@
     回测净值/回撤/分年   实时调 runner.run_cb_backtest（baseline / RP_three / dl_dv_blend）
     止损实验             同口径实时重跑无止损 / 8% / 10% / 15% 单券追踪止损
     模拟盘持仓           读 data/paper/<信号日>/<策略>/orders.csv
+    可执行周度净值       迁移前冻结订单按现实规则重建 + 迁移后 *_realistic.csv 实际账本
 """
 from __future__ import annotations
 
@@ -32,6 +33,11 @@ _STRATEGY_LABELS = {
     "baseline_buffer": "双低主策略",
     "rp_three": "三腿风险平价组合",
     "dl_dv_blend": "双低深度价值组合",
+}
+_STRATEGY_COLORS = {
+    "baseline_buffer": "#2563eb",
+    "rp_three": "#0f766e",
+    "dl_dv_blend": "#b45309",
 }
 _ANNOUNCEMENT_SOURCE_LABELS = {"SSE": "上交所", "SZSE": "深交所", "CNINFO": "巨潮"}
 _ACTION_LABELS = {"BUY": "买入", "SELL": "卖出", "HOLD": "持有"}
@@ -290,9 +296,10 @@ def _freshness_line(f: dict | None) -> str:
 
 
 def collect_paper() -> dict:
-    """读最新信号日各策略的持仓权重，并附 P&L（口径 A 区间盈亏 + 口径 B 盯市净值）。
+    """读最新信号日持仓、周度区间盈亏和可执行账户净值。
 
-    无产物返回空 dict（不抛错）。P&L 用 src.paper_trading.pnl 的纯函数计算。
+    无产物返回空 dict（不抛错）。迁移前净值按可执行规则重建，迁移后读取
+    ``*_realistic.csv`` 实际账本；旧目标权重净值不再进入老板版仪表盘。
     """
     paper_dir = DATA_DIR / "paper"
     if not paper_dir.exists():
@@ -302,7 +309,8 @@ def collect_paper() -> dict:
         return {}
     latest = day_dirs[-1]
     signal_date = os.path.basename(latest)
-    out: dict = {"signal_date": signal_date, "holdings": {}, "nav": {}, "periods": {},
+    out: dict = {"signal_date": signal_date, "holdings": {}, "periods": {},
+                 "reconstructed_nav": {},
                  "actual_accounts": {}, "actual_holdings": {}, "actual_nav": {},
                  "actual_pending": pd.DataFrame(), "redemption_alerts": pd.DataFrame()}
     try:
@@ -325,12 +333,14 @@ def collect_paper() -> dict:
                     keep = [c for c in ["bond_code", "bond_name", "target_weight"] if c in held.columns]
                     out["holdings"][strat] = held[keep]
         if pnl is not None:
-            nav_res = pnl.paper_nav(strat)
-            if nav_res is not None:
-                out["nav"][strat] = nav_res["nav"]
             periods = pnl.holding_period_pnl(strat)
             if periods:
                 out["periods"][strat] = periods
+    if pnl is not None:
+        try:
+            out["reconstructed_nav"] = pnl.executable_nav_history(_PAPER_STRATEGIES)
+        except Exception as exc:  # noqa: BLE001 - 实际账本仍可独立展示
+            print(f"[dashboard] 迁移前可执行口径重建失败，仅展示实际账本：{exc!r}")
     try:
         from src.paper_trading import realistic_account
 
@@ -343,8 +353,8 @@ def collect_paper() -> dict:
             pending = pd.read_csv(pending_path, dtype=str).fillna("")
             active = pending.get("status", pd.Series(dtype=str)).isin(["PLANNED", "PARTIAL"])
             out["actual_pending"] = pending[active].copy()
-    except Exception as exc:  # noqa: BLE001 - legacy estimates remain visible
-        print(f"[dashboard] 现实纸面账户读取失败，保留旧估算：{exc!r}")
+    except Exception as exc:  # noqa: BLE001 - pre-migration reconstruction remains visible
+        print(f"[dashboard] 现实纸面账户读取失败，仅保留迁移前规则重建：{exc!r}")
 
     try:
         from src.paper_trading.redemption_guard import enrich, load_guard
@@ -364,10 +374,9 @@ def collect_paper() -> dict:
     except Exception as exc:  # noqa: BLE001 - holdings remain visible on degradation
         print(f"[dashboard] 强赎风险标记读取失败：{exc!r}")
 
-    # Actual account data is preferred. Legacy target-weight estimates remain as an
-    # explicitly labelled comparison and preserve the pre-migration audit history.
     out = _dashboard_paper_only(out)
-    useful = (out["actual_accounts"] or out["holdings"] or out["nav"] or out["periods"])
+    useful = (out["actual_accounts"] or out["holdings"]
+              or out["reconstructed_nav"] or out["periods"])
     return out if useful else {}
 
 
@@ -377,7 +386,8 @@ def _dashboard_paper_only(paper: dict | None) -> dict:
         return {}
     allowed = set(_PAPER_STRATEGIES)
     out = dict(paper)
-    for key in ("holdings", "nav", "periods", "actual_accounts", "actual_holdings", "actual_nav"):
+    for key in ("holdings", "nav", "periods", "reconstructed_nav", "actual_accounts",
+                "actual_holdings", "actual_nav"):
         values = out.get(key) or {}
         out[key] = {name: value for name, value in values.items() if name in allowed}
     for key in ("actual_pending", "redemption_alerts"):
@@ -515,22 +525,6 @@ def _holdings_figure(strat: str, held: pd.DataFrame) -> go.Figure:
     return fig
 
 
-def _paper_nav_figure(nav_by_strat: dict) -> go.Figure:
-    """旧目标权重口径的周度纸面盯市净值曲线。"""
-    fig = go.Figure()
-    for strat, nav in nav_by_strat.items():
-        weekly = _weekly_display_series(nav)
-        if weekly.empty:
-            continue
-        base = weekly / weekly.iloc[0]
-        fig.add_trace(go.Scatter(x=base.index, y=base.values,
-                                 name=_strategy_label(strat), mode="lines"))
-    fig.update_layout(title="旧目标权重周度净值（估算值，不代表实际成交）",
-                      xaxis_title="日期", yaxis_title="净值（起点=1.0）",
-                      hovermode="x unified")
-    return fig
-
-
 def _weekly_display_series(series: pd.Series) -> pd.Series:
     """展示层每个自然周只保留最后一个可用点；底层日频账本保持不变。"""
     if not isinstance(series, pd.Series) or series.empty:
@@ -541,18 +535,99 @@ def _weekly_display_series(series: pd.Series) -> pd.Series:
     return clean.groupby(clean.index.to_period("W")).tail(1)
 
 
-def _actual_paper_nav_figure(nav_by_strat: dict) -> go.Figure:
-    """基于实际张数、现金、费用和受约束成交的可执行账户周度净值。"""
+def _stitched_weekly_nav(actual: pd.Series | None,
+                         reconstructed: pd.Series | None) -> tuple[pd.Series, list[str], pd.Timestamp | None]:
+    """把迁移前规则重建与迁移后实际账本接成一条周度收益路径。
+
+    迁移日现实账户重新以 10 万元建账，因此不能直接拼绝对金额。本函数保留迁移前
+    重建的累计收益，再把实际账本从迁移日开始的相对收益接在其后；不会改写任一
+    底层序列。返回值同时携带每个展示点的来源，供悬停提示披露口径。
+    """
+    actual_clean = pd.Series(index=pd.DatetimeIndex([]), dtype=float)
+    if isinstance(actual, pd.Series) and not actual.empty:
+        actual_clean = actual.copy()
+        actual_clean.index = pd.DatetimeIndex(pd.to_datetime(actual_clean.index))
+        actual_clean = actual_clean[~actual_clean.index.duplicated(keep="last")].sort_index()
+    recon_clean = pd.Series(index=pd.DatetimeIndex([]), dtype=float)
+    if isinstance(reconstructed, pd.Series) and not reconstructed.empty:
+        recon_clean = reconstructed.copy()
+        recon_clean.index = pd.DatetimeIndex(pd.to_datetime(recon_clean.index))
+        recon_clean = recon_clean[~recon_clean.index.duplicated(keep="last")].sort_index()
+
+    migration = actual_clean.index.min() if not actual_clean.empty else None
+    pre = recon_clean[recon_clean.index < migration] if migration is not None else recon_clean
+    pre_weekly_raw = _weekly_display_series(pre)
+    if migration is not None and not pre_weekly_raw.empty:
+        # 迁移周只展示该周最后一个实际账本点；迁移日由竖线标注，不额外塞入
+        # 7/8 重建点或 7/9 日点，保证每条曲线每个自然周最多一个数据点。
+        pre_weekly_raw = pre_weekly_raw[
+            pre_weekly_raw.index.to_period("W") < migration.to_period("W")
+        ]
+    pieces: list[pd.Series] = []
+    sources: list[str] = []
+    bridge = 1.0
+    if not pre_weekly_raw.empty:
+        base = float(pre_weekly_raw.iloc[0])
+        if base > 0:
+            pre_weekly = pre_weekly_raw / base
+            pieces.append(pre_weekly)
+            sources.extend(["迁移前规则重建"] * len(pre_weekly))
+            anchor_rows = recon_clean[recon_clean.index <= migration] if migration is not None else recon_clean
+            if not anchor_rows.empty:
+                bridge = float(anchor_rows.iloc[-1]) / base
+
+    if not actual_clean.empty:
+        actual_base = float(actual_clean.iloc[0])
+        if actual_base > 0:
+            actual_weekly = _weekly_display_series(actual_clean / actual_base * bridge)
+            pieces.append(actual_weekly)
+            sources.extend(["迁移后实际账本"] * len(actual_weekly))
+
+    if not pieces:
+        return pd.Series(dtype=float), [], migration
+    combined = pd.concat(pieces)
+    keep = ~combined.index.duplicated(keep="last")
+    if not keep.all():
+        sources = [source for source, use in zip(sources, keep) if use]
+        combined = combined[keep]
+    return combined.sort_index(), sources, migration
+
+
+def _actual_paper_nav_figure(nav_by_strat: dict,
+                             reconstructed_by_strat: dict | None = None) -> go.Figure:
+    """6月15日起的可执行账户周度净值：迁移前重建，迁移后实际账本。"""
     fig = go.Figure()
-    for strat, nav in nav_by_strat.items():
-        weekly = _weekly_display_series(nav)
+    reconstructed_by_strat = reconstructed_by_strat or {}
+    migrations = []
+    strategies = [name for name in _PAPER_STRATEGIES
+                  if name in nav_by_strat or name in reconstructed_by_strat]
+    for strat in strategies:
+        weekly, sources, migration = _stitched_weekly_nav(
+            nav_by_strat.get(strat), reconstructed_by_strat.get(strat),
+        )
         if weekly.empty:
             continue
-        base = weekly / weekly.iloc[0]
-        fig.add_trace(go.Scatter(x=base.index, y=base.values, name=_strategy_label(strat),
-                                 mode="lines+markers"))
-    fig.update_layout(title="可执行纸面账户周度净值（迁移后实际账本）",
-                      xaxis_title="日期", yaxis_title="净值（起点=1.0）",
+        if migration is not None:
+            migrations.append(migration)
+        fig.add_trace(go.Scatter(
+            x=weekly.index, y=weekly.values, customdata=sources,
+            name=_strategy_label(strat), mode="lines+markers",
+            line={"color": _STRATEGY_COLORS.get(strat)},
+            hovertemplate=("%{x|%Y-%m-%d}<br>累计净值 %{y:.4f}"
+                           "<br>口径：%{customdata}<extra>%{fullData.name}</extra>"),
+        ))
+    if migrations:
+        migration = min(migrations)
+        # Plotly's add_vline annotation path tries to average timestamp values and
+        # fails with newer pandas. Keep the shape and annotation as separate calls.
+        fig.add_vline(x=migration, line_width=1, line_dash="dash", line_color="#64748b")
+        fig.add_annotation(
+            x=migration, y=1.0, xref="x", yref="paper", text="实际账本起点",
+            showarrow=False, xanchor="left", yanchor="bottom",
+            font={"color": "#64748b", "size": 11},
+        )
+    fig.update_layout(title="可执行纸面账户周度净值（6月15日起；迁移前按现实规则重建）",
+                      xaxis_title="日期", yaxis_title="累计净值（首个周度点=1.0）",
                       hovermode="x unified")
     return fig
 
@@ -696,7 +771,7 @@ def _paper_section_html(paper: dict | None) -> str:
     paper = _dashboard_paper_only(paper)
     parts = [f'<div class="cards">最新信号日：{paper.get("signal_date", "?")} ｜ '
              '优先展示可执行账户；底层每日盯市记账，净值图和持仓区间只按周度展示；'
-             '旧权重净值仅保留为迁移前审计参照</div>']
+             '6月15日至7月8日按当时冻结名单和现实成交规则重建，7月9日起使用实际账本</div>']
 
     alerts = paper.get("redemption_alerts")
     if isinstance(alerts, pd.DataFrame) and not alerts.empty:
@@ -769,15 +844,19 @@ def _paper_section_html(paper: dict | None) -> str:
             + "".join(rows) + "</tbody></table></div>"
         )
     actual_nav = paper.get("actual_nav", {})
-    if actual_nav:
-        parts.append(_fig_div(_actual_paper_nav_figure(actual_nav)))
+    reconstructed_nav = paper.get("reconstructed_nav", {})
+    if actual_nav or reconstructed_nav:
+        parts.append(
+            '<div class="meta"><strong>周度净值口径：</strong>'
+            '迁移前使用当时已冻结的纸面名单，按10万元、10张整手、卖出优先、现金约束、'
+            '2.6bp费用、12bp单边滑点、上一交易日成交量1%容量及涨跌停限制重建；'
+            '这不是历史券商成交回报。7月9日起改用真实张数、现金、费用和实际纸面成交账本；'
+            '为连续展示，只把迁移后的相对收益接在重建曲线之后。</div>'
+        )
+        parts.append(_fig_div(_actual_paper_nav_figure(actual_nav, reconstructed_nav)))
     for strat, held in paper.get("actual_holdings", {}).items():
         parts.append(_fig_div(_actual_holdings_figure(strat, held)))
 
-    nav_by_strat = paper.get("nav", {})
-    if nav_by_strat:
-        parts.append('<div class="meta">以下为旧目标权重连续盯市估算的周度采样，不代表整手、现金约束或真实成交。</div>')
-        parts.append(_fig_div(_paper_nav_figure(nav_by_strat)))
     periods_by_strat = paper.get("periods", {})
     if periods_by_strat:
         parts.append(_fig_div(_period_pnl_figure(periods_by_strat)))
