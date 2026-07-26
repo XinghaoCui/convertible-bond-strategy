@@ -107,6 +107,86 @@ class TestRealisticAccount(unittest.TestCase):
         )
         self.assertTrue(orders.iloc[0]["order_id"].endswith("_redeem_ab12cd34"))
 
+    def test_stage_orders_same_batch_is_idempotent(self):
+        self._write_state(cash=90_000.0, shares=100)
+        target = pd.Series({"110001": 0.4, "110002": 0.6})
+        prices = {"110001": 100.0, "110002": 125.0}
+
+        first = ra.stage_orders("s", "2026-07-08", target, prices)
+        second = ra.stage_orders("s", "2026-07-08", target, prices)
+        pending = ra._read(ra.PENDING_PATH, ra.PENDING_COLUMNS)
+
+        self.assertEqual(set(first["order_id"]), set(second["order_id"]))
+        self.assertEqual(len(pending), len(first))
+        self.assertFalse(pending["order_id"].duplicated().any())
+        self.assertTrue((pending["status"] == "PLANNED").all())
+
+    def test_stage_orders_changed_same_day_batch_gets_new_ids(self):
+        self._write_state(cash=90_000.0, shares=100)
+        first = ra.stage_orders(
+            "s", "2026-07-08", pd.Series({"110001": 0.4}),
+            {"110001": 100.0},
+        )
+        second = ra.stage_orders(
+            "s", "2026-07-08", pd.Series({"110001": 0.5}),
+            {"110001": 100.0},
+        )
+        pending = ra._read(ra.PENDING_PATH, ra.PENDING_COLUMNS)
+
+        self.assertTrue(set(first["order_id"]).isdisjoint(second["order_id"]))
+        self.assertFalse(pending["order_id"].duplicated().any())
+        self.assertEqual(list(pending["status"]), ["CANCELLED", "PLANNED"])
+
+    def test_stage_orders_partial_batch_collision_has_no_position_side_effect(self):
+        self._write_state(cash=90_000.0, shares=100)
+        target = pd.Series({"110001": 0.4, "110002": 0.6})
+        prices = {"110001": 100.0, "110002": 125.0}
+        ra.stage_orders("s", "2026-07-08", target, prices)
+
+        pending = ra._read(ra.PENDING_PATH, ra.PENDING_COLUMNS).iloc[:1]
+        ra._write(ra.PENDING_PATH, pending, ra.PENDING_COLUMNS)
+        positions = ra._read(ra.POSITIONS_PATH, ra.POSITION_COLUMNS)
+        positions.loc[:, "target_weight"] = 0.123
+        ra._write(ra.POSITIONS_PATH, positions, ra.POSITION_COLUMNS)
+
+        with self.assertRaisesRegex(RuntimeError, "仅部分命中"):
+            ra.stage_orders("s", "2026-07-08", target, prices)
+
+        unchanged = ra._read(ra.POSITIONS_PATH, ra.POSITION_COLUMNS)
+        self.assertAlmostEqual(float(unchanged.iloc[0]["target_weight"]), 0.123)
+
+    def test_duplicate_pending_id_repair_is_safe_and_deterministic(self):
+        self._write_state(cash=90_000.0, shares=100)
+        first = self._order("duplicate", "110001", "SELL", 10, target_weight=0.0)
+        second = self._order("duplicate", "110002", "BUY", 10, target_weight=0.1)
+        first.update({"status": "CANCELLED", "created_at": "2026-07-08T20:00:00"})
+        second.update({"status": "CANCELLED", "created_at": "2026-07-09T20:00:00"})
+        ra._write(ra.PENDING_PATH, pd.DataFrame([first, second]), ra.PENDING_COLUMNS)
+
+        result = ra.repair_duplicate_pending_order_ids()
+        pending = ra._read(ra.PENDING_PATH, ra.PENDING_COLUMNS)
+
+        self.assertEqual(result, {"duplicate_ids": 1, "renamed_rows": 1})
+        self.assertEqual(pending.iloc[0]["order_id"], "duplicate")
+        self.assertTrue(pending.iloc[1]["order_id"].startswith("duplicate_legacy_"))
+        self.assertFalse(pending["order_id"].duplicated().any())
+
+    def test_duplicate_pending_id_repair_refuses_filled_reference(self):
+        self._write_state(cash=90_000.0, shares=100)
+        rows = [
+            self._order("duplicate", "110001", "SELL", 10, target_weight=0.0),
+            self._order("duplicate", "110002", "BUY", 10, target_weight=0.1),
+        ]
+        ra._write(ra.PENDING_PATH, pd.DataFrame(rows), ra.PENDING_COLUMNS)
+        ra._write(
+            ra.FILLS_PATH,
+            pd.DataFrame([{"fill_id": "f1", "order_id": "duplicate"}]),
+            ra.FILL_COLUMNS,
+        )
+
+        with self.assertRaisesRegex(ValueError, "拒绝自动改号"):
+            ra.repair_duplicate_pending_order_ids()
+
     def test_missing_panel_price_still_stages_sell_from_last_account_price(self):
         self._write_state(cash=90_000.0, shares=100)
 

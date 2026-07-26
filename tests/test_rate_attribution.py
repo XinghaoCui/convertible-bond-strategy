@@ -11,9 +11,32 @@ from src.backtest.rate_attribution import (
     rate_regime_summary,
     rolling_exposures,
 )
+from src.backtest.run_rate_attribution import _raw_coverage_limit
 
 
 class RateAttributionTest(unittest.TestCase):
+    def test_raw_coverage_limit_reports_tied_endpoints_honestly(self):
+        label, limiting_end, note = _raw_coverage_limit({
+            "主策略": pd.Timestamp("2026-07-24"),
+            "中证转债": pd.Timestamp("2026-07-24"),
+            "沪深300": pd.Timestamp("2026-07-24"),
+        })
+
+        self.assertEqual(label, "主策略、中证转债、沪深300")
+        self.assertEqual(limiting_end, pd.Timestamp("2026-07-24"))
+        self.assertIn("3条原始序列共同截至2026-07-24", note)
+        self.assertNotIn("受最早原始序列", note)
+
+    def test_raw_coverage_limit_identifies_only_stale_series(self):
+        label, limiting_end, note = _raw_coverage_limit({
+            "主策略": pd.Timestamp("2026-07-24"),
+            "沪深300": pd.Timestamp("2026-07-15"),
+        })
+
+        self.assertEqual(label, "沪深300")
+        self.assertEqual(limiting_end, pd.Timestamp("2026-07-15"))
+        self.assertIn("最早原始序列“沪深300”", note)
+
     def test_weekly_frame_excludes_incomplete_current_week(self):
         dates = pd.bdate_range("2026-06-29", "2026-07-15")
         base = pd.Series(np.arange(len(dates), dtype=float) + 100.0, index=dates)

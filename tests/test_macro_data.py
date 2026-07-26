@@ -57,6 +57,33 @@ class MacroDataTest(unittest.TestCase):
             self.assertEqual(len(result), 3)
             self.assertTrue((Path(tmp) / macro.CSI300_CACHE).exists())
 
+    def test_csi300_loader_refreshes_cache_older_than_seven_days(self):
+        today = pd.Timestamp.today().normalize()
+        stale_date = today - pd.Timedelta(
+            days=macro.MARKET_DATA_MAX_AGE_DAYS + 1,
+        )
+        fresh_date = today - pd.Timedelta(days=1)
+        calls = []
+
+        def fake_fetcher(symbol):
+            calls.append(symbol)
+            return pd.DataFrame(
+                {"date": [stale_date, fresh_date], "close": [4000.0, 4100.0]}
+            )
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(macro, "DATA_DIR", Path(tmp)):
+            cache = Path(tmp) / macro.CSI300_CACHE
+            pd.DataFrame(
+                {"date": [stale_date], "close": [4000.0]}
+            ).to_csv(cache, index=False)
+
+            result = macro.load_csi300_index(fetcher=fake_fetcher)
+
+            self.assertEqual(calls, ["sh000300"])
+            self.assertEqual(result.index.max(), fresh_date)
+            cached = pd.read_csv(cache, parse_dates=["date"])
+            self.assertEqual(cached["date"].max(), fresh_date)
+
 
 if __name__ == "__main__":
     unittest.main()

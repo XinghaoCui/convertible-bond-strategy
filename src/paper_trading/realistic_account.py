@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import json
 import uuid
 from pathlib import Path
 
@@ -79,6 +80,76 @@ def _write(path: Path, frame: pd.DataFrame, columns: list[str]) -> None:
 
 def _floor_lot(value: float) -> int:
     return int(np.floor(max(float(value), 0.0) / LOT) * LOT)
+
+
+def _order_batch_revision(rows: list[dict], requested_revision: str = "") -> str:
+    """Create a stable instruction-set fingerprint for idempotent restaging."""
+    semantic_fields = [
+        "signal_date", "strategy", "bond_code", "action", "planned_price",
+        "current_shares", "target_shares", "target_weight", "planned_shares",
+        "order_kind",
+    ]
+    payload = [
+        {field: row.get(field) for field in semantic_fields}
+        for row in rows
+    ]
+    digest = hashlib.sha1(
+        json.dumps(
+            payload,
+            ensure_ascii=True,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()[:12]
+    parts = [f"batch_{digest}"]
+    if requested_revision:
+        parts.append(str(requested_revision))
+    return "_".join(parts)
+
+
+def repair_duplicate_pending_order_ids() -> dict:
+    """Repair duplicate pending IDs only when no fill ledger references them."""
+    pending = _read(PENDING_PATH, PENDING_COLUMNS)
+    if pending.empty:
+        return {"duplicate_ids": 0, "renamed_rows": 0}
+    order_ids = pending["order_id"].fillna("").astype(str)
+    duplicate_mask = order_ids.ne("") & order_ids.duplicated(keep=False)
+    duplicate_ids = set(order_ids[duplicate_mask])
+    if not duplicate_ids:
+        return {"duplicate_ids": 0, "renamed_rows": 0}
+
+    fills = _read(FILLS_PATH, FILL_COLUMNS)
+    referenced = set(fills["order_id"].fillna("").astype(str))
+    unsafe = sorted(duplicate_ids & referenced)
+    if unsafe:
+        raise ValueError(
+            "重复订单号已被成交表引用，拒绝自动改号："
+            + ", ".join(unsafe[:5])
+        )
+
+    used = set(order_ids)
+    renamed = 0
+    for order_id in sorted(duplicate_ids):
+        indices = pending.index[order_ids.eq(order_id)].tolist()
+        for ordinal, index in enumerate(indices[1:], start=2):
+            seed = "|".join([
+                order_id,
+                str(pending.at[index, "created_at"]),
+                str(pending.at[index, "updated_at"]),
+                str(index),
+                str(ordinal),
+            ])
+            suffix = hashlib.sha1(seed.encode("utf-8")).hexdigest()[:8]
+            replacement = f"{order_id}_legacy_{suffix}"
+            counter = 2
+            while replacement in used:
+                replacement = f"{order_id}_legacy_{suffix}_{counter}"
+                counter += 1
+            pending.at[index, "order_id"] = replacement
+            used.add(replacement)
+            renamed += 1
+    _write(PENDING_PATH, pending, PENDING_COLUMNS)
+    return {"duplicate_ids": len(duplicate_ids), "renamed_rows": renamed}
 
 
 def is_initialized() -> bool:
@@ -200,8 +271,7 @@ def stage_orders(strategy: str, signal_date: str, target: pd.Series,
         action = "BUY" if delta > 0 else "SELL"
         planned = abs(delta)
         rows.append({
-            "order_id": f"{signal_date}_{strategy}_{code}"
-                        f"{'_' + order_revision if order_revision else ''}",
+            "order_id": "",
             "signal_date": signal_date, "strategy": strategy, "bond_code": code,
             "bond_name": (name_map or {}).get(code, ""), "action": action,
             "planned_price": price, "current_shares": current_shares,
@@ -213,6 +283,12 @@ def stage_orders(strategy: str, signal_date: str, target: pd.Series,
             ),
             "last_reason": "", "created_at": now, "updated_at": now,
         })
+    if rows:
+        batch_revision = _order_batch_revision(rows, order_revision)
+        for row in rows:
+            row["order_id"] = (
+                f"{signal_date}_{strategy}_{row['bond_code']}_{batch_revision}"
+            )
     all_positions = _read(POSITIONS_PATH, POSITION_COLUMNS)
     strategy_mask = all_positions["strategy"].eq(strategy)
     all_positions.loc[strategy_mask, "target_weight"] = 0.0
@@ -220,9 +296,22 @@ def stage_orders(strategy: str, signal_date: str, target: pd.Series,
         mask = strategy_mask & all_positions["bond_code"].astype(str).eq(str(code))
         if mask.any():
             all_positions.loc[mask, "target_weight"] = float(weight)
-    _write(POSITIONS_PATH, all_positions, POSITION_COLUMNS)
 
     pending = _read(PENDING_PATH, PENDING_COLUMNS)
+    incoming_ids = {str(row["order_id"]) for row in rows}
+    existing_ids = set(pending["order_id"].fillna("").astype(str))
+    overlap = incoming_ids & existing_ids
+    if overlap:
+        if overlap != incoming_ids:
+            raise RuntimeError(
+                "现实订单批次仅部分命中既有订单号，账本可能损坏，拒绝追加"
+            )
+        _write(POSITIONS_PATH, all_positions, POSITION_COLUMNS)
+        latest = pending.drop_duplicates("order_id", keep="last").set_index("order_id")
+        existing_rows = latest.loc[[row["order_id"] for row in rows]].reset_index()
+        return existing_rows.reindex(columns=PENDING_COLUMNS)
+
+    _write(POSITIONS_PATH, all_positions, POSITION_COLUMNS)
     active = pending["status"].isin(["PLANNED", "PARTIAL"])
     pending.loc[active & pending["strategy"].eq(strategy), ["status", "last_reason"]] = [
         "CANCELLED", "superseded_by_new_signal",
@@ -722,6 +811,11 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--migrate", action="store_true")
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument(
+        "--repair-duplicate-pending-ids",
+        action="store_true",
+        help="仅在重复订单号未被成交表引用时，为历史重复行补唯一后缀",
+    )
     parser.add_argument("--apply-actions-as-of",
                         help="应用不晚于 YYYY-MM-DD 的显式公司行为")
     parser.add_argument("--snapshot-as-of",
@@ -731,6 +825,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.migrate:
         print(migrate_from_legacy(overwrite=args.overwrite))
+    if args.repair_duplicate_pending_ids:
+        print(repair_duplicate_pending_order_ids())
     if args.apply_actions_as_of:
         print(apply_corporate_actions(args.apply_actions_as_of))
     if args.snapshot_as_of:

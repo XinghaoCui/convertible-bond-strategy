@@ -19,6 +19,7 @@ CGB_CACHE = "cgb_10y_yield.csv"
 CSI300_CACHE = "benchmark_csi300_index.csv"
 CHINABOND_CURVE = "中债国债收益率曲线"
 CHUNK_DAYS = 330
+MARKET_DATA_MAX_AGE_DAYS = 7
 
 
 def _chunk_ranges(start: pd.Timestamp, end: pd.Timestamp) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
@@ -135,7 +136,10 @@ def load_csi300_index(
     """Load CSI 300 close levels, used only as an equity-market control."""
     cache_path = DATA_DIR / CSI300_CACHE
     cached = _read_series(cache_path, "close")
-    recent_floor = pd.Timestamp.today().normalize() - pd.Timedelta(days=30)
+    recent_floor = (
+        pd.Timestamp.today().normalize()
+        - pd.Timedelta(days=MARKET_DATA_MAX_AGE_DAYS)
+    )
     if cached is not None and not refresh and cached.index.max() >= recent_floor:
         return cached.rename("csi300_close")
 
@@ -152,7 +156,11 @@ def load_csi300_index(
             raise ValueError("CSI 300 response is empty or stale")
         _write_series(series, cache_path, "close")
         return series.rename("csi300_close")
-    except Exception:
+    except Exception as exc:
         if cached is not None:
+            print(
+                "[macro] 警告：沪深300刷新失败，退回缓存"
+                f"（最新 {cached.index.max().date()}）：{exc!r}"
+            )
             return cached.rename("csi300_close")
         raise

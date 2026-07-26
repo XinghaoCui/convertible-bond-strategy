@@ -60,6 +60,34 @@ VARIANT_LABELS = {
 }
 
 
+def _raw_coverage_limit(
+    raw_ends: dict[str, pd.Timestamp],
+) -> tuple[str, pd.Timestamp, str]:
+    if not raw_ends:
+        raise ValueError("raw_ends must not be empty")
+    normalised = {
+        name: pd.Timestamp(value).normalize()
+        for name, value in raw_ends.items()
+    }
+    limiting_end = min(normalised.values())
+    limiting_names = [
+        name for name, value in normalised.items()
+        if value == limiting_end
+    ]
+    limiting_label = "、".join(limiting_names)
+    if len(limiting_names) == len(normalised):
+        note = (
+            f"{len(normalised)}条原始序列共同截至{limiting_end.date()}，"
+            "并剔除未完整W-FRI自然周。"
+        )
+    else:
+        note = (
+            f"周频共同样本受最早原始序列“{limiting_label}”"
+            f"（{limiting_end.date()}）约束，并剔除未完整W-FRI自然周。"
+        )
+    return limiting_label, limiting_end, note
+
+
 def _period_slice(frame: pd.DataFrame, start, end) -> pd.DataFrame:
     out = frame
     if start is not None:
@@ -343,6 +371,11 @@ def _markdown_report(payload: dict, model_table: pd.DataFrame,
         "",
         f"> 运行日期：{payload['run_date']}。完整周样本为 {payload['coverage']['weekly_start']} 至 "
         f"{payload['coverage']['weekly_end']}，共 {payload['coverage']['weeks']} 周。",
+        f"> 原始序列截止：主策略 {payload['coverage']['strategy_raw_end']}，"
+        f"中证转债 {payload['coverage']['cb_index_raw_end']}，"
+        f"十年国债收益率 {payload['coverage']['yield_raw_end']}，"
+        f"沪深300 {payload['coverage']['equity_raw_end']}。"
+        f"{payload['coverage']['note']}",
         "",
         "## 结论先行",
         "",
@@ -528,6 +561,13 @@ def main() -> None:
     cgb_10y = load_cgb_10y_yield(start=formal_result.nav.index.min(), end=dt.date.today())
     csi300 = load_csi300_index()
     weekly = build_weekly_frame(formal_result.nav, cb_index, cgb_10y, csi300)
+    raw_ends = {
+        "主策略": pd.Timestamp(formal_result.nav.index.max()).normalize(),
+        "中证转债": pd.Timestamp(cb_index.index.max()).normalize(),
+        "十年国债收益率": pd.Timestamp(cgb_10y.index.max()).normalize(),
+        "沪深300": pd.Timestamp(csi300.index.max()).normalize(),
+    }
+    limiting_name, limiting_end, coverage_note = _raw_coverage_limit(raw_ends)
 
     models = {}
     active = {}
@@ -549,12 +589,18 @@ def main() -> None:
         "coverage": {
             "strategy_raw_start": str(formal_result.nav.index.min().date()),
             "strategy_raw_end": str(formal_result.nav.index.max().date()),
+            "cb_index_raw_start": str(cb_index.index.min().date()),
+            "cb_index_raw_end": str(cb_index.index.max().date()),
             "yield_raw_start": str(cgb_10y.index.min().date()),
             "yield_raw_end": str(cgb_10y.index.max().date()),
+            "equity_raw_start": str(csi300.index.min().date()),
+            "equity_raw_end": str(csi300.index.max().date()),
+            "limiting_raw_series": limiting_name,
+            "limiting_raw_end": str(limiting_end.date()),
             "weekly_start": str(weekly.index.min().date()),
             "weekly_end": str(weekly.index.max().date()),
             "weeks": int(len(weekly)),
-            "note": "当前未完成W-FRI自然周已剔除",
+            "note": coverage_note,
         },
         "sources": {
             "cgb_10y": {
