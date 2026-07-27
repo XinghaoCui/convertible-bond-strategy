@@ -29,6 +29,7 @@ def rolling_observed_zscore(
 ) -> pd.DataFrame:
     """Compute a trailing population ZScore on each instrument's observations."""
     _validate_window(window, min_periods)
+    _validate_frame(values, "values")
     out = pd.DataFrame(index=values.index, columns=values.columns, dtype=float)
     for column in values.columns:
         observed = pd.to_numeric(values[column], errors="coerce").dropna()
@@ -47,6 +48,8 @@ def parity_floor_ratio(
     bond_floor: pd.DataFrame,
 ) -> pd.DataFrame:
     """Return parity divided by bond floor, rejecting non-positive floors."""
+    _validate_frame(conversion_value, "conversion_value")
+    _validate_frame(bond_floor, "bond_floor")
     conversion_value, bond_floor = conversion_value.align(bond_floor, join="outer")
     parity = conversion_value.apply(pd.to_numeric, errors="coerce")
     floor = bond_floor.apply(pd.to_numeric, errors="coerce")
@@ -60,6 +63,13 @@ def build_literature_timeseries_signals(
     bond_floor: pd.DataFrame,
 ) -> dict[str, pd.DataFrame]:
     """Build the three pre-registered valuation-history scores."""
+    frames = {
+        "double_low": double_low,
+        "premium": premium,
+        "conversion_value": conversion_value,
+        "bond_floor": bond_floor,
+    }
+    _require_same_axes(frames)
     index, columns = double_low.index, double_low.columns
 
     def aligned(frame: pd.DataFrame) -> pd.DataFrame:
@@ -95,3 +105,21 @@ def _validate_window(window: int, min_periods: int) -> None:
         raise ValueError("window must be positive")
     if min_periods <= 0 or min_periods > window:
         raise ValueError("min_periods must be in [1, window]")
+
+
+def _validate_frame(frame: pd.DataFrame, name: str) -> None:
+    if frame.index.has_duplicates:
+        raise ValueError(f"{name} index must not contain duplicate dates")
+    if not frame.index.is_monotonic_increasing:
+        raise ValueError(f"{name} index must be sorted ascending")
+    if frame.columns.has_duplicates:
+        raise ValueError(f"{name} columns must be unique")
+
+
+def _require_same_axes(frames: dict[str, pd.DataFrame]) -> None:
+    first_name, first = next(iter(frames.items()))
+    _validate_frame(first, first_name)
+    for name, frame in frames.items():
+        _validate_frame(frame, name)
+        if not frame.index.equals(first.index) or not frame.columns.equals(first.columns):
+            raise ValueError(f"{name} axes must match {first_name}")

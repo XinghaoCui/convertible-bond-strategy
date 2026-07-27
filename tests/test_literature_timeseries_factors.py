@@ -82,6 +82,21 @@ class LiteratureTimeseriesFactorTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             rolling_observed_zscore(values, window=2, min_periods=3)
 
+    def test_unsorted_and_duplicate_dates_are_rejected(self):
+        unsorted = pd.DataFrame(
+            {"A": [1.0, 2.0]},
+            index=pd.to_datetime(["2025-01-02", "2025-01-01"]),
+        )
+        duplicate = pd.DataFrame(
+            {"A": [1.0, 2.0]},
+            index=pd.to_datetime(["2025-01-01", "2025-01-01"]),
+        )
+
+        with self.assertRaises(ValueError):
+            rolling_observed_zscore(unsorted, window=2, min_periods=2)
+        with self.assertRaises(ValueError):
+            rolling_observed_zscore(duplicate, window=2, min_periods=2)
+
 
 if __name__ == "__main__":
     unittest.main()

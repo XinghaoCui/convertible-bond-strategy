@@ -7,6 +7,7 @@ import pandas as pd
 
 from src.strategy.literature_ohlc_factors import (
     amplitude_gap_score,
+    build_literature_ohlc_signals,
     daily_amplitude,
     ideal_amplitude_score,
     stock_price_to_high_score,
@@ -45,7 +46,7 @@ class LiteratureOhlcFactorTest(unittest.TestCase):
 
     def test_ideal_amplitude_is_high_price_tail_minus_low_price_tail(self):
         idx = pd.date_range("2025-01-01", periods=4, freq="B")
-        close = pd.DataFrame({"A": [1.0, 2.0, 3.0, 4.0]}, index=idx)
+        close = pd.DataFrame({"A": [10.01, 10.05, 10.10, 10.15]}, index=idx)
         low = pd.DataFrame({"A": [10.0] * 4}, index=idx)
         high = pd.DataFrame({"A": [12.0, 11.0, 10.5, 10.2]}, index=idx)
 
@@ -59,6 +60,27 @@ class LiteratureOhlcFactorTest(unittest.TestCase):
         )
 
         self.assertAlmostEqual(float(score.iloc[-1, 0]), 0.02 - 0.20)
+
+    def test_amplitude_gap_uses_common_observed_dates(self):
+        idx = pd.date_range("2025-01-01", periods=4, freq="B")
+        cb_low = pd.DataFrame({"A": [100.0, np.nan, 100.0, 100.0]}, index=idx)
+        cb_high = pd.DataFrame({"A": [110.0, np.nan, 120.0, 130.0]}, index=idx)
+        stock_low = pd.DataFrame({"A": [10.0, 10.0, np.nan, 10.0]}, index=idx)
+        stock_high = pd.DataFrame({"A": [12.0, 14.0, np.nan, 15.0]}, index=idx)
+
+        score = amplitude_gap_score(
+            cb_high,
+            cb_low,
+            stock_high,
+            stock_low,
+            window=2,
+            min_periods=2,
+        )
+
+        # Common observations are day 1 (0.20 - 0.10) and day 4
+        # (0.50 - 0.30), so the trailing mean difference is 0.15.
+        self.assertAlmostEqual(float(score.iloc[-1, 0]), -0.15)
+        self.assertTrue(score.iloc[1:3, 0].isna().all())
 
     def test_price_to_high_prefers_nearer_high_and_guards_split_window(self):
         idx = pd.date_range("2025-01-01", periods=5, freq="B")
@@ -80,6 +102,74 @@ class LiteratureOhlcFactorTest(unittest.TestCase):
 
         self.assertLess(float(score.iloc[-1]["near"]), float(score.iloc[-1]["far"]))
         self.assertTrue(np.isnan(score.iloc[-1]["split"]))
+
+    def test_price_to_high_does_not_treat_suspension_gap_as_one_day_jump(self):
+        idx = pd.date_range("2025-01-01", periods=5, freq="B")
+        close = pd.DataFrame(
+            {"A": [10.0, np.nan, np.nan, 13.0, 13.2]},
+            index=idx,
+        )
+
+        score = stock_price_to_high_score(
+            close,
+            window=3,
+            min_periods=2,
+            max_abs_return=0.22,
+        )
+
+        self.assertAlmostEqual(float(score.iloc[-1, 0]), -1.0)
+
+    def test_ideal_amplitude_rejects_bad_close_and_flat_price_state(self):
+        idx = pd.date_range("2025-01-01", periods=4, freq="B")
+        low = pd.DataFrame({"A": [9.0] * 4, "B": [9.0] * 4}, index=idx)
+        high = pd.DataFrame({"A": [11.0] * 4, "B": [11.0] * 4}, index=idx)
+        close = pd.DataFrame(
+            {
+                "A": [10.0, 10.2, 12.0, 10.4],
+                "B": [10.0] * 4,
+            },
+            index=idx,
+        )
+
+        score = ideal_amplitude_score(
+            high,
+            low,
+            close,
+            window=4,
+            min_periods=4,
+        )
+
+        self.assertTrue(score.iloc[-1].isna().all())
+
+    def test_unsorted_or_duplicate_dates_are_rejected(self):
+        unsorted = pd.DataFrame(
+            {"A": [10.0, 11.0]},
+            index=pd.to_datetime(["2025-01-02", "2025-01-01"]),
+        )
+        duplicate = pd.DataFrame(
+            {"A": [10.0, 11.0]},
+            index=pd.to_datetime(["2025-01-01", "2025-01-01"]),
+        )
+
+        with self.assertRaises(ValueError):
+            stock_price_to_high_score(unsorted, window=2, min_periods=2)
+        with self.assertRaises(ValueError):
+            daily_amplitude(duplicate, duplicate)
+
+    def test_builder_requires_stock_data_already_mapped_to_bond_axes(self):
+        idx = pd.date_range("2025-01-01", periods=4, freq="B")
+        bond = pd.DataFrame({"110001": [10.0] * 4}, index=idx)
+        stock = pd.DataFrame({"000001": [10.0] * 4}, index=idx)
+
+        with self.assertRaisesRegex(ValueError, "map stock codes"):
+            build_literature_ohlc_signals(
+                bond,
+                bond,
+                bond,
+                stock,
+                stock,
+                stock,
+            )
 
     def test_future_rows_do_not_change_past_factor_values(self):
         idx = pd.date_range("2025-01-01", periods=5, freq="B")
