@@ -119,6 +119,7 @@ py -3.14 -B -m src.backtest.run_rate_attribution        # 十年期国债、转�
 py -3.14 -B -m src.backtest.run_low_premium_ablation    # 纯低溢价排序：统一过滤、近年表现、成本与公司行为预览
 py -3.14 -B -m src.backtest.run_hard_value_residual     # 冻结硬价值残差原型（结果已否决）
 py -3.14 -B -m src.backtest.run_recent_factor_mining    # 公开研究四因子：IC/分组/成本/Reality Check（全部否决）
+py -3.14 -B -m src.backtest.run_literature_factor_scan  # 研报六因子：同池基准、三档成本、4/8/13周校正
 py -3.14 -B -m src.backtest.run_external_alpha_scan     # 近年研报两线索：相对收益差与溢价放量本地复核
 py -3.14 -B -m src.backtest.run_stoploss              # 主策略单券止损实验
 py -3.14 -B -m src.backtest.run_corporate_action_audit # 公司行为事件感知预览，不替换正式主曲线
@@ -218,6 +219,24 @@ JSON 明确10/20/50bp均为单边成本，并用11个结果依赖文件生成实
 提供足够独立信息。两个候选通过3/11和4/11项闸门，均否决，不接仪表盘、主策略或纸面盘。
 下一优先级是完整定价残差、动态剩余余额、逐笔订单不平衡和条款事件时间线，先补逐时点数据，
 不继续扫描日线参数。详见 `docs/external_alpha_scan_2026-07.md`。
+
+## 研报六因子本地复现
+
+2026-07-27 从近年公开研报中冻结并复现六项现有数据可计算的候选：正股减转债20日振幅差、
+转债20日理想振幅、正股60日PriceToHigh、双低126日自身ZScore、溢价率63日自身ZScore和
+平价/底价126日自身ZScore。统一使用主策略风险过滤、20只、周频、2倍缓冲、下一交易日开盘和
+单边10/20/50bp。
+
+独立审查在正式读数前作废第一版输出，并补齐同池双低基准、债股共同有效日期、日期/OHLC/映射
+硬校验，以及4/8/13周三种移动区块中最不利的六候选校正p值。20bp、2023+主策略为
+9.55% CAGR/-10.52%回撤/0.83夏普；六候选CAGR依次为3.06%、-4.76%、3.11%、2.05%、
+2.76%和-6.04%，相对各自同池双低基准也全部落后6.12至15.21个百分点，周主动收益校正p值
+为0.9750至1.0000。
+
+PriceToHigh在2025+达到23.17% CAGR，但2023-2024为-10.23%，2023+换手约为主策略7.15倍，
+50bp下2023+转为-13.77%，只记为近期股性风格暴露。六项全部`REJECT`，不改主策略、纸面盘或
+仪表盘。详见`docs/literature_factor_scan_results_2026-07.md`和
+`docs/factor_experiment_registry.md`。
 
 ## 动态剩余余额因子：待数据
 
@@ -671,6 +690,8 @@ docs/research_workflow.md         新因子文献、逐时点数据、方向审�
 docs/low_premium_ablation.md    纯低溢价统一口径消融、成本压力和公司行为敏感性
 docs/hard_value_residual.md       硬价值残差预注册、统一回测、非冗余检查与否决结论
 docs/recent_factor_mining_2026-07.md  公开研究与GitHub审查、四因子冻结协议、统一回测、多重检验与否决结论
+docs/literature_factor_scan_results_2026-07.md  研报六因子、同池基准、三档成本与正式否决结论
+docs/factor_experiment_registry.md  跨批次因子试验总账、待测候选与统计纪律
 docs/stoploss.md                  主策略单券止损实验（2026-07-08，结论为不纳入主策略）
 docs/audit_2026-07-10.md          上次大审查后增量代码审查、问题清单与修复边界
 docs/audit_2026-07-13.md          公司行为历史侧车与盘口成交真实性补齐
