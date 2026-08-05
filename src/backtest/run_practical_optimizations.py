@@ -71,9 +71,13 @@ def run() -> dict:
 
     layered_w = _layered_weights_buffered(raw_score, maturity, field)
     down_score = _downward_event_score(field)
-    down_w = _equal_topn_weights(down_score, maturity, n=20)
-    defensive_w = _equal_topn_weights(_defensive_score(field), maturity, n=20)
-    low_premium_w = _equal_topn_weights(_low_premium_score(field), maturity, n=20)
+    down_w = _equal_topn_weights(down_score, maturity, n=20, execution_open_wide=open_w)
+    defensive_w = _equal_topn_weights(
+        _defensive_score(field), maturity, n=20, execution_open_wide=open_w,
+    )
+    low_premium_w = _equal_topn_weights(
+        _low_premium_score(field), maturity, n=20, execution_open_wide=open_w,
+    )
     baseline_w = _baseline_buffered_weights(raw_score, maturity, n=20, buffer_mult=2.0)
     amount20 = _amount20_wide(idx, cols)
     capacity_w = _cap_weight_increases(
@@ -469,26 +473,43 @@ def _redeem_penalty_score(raw_score: pd.DataFrame, conv_value: pd.DataFrame) -> 
     return raw_score + (conv_value >= 117).astype(float) * 20 + (conv_value >= 130).astype(float) * 30
 
 
-def _equal_topn_weights(score: pd.DataFrame, eligible: pd.DataFrame, n: int) -> pd.DataFrame:
+def _equal_topn_weights(
+    score: pd.DataFrame,
+    eligible: pd.DataFrame,
+    n: int,
+    execution_open_wide: pd.DataFrame | None = None,
+) -> pd.DataFrame:
     """委托给 portfolio.topn_weights（buffer_mult=1 即严格等权 top-N）。
 
     本地旧副本没有字段塌缩护栏：defensive/low_premium/down 三个篮子都依赖
     premium/floor 字段，塌缩日会把整个篮子砸到个别新券上（2026-07-05 补齐）。
     """
-    return topn_weights(score, eligible, n, buffer_mult=1.0)
+    return topn_weights(
+        score, eligible, n, buffer_mult=1.0, rebalance_freq="W",
+        execution_open_wide=execution_open_wide,
+    )
 
 
 def _baseline_buffered_weights(score: pd.DataFrame, eligible: pd.DataFrame, n: int, buffer_mult: float,
                                buy_mask: pd.DataFrame | None = None, max_new: int | None = None,
-                               leave_cash: bool = False) -> pd.DataFrame:
+                               leave_cash: bool = False,
+                               rebalance_freq: str = "W") -> pd.DataFrame:
     out = pd.DataFrame(0.0, index=score.index, columns=score.columns)
     prev: list[str] = []
     guard = CoverageGuard()
+    active_dates = set(rebalance_dates(pd.DatetimeIndex(score.index), rebalance_freq))
     for d in score.index:
         ok = eligible.loc[d].fillna(False).astype(bool)
         ranked = list(score.loc[d][ok].dropna().sort_values().index)
         # 字段塌缩护栏：横截面骤降到常态以下时维持上期持仓，不往塌缩池里重选
-        if guard.collapsed(len(ranked)):
+        collapsed = guard.collapsed(len(ranked))
+        if d not in active_dates:
+            if prev:
+                denom = n if leave_cash else len(prev)
+                out.loc[d, prev] = 1.0 / denom
+            continue
+        if collapsed:
+            prev = [c for c in prev if c in set(ok[ok].index)]
             if prev:
                 denom = n if leave_cash else len(prev)
                 out.loc[d, prev] = 1.0 / denom

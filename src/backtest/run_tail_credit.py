@@ -15,8 +15,8 @@
   B/C/D 价格类前置信号（预期证伪）：conv_value 20 日速度、bond_price 20 日速度、
     因果累计下修计数。用来坐实"靠价格预测崩塌时点"整体无效。
   E 稀释：N∈{20,25,30,40}。F 单券/同发行人权重上限。
-A/B/C/D 走引擎内部周频缓冲（与主策略同路径）；E/F 用 topn_weights 逐日重算权重
-（换手更高、更快剔除爆雷券），故各自与同路径基线做差，不可跨路径混比。
+A/B/C/D 走引擎内部周频缓冲（与主策略同路径）；E/F 用 topn_weights 构造周频目标权重，
+缓冲带只以上次周频目标为基准，故各自与同路径基线做差，不可跨路径混比。
 
 结论（真全域实测，见 docs/tail_credit_guard.md）：价格类前置信号 B/C/D 全证伪
 （只截尾+误杀+OOS 夏普降）；稀释 E 降回撤但牛年让利超标；单券/发行人上限 F 在 N=20
@@ -162,7 +162,10 @@ def run() -> dict:
     topn_base = None
     e_rows = []
     for n in (20, 25, 30, 40):
-        w = topn_weights(raw, maturity, n, BUFFER)
+        w = topn_weights(
+            raw, maturity, n, BUFFER, rebalance_freq="W",
+            execution_open_wide=open_w,
+        )
         r = _pack(_run_weights(raw, open_w, close_w, w, maturity, 10.0))
         if n == 20:
             topn_base = r

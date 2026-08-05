@@ -75,7 +75,10 @@ def run() -> dict:
     timing_rows = []
     base_nav = navs["基线 双低"]
     base_score = make_score("raw").reindex(index=close_w.index, columns=close_w.columns)
-    base_w = topn_weights(base_score, elig, n=BASE["n_hold"])
+    base_w = topn_weights(
+        base_score, elig, n=BASE["n_hold"], rebalance_freq=BASE["freq"],
+        execution_open_wide=open_w,
+    )
     if bench is not None:
         for ma, low in [(100, 0.5), (60, 0.5), (100, 0.0)]:
             exp = exposure_from_trend(bench, base_nav.index, ma_window=ma, low_exposure=low)

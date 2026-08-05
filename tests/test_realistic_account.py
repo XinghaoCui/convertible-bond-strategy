@@ -373,6 +373,12 @@ class TestRealisticAccount(unittest.TestCase):
         self.assertEqual(final["applied"], 1)
         self.assertAlmostEqual(float(account["cash"]), 92_100.0)
         self.assertTrue(positions.empty)
+        actions = ra._read(ra.ACTIONS_PATH, ra.ACTION_COLUMNS).set_index("event_id")
+        self.assertEqual(actions.loc["coupon", "applied_date"], "2026-07-09")
+        self.assertAlmostEqual(float(actions.loc["coupon", "shares"]), 100.0)
+        self.assertAlmostEqual(float(actions.loc["coupon", "cash_amount"]), 100.0)
+        self.assertEqual(actions.loc["default", "applied_date"], "2026-07-10")
+        self.assertAlmostEqual(float(actions.loc["default", "cash_amount"]), 2_000.0)
 
     def test_duplicate_corporate_action_id_is_paid_only_once(self):
         self._write_state(cash=90_000.0, shares=100)

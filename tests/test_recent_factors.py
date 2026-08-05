@@ -15,6 +15,35 @@ from src.strategy.recent_factors import (
 
 
 class RecentFactorTest(unittest.TestCase):
+    def test_returns_exclude_suspension_and_first_resumption_move(self):
+        idx = pd.date_range("2025-01-01", periods=5, freq="B")
+        prices = pd.DataFrame(
+            {"A": [100.0, 101.0, np.nan, 110.0, 111.0]},
+            index=idx,
+        )
+        returns = simple_returns(prices)
+
+        self.assertAlmostEqual(float(returns.loc[idx[1], "A"]), 0.01)
+        self.assertTrue(np.isnan(returns.loc[idx[2], "A"]))
+        self.assertTrue(np.isnan(returns.loc[idx[3], "A"]))
+        self.assertAlmostEqual(
+            float(returns.loc[idx[4], "A"]),
+            111.0 / 110.0 - 1.0,
+        )
+
+    def test_returns_for_complete_prices_match_previous_normal_result(self):
+        idx = pd.date_range("2025-01-01", periods=5, freq="B")
+        prices = pd.DataFrame(
+            {
+                "A": [100.0, 101.0, 99.0, 102.0, 103.0],
+                "B": [80.0, 80.0, 82.0, 81.0, 84.0],
+            },
+            index=idx,
+        )
+        expected = prices.ffill().pct_change(fill_method=None)
+
+        pd.testing.assert_frame_equal(simple_returns(prices), expected)
+
     def test_unadjusted_stock_jump_is_missing_not_clipped(self):
         idx = pd.date_range("2025-01-01", periods=4, freq="B")
         prices = pd.DataFrame({"A": [10.0, 10.5, 5.0, 5.5]}, index=idx)

@@ -115,7 +115,7 @@ def _regime_snapshot_safe() -> dict | None:
         from src.backtest.loader import aligned_wides
         from src.backtest.run_regime_monitor import (MOM_WIN, PREM_BASELINE_WIN,
                                                       current_regime_snapshot, _legs, _market_vol)
-        from src.backtest.portfolio import topn_weights
+        from src.backtest.portfolio import topn_target_builder
         from src.backtest.runner import run_cb_backtest
         from src.strategy.filters import build_filter_masks, combine
         from src.strategy.signals import _panel, _wide
@@ -128,9 +128,13 @@ def _regime_snapshot_safe() -> dict | None:
         mkt_vol = _market_vol(close_w, eligible)
 
         def _nav(name):
-            w = topn_weights(legs[name], eligible, 20, 2.0)
-            return run_cb_backtest(w, open_w, close_w, n_hold=20, freq="W",
-                                   cost_bps=20.0, target_weight_wide=w).nav
+            builder = topn_target_builder(
+                legs[name], eligible, 20, 2.0,
+            )
+            return run_cb_backtest(
+                legs[name], open_w, close_w, n_hold=20, freq="W",
+                cost_bps=20.0, target_weight_builder=builder,
+            ).nav
         rel = (_nav("low_premium") / _nav("double_low")).reindex(score.index).ffill()
         factor_mom = rel / rel.shift(MOM_WIN) - 1.0
         return current_regime_snapshot(prem_median, prem_baseline, mkt_vol, factor_mom)

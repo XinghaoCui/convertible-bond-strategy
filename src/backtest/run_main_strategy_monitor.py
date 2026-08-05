@@ -26,8 +26,14 @@ from src.backtest.main_strategy_monitor import (
     summarize_paper_account,
 )
 from src.backtest.metrics import compute_metrics
+from src.backtest.portfolio import topn_target_builder
 from src.backtest.runner import run_cb_backtest
 from src.config import DATA_DIR, REPORTS_DIR, REPO_ROOT
+from src.data.corporate_actions import (
+    load_account_dependent_recovery,
+    load_history,
+    load_verified_last_trade_dates,
+)
 from src.strategy.filters import main_strategy_eligible
 from src.strategy.signals import make_score
 
@@ -40,6 +46,9 @@ PARAMETERS = {
     "cost_bps_one_way": 10.0,
     "eligibility": "距到期不少于1年，正股价格不低于2元",
     "execution": "信号日收盘冻结，下一交易日开盘成交",
+    "terminal_evidence": "strict",
+    "terminal_account_capital_cny": 100_000,
+    "account_recovery_policy": "small_cash_tier_only_fail_excess_v1",
 }
 
 
@@ -57,23 +66,56 @@ def build_payload(as_of: str | None = None) -> dict:
     panel_end = last_observed_date(raw)
     if panel_end is None:
         raise RuntimeError("指定截止日前双低面板没有有效观测")
-    eligible = main_strategy_eligible(raw)
-    result = run_cb_backtest(
-        raw,
-        open_w,
-        close_w,
-        n_hold=20,
-        freq="W",
-        cost_bps=10.0,
-        eligible_wide=eligible,
-        buffer_mult=2.0,
-        end=str(cutoff.date()) if cutoff is not None else None,
-    )
     benchmark = load_cbond_index()
     if benchmark is None or benchmark.empty:
         raise RuntimeError("中证转债指数不可用，停止生成监控报告")
     if benchmark_cutoff is not None:
         benchmark = benchmark.loc[benchmark.index <= benchmark_cutoff]
+
+    eligible = main_strategy_eligible(raw)
+    target_builder = topn_target_builder(
+        raw, eligible, n=20, buffer_mult=2.0, coverage_floor=0,
+    )
+    try:
+        corporate_actions = load_history(
+            require_complete=True,
+            start=pd.Timestamp(raw.index.min()),
+            through=panel_end,
+        )
+        account_recovery = load_account_dependent_recovery()
+        last_trade_dates = load_verified_last_trade_dates()
+        result = run_cb_backtest(
+            raw,
+            open_w,
+            close_w,
+            n_hold=20,
+            freq="W",
+            cost_bps=10.0,
+            eligible_wide=eligible,
+            buffer_mult=2.0,
+            target_weight_builder=target_builder,
+            freeze_targets=True,
+            corporate_actions=corporate_actions,
+            account_dependent_recovery=account_recovery,
+            terminal_account_capital_cny=100_000,
+            last_trade_date=last_trade_dates,
+            terminal_evidence_mode="strict",
+            end=str(cutoff.date()) if cutoff is not None else None,
+        )
+    except (FileNotFoundError, RuntimeError) as exc:
+        text = str(exc)
+        terminal_failure = any(token in text for token in (
+            "历史公司行为", "终值证据", "强赎核验", "最后交易日",
+            "账户依赖型重整清偿", "账户分档",
+        ))
+        if not terminal_failure:
+            raise
+        return _blocked_terminal_payload(
+            cutoff=cutoff,
+            panel_end=panel_end,
+            benchmark=benchmark,
+            reason=text,
+        )
 
     nav = result.nav.dropna().sort_index()
     benchmark = benchmark.dropna().sort_index()
@@ -118,6 +160,16 @@ def build_payload(as_of: str | None = None) -> dict:
         "monitor_status": monitor_status,
         "windows": windows,
         "full_history": full_metrics,
+        "terminal_account_recovery": {
+            "policy": PARAMETERS["account_recovery_policy"],
+            "account_capital_cny": PARAMETERS["terminal_account_capital_cny"],
+            "settled_events": result.params.get(
+                "account_dependent_recovery_audit", []
+            ),
+            "failures": result.params.get(
+                "account_dependent_recovery_failures", {}
+            ),
+        },
         "paper_account": paper,
         "decision_rule": {
             "green": "没有窗口同时绝对亏损且跑输基准，继续冻结规则跟踪",
@@ -128,9 +180,75 @@ def build_payload(as_of: str | None = None) -> dict:
             "历史研究曲线不是10万元整手现实账户，后者单独列示且当前覆盖不足13周。",
             "窗口统一截至策略和基准的最后共同交易日，不对过期基准做跨日向前填充。",
             "状态灯是研究触发器，不是自动交易指令，也不允许据此立即改参数。",
-            "历史主曲线仍未完整接入逐公告日公司行为现金清算。",
+            "账户分档重整券只在10万元独立模拟债权人的完整债权落入官方现金档时结算；超额即阻断。",
+            "历史研究曲线仍允许分数张，仅账户终值按10万元规模换算，不能冒充整手现实账户。",
         ],
     }
+
+
+def _blocked_terminal_payload(*, cutoff, panel_end, benchmark, reason: str) -> dict:
+    """Return an auditable monitor payload without publishing a fabricated NAV."""
+    benchmark = benchmark.dropna().sort_index()
+    benchmark_end = benchmark.index.max() if len(benchmark) else None
+    comparable_end = min(panel_end, benchmark_end) if benchmark_end is not None else panel_end
+    paper = _paper_summary()
+    signal_end = _latest_signal_date()
+    freshness = freshness_summary(
+        panel_end=panel_end,
+        benchmark_end=benchmark_end,
+        paper_end=paper.get("end") if paper.get("available") else None,
+        signal_end=signal_end,
+    )
+    unavailable = {"available": False, "reason": "BLOCKED_TERMINAL_DATA"}
+    short_reason = _short_terminal_reason(reason)
+    return {
+        "report_name": "主策略13/26/52周固定监控",
+        "strategy": "baseline_buffer",
+        "requested_as_of": str(cutoff.date()) if cutoff is not None else None,
+        "common_as_of": str(pd.Timestamp(comparable_end).date()),
+        "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "strategy_version": "baseline_buffer_v2026-07-05",
+        "config_hash": strategy_config_hash(PARAMETERS),
+        "git": _git_state(),
+        "parameters": PARAMETERS,
+        "freshness": freshness,
+        "state": {
+            "state": "NOT_ASSESSED",
+            "label": "未评估",
+            "reason": "终值证据闸门未通过，不计算策略强弱状态",
+        },
+        "monitor_status": {
+            "status": "BLOCKED_TERMINAL_DATA",
+            "label": "终值证据未通过",
+            "reason": short_reason,
+        },
+        "terminal_gate": {
+            "status": "BLOCKED_TERMINAL_DATA",
+            "reason": reason,
+            "short_reason": short_reason,
+        },
+        "windows": {key: dict(unavailable) for key in ("13", "26", "52")},
+        "full_history": dict(unavailable),
+        "paper_account": paper,
+        "decision_rule": {
+            "green": "没有窗口同时绝对亏损且跑输基准，继续冻结规则跟踪",
+            "yellow": "至少一个窗口同时绝对亏损且跑输基准，但26周和52周未同时确认",
+            "red": "26周和52周同时绝对亏损且跑输基准，先归因后启动预注册优化",
+        },
+        "honest_boundaries": [
+            "终值证据未通过时不发布历史净值、CAGR、夏普或固定窗口收益。",
+            "现实纸面账户只使用实际张数、现金和已确认成交，不能替代历史回测。",
+            "状态灯是研究触发器，不是自动交易指令。",
+        ],
+    }
+
+
+def _short_terminal_reason(reason: str, limit: int = 5) -> str:
+    prefix, sep, detail = str(reason).partition("：")
+    items = [item.strip() for item in detail.split(",") if item.strip()] if sep else []
+    if len(items) <= limit:
+        return str(reason)
+    return f"{prefix}：共{len(items)}项；示例 " + "，".join(items[:limit])
 
 
 def _paper_summary() -> dict:
@@ -213,21 +331,45 @@ def render_markdown(payload: dict) -> str:
         )
 
     full = payload["full_history"]
-    excess = full.get("excess") or {}
-    lines.extend([
-        "",
-        "## 全历史参照",
-        "",
-        f"- CAGR：{full.get('cagr_pct')}%",
-        f"- 最大回撤：{full.get('max_drawdown_pct')}%",
-        f"- 夏普：{full.get('sharpe')}",
-        f"- 年化换手：{full.get('annual_turnover_pct')}%",
-        f"- 中证转债指数 CAGR：{excess.get('benchmark_cagr_pct')}%",
-        f"- 超额 CAGR：{excess.get('excess_cagr_pct')}%",
-        "",
-        "## 现实纸面账户",
-        "",
-    ])
+    lines.extend(["", "## 全历史参照", ""])
+    if not full.get("available", True):
+        lines.append("- 暂不输出：终值证据闸门未通过，拒绝生成历史净值与绩效指标。")
+    else:
+        excess = full.get("excess") or {}
+        lines.extend([
+            f"- CAGR：{full.get('cagr_pct')}%",
+            f"- 最大回撤：{full.get('max_drawdown_pct')}%",
+            f"- 夏普：{full.get('sharpe')}",
+            f"- 年化换手：{full.get('annual_turnover_pct')}%",
+            f"- 中证转债指数 CAGR：{excess.get('benchmark_cagr_pct')}%",
+            f"- 超额 CAGR：{excess.get('excess_cagr_pct')}%",
+        ])
+    recovery = payload.get("terminal_account_recovery")
+    if recovery:
+        lines.extend([
+            "",
+            "## 账户分档重整清偿",
+            "",
+            f"- 模拟债权人规模：{float(recovery['account_capital_cny']):.0f}元",
+            f"- 执行政策：`{recovery['policy']}`",
+            "- 只有完整债权不超过官方全现金档才结算；超过门槛继续阻断。",
+            "",
+            "| 债券 | 结算日 | 实际张数 | 完整债权 | 现金门槛 | 现金入账 |",
+            "| --- | --- | ---: | ---: | ---: | ---: |",
+        ])
+        settled = recovery.get("settled_events", [])
+        if settled:
+            for row in settled:
+                lines.append(
+                    f"| {row['bond']} | {row['date']} | "
+                    f"{float(row['actual_bonds']):.4f} | "
+                    f"{float(row['total_claim_cny']):.2f} | "
+                    f"{float(row['cash_threshold_cny']):.2f} | "
+                    f"{float(row['cash_received_cny']):.2f} |"
+                )
+        else:
+            lines.append("| - | - | - | - | - | 本次无持仓需要结算 |")
+    lines.extend(["", "## 现实纸面账户", ""])
     paper = payload["paper_account"]
     if paper.get("available"):
         lines.extend([

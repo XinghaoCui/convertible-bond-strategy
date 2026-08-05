@@ -176,7 +176,13 @@ def main():
     eligible = combine(build_filter_masks(legs["double_low"]), ["maturity"])
 
     # 三条 RP 腿的权重表 + RP_three 组合（用 multi_leg 固化的默认风险平价配比）
-    leg_w = {name: topn_weights(legs[name], eligible, N_HOLD, BUFFER) for name in RP_THREE_LEGS}
+    leg_w = {
+        name: topn_weights(
+            legs[name], eligible, N_HOLD, BUFFER, rebalance_freq="W",
+            execution_open_wide=open_w,
+        )
+        for name in RP_THREE_LEGS
+    }
     rp_merged = combine_weights([leg_w[n] for n in RP_THREE_LEGS], list(RP_THREE_DEFAULT_COEFFS))
 
     navs = {

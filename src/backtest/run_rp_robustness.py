@@ -75,7 +75,13 @@ def _rp_coeffs(navs, names):
 
 def _combo_nav(legs_sig, eligible, open_w, close_w, n, buffer, coeffs, cost=20.0):
     """构造 RP_three 组合（指定 N/buffer/配比），返回组合净值。"""
-    weights = [topn_weights(legs_sig[name], eligible, n, buffer) for name in LEGS]
+    weights = [
+        topn_weights(
+            legs_sig[name], eligible, n, buffer, rebalance_freq="W",
+            execution_open_wide=open_w,
+        )
+        for name in LEGS
+    ]
     merged = combine_weights(weights, coeffs)
     return _run_weights(merged, open_w, close_w, cost).nav
 
@@ -92,7 +98,13 @@ def main():
     eligible = combine(build_filter_masks(legs_sig["double_low"]), ["maturity"])
 
     # 基准配比：默认 N=20 buffer=2.0 下各腿 IS 波动倒数
-    base_weights = {name: topn_weights(legs_sig[name], eligible, 20, 2.0) for name in LEGS}
+    base_weights = {
+        name: topn_weights(
+            legs_sig[name], eligible, 20, 2.0, rebalance_freq="W",
+            execution_open_wide=open_w,
+        )
+        for name in LEGS
+    }
     base_navs = {name: _run_weights(base_weights[name], open_w, close_w, 20.0).nav for name in LEGS}
     base_coeffs = _rp_coeffs(base_navs, LEGS)
 
@@ -132,7 +144,12 @@ def main():
 
     # --- 3. 分年归因（基准组合）---
     base_nav = _combo_nav(legs_sig, eligible, open_w, close_w, 20, 2.0, base_coeffs)
-    dl_nav = _run_weights(base_weights_for_dl(legs_sig, eligible), open_w, close_w, 20.0).nav
+    dl_nav = _run_weights(
+        base_weights_for_dl(legs_sig, eligible, open_w),
+        open_w,
+        close_w,
+        20.0,
+    ).nav
     out["by_year"] = {
         "RP_three": {str(k): v for k, v in _by_year(base_nav).items()},
         "double_low": {str(k): v for k, v in _by_year(dl_nav).items()},
@@ -152,8 +169,11 @@ def main():
     _report(out)
 
 
-def base_weights_for_dl(legs_sig, eligible):
-    return topn_weights(legs_sig["double_low"], eligible, 20, 2.0)
+def base_weights_for_dl(legs_sig, eligible, open_w):
+    return topn_weights(
+        legs_sig["double_low"], eligible, 20, 2.0, rebalance_freq="W",
+        execution_open_wide=open_w,
+    )
 
 
 def _report(out):

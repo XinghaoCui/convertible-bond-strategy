@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 import pandas as pd
 
@@ -38,7 +39,12 @@ def _select_targets(limit: int | None) -> pd.DataFrame:
     return active
 
 
-def run(limit: int | None = None, refresh: bool = False) -> dict:
+MAX_FETCH_WORKERS = 8
+
+
+def run(limit: int | None = None, refresh: bool = False, workers: int = 1) -> dict:
+    if not 1 <= workers <= MAX_FETCH_WORKERS:
+        raise ValueError(f"workers must be between 1 and {MAX_FETCH_WORKERS}")
     ensure_dirs()
     targets = _select_targets(limit)
     # 探测新鲜度必须用全量活跃券挑最活跃的：--limit 截断后的目标集是"双低分最低
@@ -52,8 +58,12 @@ def run(limit: int | None = None, refresh: bool = False) -> dict:
     print(f"[fetch_daily] 目标：{len(bond_codes)} 只转债 / {len(stock_codes)} 只正股"
           + (f"（limit={limit}）" if limit else ""))
 
-    cb_ok, cb_skip, cb_fail = _fetch_loop("cb", bond_codes, fetch_cb_daily, refresh, fresh_floor)
-    stk_ok, stk_skip, stk_fail = _fetch_loop("stock", stock_codes, fetch_stock_daily, refresh, fresh_floor)
+    cb_ok, cb_skip, cb_fail = _fetch_loop(
+        "cb", bond_codes, fetch_cb_daily, refresh, fresh_floor, workers=workers,
+    )
+    stk_ok, stk_skip, stk_fail = _fetch_loop(
+        "stock", stock_codes, fetch_stock_daily, refresh, fresh_floor, workers=workers,
+    )
 
     summary = {
         "run_date": dt.date.today().isoformat(),
@@ -67,24 +77,59 @@ def run(limit: int | None = None, refresh: bool = False) -> dict:
     return summary
 
 
-def _fetch_loop(kind, codes, fetcher, refresh, fresh_floor):
+def _fetch_one(kind, code, fetcher) -> bool:
+    try:
+        df = fetcher(code)
+        if df is None or df.empty:
+            return False
+        save_daily(kind, code, df)
+        return True
+    except Exception:  # noqa: BLE001 - 单券失败不致命
+        return False
+    finally:
+        polite_sleep()
+
+
+def _fetch_loop(kind, codes, fetcher, refresh, fresh_floor, workers: int = 1):
     ok, skipped, failed = 0, 0, []
-    for i, code in enumerate(codes, 1):
+    pending = []
+    for code in codes:
         if not refresh and daily_exists_fresh(kind, code, fresh_floor):
             skipped += 1
             continue
-        try:
-            df = fetcher(code)
-            if df is None or df.empty:
-                failed.append(code)
-            else:
-                save_daily(kind, code, df)
+        pending.append(code)
+
+    if workers == 1:
+        results = (_fetch_one(kind, code, fetcher) for code in pending)
+    else:
+        pool = ThreadPoolExecutor(max_workers=min(workers, len(pending) or 1))
+        results = pool.map(lambda code: _fetch_one(kind, code, fetcher), pending)
+
+    try:
+        for completed, (code, succeeded) in enumerate(zip(pending, results), 1):
+            if succeeded:
                 ok += 1
-        except Exception as exc:  # noqa: BLE001 - 单券失败不致命
-            failed.append(code)
-        polite_sleep()
-        if i % 25 == 0:
-            print(f"    [{kind}] 进度 {i}/{len(codes)}  成功{ok} 跳过{skipped} 失败{len(failed)}")
+            else:
+                failed.append(code)
+            processed = skipped + completed
+            if processed % 25 == 0 or processed == len(codes):
+                print(
+                    f"    [{kind}] 进度 {processed}/{len(codes)}  "
+                    f"成功{ok} 跳过{skipped} 失败{len(failed)}"
+                )
+    finally:
+        if workers != 1:
+            pool.shutdown(wait=True)
+
+    # Keep failure reports deterministic even when fetches ran concurrently.
+    if failed:
+        failed_set = set(failed)
+        failed = [code for code in codes if code in failed_set]
+    if not pending and codes:
+        print(
+            f"    [{kind}] 进度 {len(codes)}/{len(codes)}  "
+            f"成功0 跳过{skipped} 失败0"
+        )
     return ok, skipped, failed
 
 
@@ -162,5 +207,9 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=None, help="只抓前 N 只（按双低分）")
     ap.add_argument("--refresh", action="store_true", help="忽略已存在文件，强制重抓")
+    ap.add_argument(
+        "--workers", type=int, default=1,
+        help=f"并发抓取数（1-{MAX_FETCH_WORKERS}，默认1；公共接口建议不超过4）",
+    )
     args = ap.parse_args()
-    run(limit=args.limit, refresh=args.refresh)
+    run(limit=args.limit, refresh=args.refresh, workers=args.workers)

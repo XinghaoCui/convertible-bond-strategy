@@ -29,6 +29,24 @@ def _frame(index, data):
     return pd.DataFrame(data, index=pd.to_datetime(index), dtype=float)
 
 
+def _corporate_event(**overrides):
+    row = {
+        "event_id": "event-1",
+        "announcement_id": "announcement-1",
+        "bond_code": "110001",
+        "event_type": "OFFICIAL_REDEEM",
+        "event_stage": "DECISION",
+        "action": "EXIT_BLOCK_BUY",
+        "known_at": "2024-01-08",
+        "effective_date": "",
+        "cash_per_bond": "",
+        "match_state": "MATCHED",
+        "status": "ACTIVE",
+    }
+    row.update(overrides)
+    return pd.DataFrame([row])
+
+
 # 一周一调仓：信号日取每周最后交易日，下一交易日开盘成交
 WEEK = ["2024-01-01", "2024-01-02", "2024-01-08", "2024-01-09", "2024-01-15"]
 
@@ -90,6 +108,76 @@ class NoLookAheadTest(unittest.TestCase):
         result = run_backtest(score, open_w, close_w, n_hold=1, freq="W", cost_bps=0)
         # 02 是第一个周内信号日，执行在 08 开盘，02 当日不应持有 A
         self.assertAlmostEqual(result.nav.loc[pd.Timestamp("2024-01-02")], 1.0)
+
+
+class FrozenSignalTargetTest(unittest.TestCase):
+    def test_suspended_frozen_target_does_not_buy_next_ranked_candidate(self):
+        dates = pd.bdate_range("2024-01-01", periods=6)
+        score = pd.DataFrame(
+            {"A": [1.0] * len(dates), "B": [2.0] * len(dates)},
+            index=dates,
+        )
+        open_w = pd.DataFrame(100.0, index=dates, columns=score.columns)
+        close_w = open_w.copy()
+        open_w.loc[dates[-1], "A"] = np.nan
+        close_w.loc[dates[-1], "A"] = np.nan
+        close_w.loc[dates[-1], "B"] = 200.0
+
+        from src.backtest.portfolio import topn_target_builder
+
+        builder = topn_target_builder(
+            score, None, n=1, buffer_mult=1.0, coverage_floor=0,
+        )
+        result = run_backtest(
+            score, open_w, close_w, n_hold=1, freq="W", cost_bps=0,
+            target_weight_builder=builder, freeze_targets=True,
+            rules=ZERO_COST_RULES, initial_capital=100_000,
+        )
+
+        self.assertFalse(result.trades, "冻结目标 A 停牌时不得临时改买候补 B")
+
+    def test_score_mode_also_freezes_signal_day_target(self):
+        """普通分数模式也不能用次日开盘可交易性换入候补券。"""
+        dates = pd.bdate_range("2024-01-01", periods=6)
+        score = pd.DataFrame(
+            {"A": 1.0, "B": 2.0}, index=dates,
+        )
+        open_w = pd.DataFrame(100.0, index=dates, columns=score.columns)
+        close_w = open_w.copy()
+        open_w.loc[dates[-1], "A"] = np.nan
+        close_w.loc[dates[-1], "A"] = np.nan
+        close_w.loc[dates[-1], "B"] = 200.0
+
+        result = run_backtest(
+            score, open_w, close_w, n_hold=1, freq="W", cost_bps=0,
+        )
+
+        execution_day = dates[-1]
+        self.assertEqual(int(result.target_count.loc[execution_day]), 1)
+        self.assertEqual(int(result.holdings_count.loc[execution_day]), 0)
+        self.assertEqual(float(result.turnover.loc[execution_day]), 0.0)
+        self.assertAlmostEqual(float(result.nav.iloc[-1]), 1.0)
+
+    def test_next_open_suspension_is_visible_in_execution_log(self):
+        dates = pd.bdate_range("2024-01-01", periods=6)
+        score = pd.DataFrame({"A": 1.0}, index=dates)
+        open_w = pd.DataFrame({"A": 100.0}, index=dates)
+        close_w = open_w.copy()
+        open_w.loc[dates[-1], "A"] = np.nan
+        close_w.loc[dates[-1], "A"] = np.nan
+
+        from src.backtest.portfolio import topn_target_builder
+
+        result = run_backtest(
+            score, open_w, close_w, n_hold=1, freq="W", cost_bps=0,
+            target_weight_builder=topn_target_builder(
+                score, None, n=1, coverage_floor=0,
+            ),
+            freeze_targets=True, rules=ZERO_COST_RULES,
+            initial_capital=100_000,
+        )
+
+        self.assertIn("suspended", {item["reason"] for item in result.exec_log})
 
 
 class StopLossTest(unittest.TestCase):
@@ -231,6 +319,35 @@ class SuspensionAndLimitTest(unittest.TestCase):
         # 01-08 停牌买不进，净值保持 1.0（未建仓）
         self.assertAlmostEqual(result.nav.loc[pd.Timestamp("2024-01-08")], 1.0)
 
+    def test_actual_holdings_count_includes_stuck_old_position(self):
+        score = _frame(WEEK, {
+            "A": [1, 1, 1, 9, 9],
+            "B": [9, 9, 9, 1, 1],
+        })
+        open_w = _frame(WEEK, {
+            "A": [100, 100, 100, 100, float("nan")],
+            "B": [100, 100, 100, 100, 100],
+        })
+        close_w = open_w.copy()
+        weights = _frame(WEEK, {
+            "A": [0.5, 0.5, 0.5, 0.0, 0.0],
+            "B": [0.0, 0.0, 0.0, 1.0, 1.0],
+        })
+
+        result = run_backtest(
+            score,
+            open_w,
+            close_w,
+            n_hold=1,
+            freq="W",
+            cost_bps=0,
+            target_weight_wide=weights,
+        )
+
+        second = pd.Timestamp("2024-01-15")
+        self.assertEqual(int(result.target_count.loc[second]), 1)
+        self.assertEqual(int(result.holdings_count.loc[second]), 2)
+
     def test_limit_up_blocks_buy(self):
         """开盘涨停封板时买不进，记 price_limit 原因。"""
         score = _frame(WEEK, {"A": [1, 1, 1, 1, 1]})
@@ -271,27 +388,239 @@ class ReproducibilityTest(unittest.TestCase):
 
 
 class DelistingTest(unittest.TestCase):
-    def test_delisted_bond_still_enters_backtest_then_settles(self):
-        """已摘牌转债仍进入历史样本：先持有，长期无价后按最后价清算（防幸存者偏差）。
+    def test_long_missing_quote_freezes_position_without_manufacturing_cash(self):
+        """长期缺价仍占用资本；没有现金事件时不能按旧价清算并买入替代券。
 
         日历要足够长让 STALE_DAYS(10 个交易日) 真正触发清算，旧版日历太短，
-        清算根本不会发生，断言 isfinite 恒真，测试锁不住任何行为。
+        风险分支根本不会发生，断言 isfinite 恒真，测试锁不住任何行为。
         """
         dates = list(pd.bdate_range("2024-01-01", periods=30).strftime("%Y-%m-%d"))
         n = len(dates)
         # A 前 6 个交易日有价（覆盖首个执行日、确保真被买入），之后摘牌（全 NaN）
         a_close = [100.0] * 6 + [float("nan")] * (n - 6)
         score = _frame(dates, {"A": [1] * n, "B": [2] * n})
-        open_w = _frame(dates, {"A": a_close, "B": [100] * n})
-        close_w = _frame(dates, {"A": a_close, "B": [100] * n})
+        b_price = [100.0] * 27 + [200.0] * (n - 27)
+        open_w = _frame(dates, {"A": a_close, "B": b_price})
+        close_w = _frame(dates, {"A": a_close, "B": b_price})
         result = run_backtest(score, open_w, close_w, n_hold=1, freq="W", cost_bps=0)
-        # 1) 清算事件真实发生并被记录
-        settled = [e for e in result.risk_log if e["event"] == "delisting_settled"
-                   and e["bond"] == "A"]
-        self.assertTrue(settled, "长期无价的持仓应触发退市清算并记入 risk_log")
-        # 2) 清算按最后价折现金：A 全程价格 100，清算后组合应转入 B，净值保持有限且约 1.0
+        frozen = [e for e in result.risk_log if e["event"] == "stale_position_frozen"
+                  and e["bond"] == "A"]
+        self.assertTrue(frozen, "长期无价持仓应冻结并披露，而不是静默消失")
+        self.assertFalse(any(e["event"] == "delisting_settled" for e in result.risk_log))
         self.assertTrue(np.isfinite(result.nav.iloc[-1]))
+        # 若凭空清算并买入 B，末值会接近 2；冻结 A 则仍按最后价盯市为 1。
         self.assertAlmostEqual(float(result.nav.iloc[-1]), 1.0, places=6)
+        self.assertEqual(result.params["terminal_evidence_status"], "degraded")
+        self.assertIn("A", result.params["unresolved_terminal_positions"])
+
+    def test_future_resumption_keeps_frozen_holding_and_receives_later_price(self):
+        """未知是否复牌时冻结；若后来复牌，原份额仍在，不能提前卖没。"""
+        dates = pd.bdate_range("2024-01-01", periods=35)
+        n = len(dates)
+        a_price = [100.0] * 6 + [float("nan")] * 18 + [200.0] * (n - 24)
+        score = pd.DataFrame({"A": [1.0] * n, "B": [2.0] * n}, index=dates)
+        open_w = pd.DataFrame({"A": a_price, "B": [100.0] * n}, index=dates)
+        close_w = open_w.copy()
+
+        result = run_backtest(
+            score, open_w, close_w, n_hold=1, freq="W", cost_bps=0,
+        )
+        frozen = [
+            e for e in result.risk_log
+            if e["event"] == "stale_position_frozen" and e["bond"] == "A"
+        ]
+        self.assertTrue(frozen)
+        self.assertLess(
+            pd.Timestamp(frozen[0]["date"]), dates[24],
+            "冻结风险应在复牌前已经按当时已知信息披露",
+        )
+        self.assertAlmostEqual(float(result.nav.iloc[-1]), 2.0, places=6)
+
+    def test_stale_mark_to_cash_is_explicit_research_proxy(self):
+        dates = pd.bdate_range("2024-01-01", periods=30)
+        n = len(dates)
+        a_close = [100.0] * 6 + [float("nan")] * (n - 6)
+        score = pd.DataFrame({"A": [1.0] * n, "B": [2.0] * n}, index=dates)
+        b_price = [100.0] * 27 + [200.0] * (n - 27)
+        open_w = pd.DataFrame({"A": a_close, "B": b_price}, index=dates)
+        close_w = open_w.copy()
+
+        result = run_backtest(
+            score,
+            open_w,
+            close_w,
+            n_hold=1,
+            freq="W",
+            cost_bps=0,
+            terminal_value_policy="stale_mark_to_cash",
+        )
+
+        proxy = [
+            event for event in result.risk_log
+            if event["event"] == "stale_mark_to_cash_proxy"
+        ]
+        self.assertEqual(len(proxy), 1)
+        self.assertAlmostEqual(float(proxy[0]["settlement_price"]), 100.0)
+        self.assertAlmostEqual(float(result.nav.iloc[-1]), 2.0, places=6)
+
+
+class TerminalEvidenceTest(unittest.TestCase):
+    @staticmethod
+    def _held_frames(periods=10):
+        dates = pd.bdate_range("2024-01-01", periods=periods)
+        score = pd.DataFrame({"110001": 1.0}, index=dates)
+        open_w = pd.DataFrame({"110001": 100.0}, index=dates)
+        close_w = open_w.copy()
+        weights = pd.DataFrame(np.nan, index=dates, columns=score.columns)
+        weights.loc[pd.Timestamp("2024-01-05"), "110001"] = 1.0
+        return dates, score, open_w, close_w, weights
+
+    def test_reliable_maturity_cash_evidence_settles_at_known_effective_boundary(self):
+        dates, score, open_w, close_w, weights = self._held_frames()
+        action = _corporate_event(
+            action="CASH_SETTLE",
+            event_type="OFFICIAL_MATURITY_REDEMPTION",
+            known_at="2024-01-08",
+            effective_date="2024-01-10",
+            cash_per_bond="108.0",
+        )
+
+        result = run_backtest(
+            score, open_w, close_w, freq="W", target_weight_wide=weights,
+            freeze_targets=True, rules=ZERO_COST_RULES, initial_capital=100_000,
+            corporate_actions=action, terminal_evidence_mode="strict",
+        )
+
+        settled = [
+            event for event in result.risk_log
+            if event.get("event") == "corporate_action_cash_settled"
+        ]
+        self.assertEqual(settled[0]["date"], "2024-01-10")
+        self.assertAlmostEqual(float(result.nav.iloc[-1]), 1.08, places=6)
+        self.assertEqual(
+            result.params["terminal_evidence_status"],
+            "verified_for_supplied_data",
+        )
+
+    def test_cash_amount_is_not_backdated_before_announcement_is_usable(self):
+        _dates, score, open_w, close_w, weights = self._held_frames()
+        action = _corporate_event(
+            action="CASH_SETTLE",
+            event_type="OFFICIAL_MATURITY_REDEMPTION",
+            known_at="2024-01-10",
+            effective_date="2024-01-09",
+            cash_per_bond="108.0",
+        )
+
+        result = run_backtest(
+            score, open_w, close_w, freq="W", target_weight_wide=weights,
+            freeze_targets=True, rules=ZERO_COST_RULES, initial_capital=100_000,
+            corporate_actions=action, terminal_evidence_mode="strict",
+        )
+
+        settled = [
+            event for event in result.risk_log
+            if event.get("event") == "corporate_action_cash_settled"
+        ]
+        self.assertEqual(settled[0]["date"], "2024-01-11")
+
+    def test_formal_redemption_exits_next_trading_day_not_announcement_day(self):
+        _dates, score, open_w, close_w, weights = self._held_frames()
+        action = _corporate_event(known_at="2024-01-08")
+        open_w.loc[pd.Timestamp("2024-01-09"), "110001"] = 95.0
+
+        result = run_backtest(
+            score, open_w, close_w, freq="W", target_weight_wide=weights,
+            freeze_targets=True, rules=ZERO_COST_RULES, initial_capital=100_000,
+            corporate_actions=action, terminal_evidence_mode="strict",
+        )
+
+        sells = [trade for trade in result.trades if trade["side"] == "sell"]
+        self.assertEqual(sells[0]["date"], "2024-01-09")
+        self.assertAlmostEqual(sells[0]["fair_price"], 95.0)
+
+    def test_unresolved_formal_exit_without_cash_evidence_fails_closed(self):
+        _dates, score, open_w, close_w, weights = self._held_frames()
+        action = _corporate_event(known_at="2024-01-08")
+        open_w.loc[pd.Timestamp("2024-01-09"):, "110001"] = np.nan
+        close_w.loc[pd.Timestamp("2024-01-09"):, "110001"] = np.nan
+
+        with self.assertRaisesRegex(
+            RuntimeError, "110001:formal_exit_unresolved",
+        ):
+            run_backtest(
+                score, open_w, close_w, freq="W", target_weight_wide=weights,
+                freeze_targets=True, rules=ZERO_COST_RULES,
+                initial_capital=100_000, corporate_actions=action,
+                terminal_evidence_mode="strict",
+            )
+
+    def test_past_last_trade_date_without_settlement_fails_closed(self):
+        _dates, score, open_w, close_w, weights = self._held_frames()
+
+        with self.assertRaisesRegex(
+            RuntimeError, "past_last_trade_date_without_cash_evidence",
+        ):
+            run_backtest(
+                score, open_w, close_w, freq="W", target_weight_wide=weights,
+                freeze_targets=True, corporate_actions=pd.DataFrame(),
+                last_trade_date={"110001": "2024-01-09"},
+                terminal_evidence_mode="strict",
+            )
+
+    def test_prices_after_last_trade_date_cannot_manufacture_market_exit(self):
+        _dates, score, open_w, close_w, weights = self._held_frames(periods=11)
+        weights.loc[pd.Timestamp("2024-01-12"), "110001"] = 0.0
+        open_w.loc[pd.Timestamp("2024-01-10"):, "110001"] = 999.0
+        close_w.loc[pd.Timestamp("2024-01-10"):, "110001"] = 999.0
+
+        result = run_backtest(
+            score, open_w, close_w, freq="W", target_weight_wide=weights,
+            freeze_targets=True, rules=ZERO_COST_RULES, initial_capital=100_000,
+            corporate_actions=pd.DataFrame(),
+            last_trade_date={"110001": "2024-01-09"},
+            terminal_evidence_mode="degrade",
+        )
+
+        sells = [trade for trade in result.trades if trade["side"] == "sell"]
+        self.assertFalse(sells)
+        self.assertAlmostEqual(float(result.nav.iloc[-1]), 1.0)
+        self.assertIn(
+            "past_last_trade_date_without_cash_evidence",
+            result.params["unresolved_terminal_positions"]["110001"],
+        )
+
+
+class DynamicTargetBuilderTest(unittest.TestCase):
+    def test_unfilled_target_does_not_become_next_week_buffered_holding(self):
+        from src.backtest.portfolio import topn_target_builder
+
+        dates = pd.bdate_range("2024-01-01", periods=15)
+        score = pd.DataFrame(
+            {
+                "A": [1.0] * 9 + [2.0] * 6,
+                "B": [2.0] * 9 + [1.0] * 6,
+            },
+            index=dates,
+        )
+        open_w = pd.DataFrame(100.0, index=dates, columns=score.columns)
+        close_w = open_w.copy()
+        # 第一周目标 A，但执行日停牌，实际仍为空仓。
+        open_w.loc[dates[5], "A"] = np.nan
+        close_w.loc[dates[5], "A"] = np.nan
+        # 第二周 B 排名第一；实际空仓应买 B，而不是把未成交 A 当老仓保留。
+        close_w.loc[dates[10]:, "B"] = 120.0
+        builder = topn_target_builder(
+            score, None, n=1, buffer_mult=2.0, coverage_floor=0,
+        )
+
+        result = run_backtest(
+            score, open_w, close_w, n_hold=1, freq="W", cost_bps=0,
+            target_weight_builder=builder, freeze_targets=True,
+        )
+
+        self.assertAlmostEqual(float(result.nav.iloc[-1]), 1.2, places=6)
+        self.assertTrue(result.params["dynamic_weight_builder"])
 
 
 class FormulaTest(unittest.TestCase):

@@ -14,7 +14,7 @@ import pandas as pd
 from src.backtest.benchmark import load_cbond_index
 from src.backtest.loader import aligned_wides
 from src.backtest.metrics import compute_metrics, trade_metrics
-from src.backtest.portfolio import topn_weights
+from src.backtest.portfolio import topn_target_builder
 from src.backtest.runner import run_cb_backtest
 from src.backtest.trading_rules import CBTradingRules
 from src.config import DATA_DIR
@@ -163,7 +163,7 @@ def run_realistic_baseline(config: RealisticConfig | None = None) -> dict:
     )
 
     # 目标权重在信号日生成，执行日不再根据开盘可交易性临时换候补。
-    frozen_weights = topn_weights(
+    target_builder = topn_target_builder(
         raw, eligible, cfg.n_hold, cfg.buffer_mult, coverage_floor=0.6,
     )
     volume, limit_up, limit_down = execution_wides(open_wide, close_wide)
@@ -177,7 +177,7 @@ def run_realistic_baseline(config: RealisticConfig | None = None) -> dict:
     )
     realistic = run_cb_backtest(
         raw, open_wide, close_wide, n_hold=cfg.n_hold, freq="W",
-        target_weight_wide=frozen_weights,
+        target_weight_builder=target_builder,
         rules=rules,
         volume_wide=volume,
         limit_up_wide=limit_up,

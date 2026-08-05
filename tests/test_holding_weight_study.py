@@ -86,6 +86,31 @@ class HoldingWeightSchemesTest(unittest.TestCase):
             self.assertLessEqual(len(codes), hw.N_HOLD)
             self.assertEqual(len(codes), len(set(codes)), "选券出现重复")
 
+    def test_weekly_selection_ignores_midweek_phantom_targets(self):
+        """缓冲带的 prev 必须是上周真实目标，不能被周中未成交排名改写。"""
+        idx = pd.bdate_range("2024-01-01", periods=10)
+        cols = [f"B{i:02d}" for i in range(50)]
+        raw = pd.DataFrame(
+            np.tile(np.arange(1.0, 51.0), (len(idx), 1)),
+            index=idx,
+            columns=cols,
+        )
+        # 第一周周五 B00 入选；第二周周中跌出 top40，周五回到第30名。
+        # 周频缓冲应继续保留 B00；逐日更新的旧实现会在周中把它丢掉。
+        raw.loc[idx[5:9], "B00"] = 100.0
+        second_friday = pd.Series(
+            np.arange(1.0, 51.0), index=cols,
+        )
+        second_friday.loc["B00"] = 30.5
+        raw.loc[idx[-1]] = second_friday
+        eligible = pd.DataFrame(True, index=idx, columns=cols)
+
+        weekly = hw._baseline_selection(raw, eligible, rebalance_freq="W")
+        daily = hw._baseline_selection(raw, eligible, rebalance_freq="D")
+
+        self.assertIn("B00", weekly[idx[-1]])
+        self.assertNotIn("B00", daily[idx[-1]])
+
 
 if __name__ == "__main__":
     unittest.main()

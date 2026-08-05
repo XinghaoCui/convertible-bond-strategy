@@ -283,7 +283,11 @@ def signal_scores_to_weights(
     *,
     n_hold: int = 20,
     buffer_mult: float = 2.0,
+    execution_open_wide: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """只在周度信号行更新缓冲带，非信号日保持整行 NaN（引擎语义=无指令）。"""
-    weights = topn_weights(signal_scores, None, n_hold, buffer_mult)
+    weights = topn_weights(
+        signal_scores, None, n_hold, buffer_mult, rebalance_freq="W",
+        execution_open_wide=execution_open_wide,
+    )
     return weights.reindex(index=calendar, columns=signal_scores.columns)

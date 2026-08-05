@@ -19,6 +19,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 from src.backtest.engine import run_backtest  # noqa: E402
+from src.backtest.calendar import rebalance_dates  # noqa: E402
 from src.backtest.loader import aligned_wides  # noqa: E402
 from src.backtest.metrics import compute_metrics  # noqa: E402
 from src.backtest.portfolio import CoverageGuard  # noqa: E402
@@ -125,18 +126,24 @@ def _wide(panel: pd.DataFrame, value: str, idx, cols) -> pd.DataFrame:
 
 
 def _topn_weight(score: pd.DataFrame, eligible: pd.DataFrame, weight_raw: pd.DataFrame,
-                 n: int) -> pd.DataFrame:
+                 n: int, rebalance_freq: str = "W") -> pd.DataFrame:
     out = pd.DataFrame(0.0, index=score.index, columns=score.columns)
     guard = CoverageGuard()
     prev_row: pd.Series | None = None
+    active_dates = set(rebalance_dates(pd.DatetimeIndex(score.index), rebalance_freq))
     for d in score.index:
         sc = score.loc[d]
         ok = eligible.loc[d].reindex(sc.index).fillna(False).astype(bool)
         ranked = sc[ok & sc.notna()]
-        # 字段塌缩护栏：横截面骤降时沿用上一日权重行，不往塌缩池里重选
-        if guard.collapsed(int(ranked.notna().sum())):
+        collapsed = guard.collapsed(int(ranked.notna().sum()))
+        if d not in active_dates:
             if prev_row is not None:
                 out.loc[d] = prev_row
+            continue
+        # 字段塌缩护栏：横截面骤降时沿用上一日权重行，不往塌缩池里重选
+        if collapsed:
+            if prev_row is not None:
+                out.loc[d] = prev_row.where(ok, 0.0)
             continue
         target = list(ranked.sort_values().head(n).index)
         if not target:
@@ -148,6 +155,7 @@ def _topn_weight(score: pd.DataFrame, eligible: pd.DataFrame, weight_raw: pd.Dat
         if float(w.sum()) <= 0:
             w = pd.Series(1.0, index=target)
         out.loc[d, target] = w / w.sum()
+        prev_row = out.loc[d].copy()
     return out
 
 
@@ -171,16 +179,29 @@ def _layered_weights(raw_score, eligible, field, core_n, defensive_n, aggressive
              ("aggr", aggressive_score, aggressive_n, 0.15)]
     prev = {name: [] for name, *_ in specs}
     guards = {name: CoverageGuard() for name, *_ in specs}
+    active_dates = set(rebalance_dates(pd.DatetimeIndex(raw_score.index), "W"))
     for d in raw_score.index:
         ok = eligible.loc[d].fillna(False).astype(bool)
+        day_ranks = {}
+        day_collapsed = {}
         for name, score, n, weight in specs:
             ranked = list(score.loc[d][ok].dropna().sort_values().index)
-            if guards[name].collapsed(len(ranked)):
+            day_ranks[name] = ranked
+            day_collapsed[name] = guards[name].collapsed(len(ranked))
+        if d not in active_dates:
+            for name, _, _, weight in specs:
                 _add_bucket(out, d, prev[name], weight)
-                continue
-            sel = ranked[:n]
-            prev[name] = sel
-            _add_bucket(out, d, sel, weight)
+        else:
+            for name, _, n, weight in specs:
+                if day_collapsed[name]:
+                    prev[name] = [
+                        code for code in prev[name] if bool(ok.get(code, False))
+                    ]
+                    _add_bucket(out, d, prev[name], weight)
+                    continue
+                sel = day_ranks[name][:n]
+                prev[name] = sel
+                _add_bucket(out, d, sel, weight)
         s = out.loc[d].sum()
         if s > 0:
             out.loc[d] = out.loc[d] / s
@@ -192,19 +213,34 @@ def _sleeve_weights(raw_score, down_score, eligible, field, dl_n, dw_n) -> pd.Da
     floor_health = field["bond_price"] >= field["bond_floor"] * 0.90
     prev = {"dl": [], "dw": []}
     guards = {"dl": CoverageGuard(), "dw": CoverageGuard()}
+    active_dates = set(rebalance_dates(pd.DatetimeIndex(raw_score.index), "W"))
     for d in raw_score.index:
         ok = eligible.loc[d].fillna(False).astype(bool)
         dl_ranked = list(raw_score.loc[d][ok].dropna().sort_values().index)
         dw_ok = ok & floor_health.loc[d].fillna(False)
         dw_ranked = list(down_score.loc[d][dw_ok].dropna().sort_values().index)
-        for name, ranked, n, weight in (("dl", dl_ranked, dl_n, 0.70),
-                                        ("dw", dw_ranked, dw_n, 0.30)):
-            if guards[name].collapsed(len(ranked)):
+        specs = (("dl", dl_ranked, dl_n, 0.70),
+                 ("dw", dw_ranked, dw_n, 0.30))
+        day_collapsed = {
+            name: guards[name].collapsed(len(ranked))
+            for name, ranked, _, _ in specs
+        }
+        if d not in active_dates:
+            for name, _, _, weight in specs:
                 _add_bucket(out, d, prev[name], weight)
-                continue
-            sel = ranked[:n]
-            prev[name] = sel
-            _add_bucket(out, d, sel, weight)
+        else:
+            for name, ranked, n, weight in specs:
+                if day_collapsed[name]:
+                    hard_ok = ok if name == "dl" else dw_ok
+                    prev[name] = [
+                        code for code in prev[name]
+                        if bool(hard_ok.get(code, False))
+                    ]
+                    _add_bucket(out, d, prev[name], weight)
+                    continue
+                sel = ranked[:n]
+                prev[name] = sel
+                _add_bucket(out, d, sel, weight)
         s = out.loc[d].sum()
         if s > 0:
             out.loc[d] = out.loc[d] / s

@@ -123,17 +123,27 @@ class BenchmarkFreshnessTest(unittest.TestCase):
 
         from src.backtest import benchmark
 
+        today = pd.Timestamp.today().normalize()
+        stale_last = today - pd.Timedelta(days=60)
         fresh = pd.Series([500.0, 501.0],
-                          index=pd.to_datetime(["2026-07-02", "2026-07-03"]))
+                          index=pd.to_datetime([
+                              today - pd.Timedelta(days=1),
+                              today,
+                          ]))
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
-            path = self._write_cache(base, "2026-06-04")
+            path = self._write_cache(base, str(stale_last.date()))
             old = time.time() - 30 * 86400
             os.utime(path, (old, old))
             with mock.patch.object(benchmark, "DATA_DIR", base), \
-                 mock.patch.object(benchmark, "_via_tx", return_value=fresh):
+                 mock.patch.object(benchmark, "_via_tx", return_value=fresh) as fetch:
                 s = benchmark.load_cbond_index()
-        self.assertEqual(str(s.index.max().date()), "2026-07-03")
+        self.assertEqual(str(s.index.max().date()), str(today.date()))
+        self.assertEqual(
+            fetch.call_args.kwargs["start_date"],
+            (stale_last - pd.Timedelta(days=14)).strftime("%Y%m%d"),
+        )
+        self.assertIn(pd.Timestamp("2024-01-02"), s.index)
 
     def test_refetch_failure_falls_back_to_stale_cache(self):
         import os
@@ -153,6 +163,38 @@ class BenchmarkFreshnessTest(unittest.TestCase):
         # 重抓失败退回旧缓存（旧总比没有强），不返回 None
         self.assertIsNotNone(s)
         self.assertEqual(str(s.index.max().date()), "2026-06-04")
+
+    def test_tx_source_retries_transient_failure(self):
+        from src.backtest import benchmark
+
+        frame = pd.DataFrame({
+            "date": ["2026-07-30", "2026-07-31"],
+            "close": [496.18, 499.68],
+        })
+        with mock.patch.object(
+            benchmark.ak,
+            "stock_zh_index_daily_tx",
+            side_effect=[RuntimeError("chunk timeout"), frame],
+        ) as fetch, mock.patch.object(benchmark.time, "sleep") as sleep:
+            result = benchmark._via_tx()
+
+        self.assertEqual(fetch.call_count, 2)
+        fetch.assert_called_with(symbol="sh000832", start_date="")
+        sleep.assert_called_once_with(2.0)
+        self.assertEqual(str(result.index.max().date()), "2026-07-31")
+
+    def test_tx_source_does_not_accept_empty_response(self):
+        from src.backtest import benchmark
+
+        with mock.patch.object(
+            benchmark.ak,
+            "stock_zh_index_daily_tx",
+            return_value=pd.DataFrame(),
+        ) as fetch, mock.patch.object(benchmark.time, "sleep"):
+            result = benchmark._via_tx()
+
+        self.assertIsNone(result)
+        self.assertEqual(fetch.call_count, 3)
 
 
 class ValueCacheFailureNotPoisonedTest(unittest.TestCase):
@@ -214,6 +256,147 @@ class TopnGuardBaselinePurityTest(unittest.TestCase):
             pd.testing.assert_series_equal(row, normal_last, check_names=False)
         # 无护栏的旧路径会在survivor两只券上各配 0.5：确认没有发生
         self.assertLess(float(w.iloc[-1].max()), 0.5)
+
+
+class TopnRebalanceFrequencyTest(unittest.TestCase):
+    def test_weekly_buffer_uses_last_weekly_target_not_midweek_phantom_target(self):
+        """周频缓冲带只能以上次周频目标为基准，周中从未成交的排名不能改写 prev。"""
+        from src.backtest.portfolio import topn_weights
+
+        idx = pd.bdate_range("2024-01-01", periods=10)
+        score = pd.DataFrame(
+            {
+                # 第一周周五 A 第一；第二周周一至周四 A 跌出缓冲带；
+                # 第二周周五 A 回到第二名，仍在 top(2*N) 内，应保留 A。
+                "A": [1, 1, 1, 1, 1, 9, 9, 9, 9, 2],
+                "B": [2, 2, 2, 2, 2, 1, 1, 1, 1, 1],
+                "C": [3, 3, 3, 3, 3, 2, 2, 2, 2, 3],
+            },
+            index=idx,
+        )
+        weekly = topn_weights(
+            score, None, n=1, buffer_mult=2.0, coverage_floor=0,
+            rebalance_freq="W",
+        )
+        daily = topn_weights(
+            score, None, n=1, buffer_mult=2.0, coverage_floor=0,
+        )
+
+        self.assertEqual(float(weekly.loc[idx[-1], "A"]), 1.0)
+        self.assertEqual(float(daily.loc[idx[-1], "B"]), 1.0)
+        pd.testing.assert_series_equal(
+            weekly.loc[idx[4]], weekly.loc[idx[5]], check_names=False,
+        )
+
+    def test_weekly_buffer_uses_filled_holdings_not_unfilled_target(self):
+        """上周目标次日停牌未买到，不能在本周缓冲带里冒充真实老持仓。"""
+        from src.backtest.portfolio import topn_weights
+
+        idx = pd.bdate_range("2024-01-01", periods=10)
+        score = pd.DataFrame(
+            {
+                "A": [1.0] * 9 + [2.0],
+                "B": [2.0] * 9 + [1.0],
+            },
+            index=idx,
+        )
+        opens = pd.DataFrame(100.0, index=idx, columns=score.columns)
+        opens.loc[idx[5], "A"] = np.nan
+
+        ideal = topn_weights(
+            score, None, n=1, buffer_mult=2.0, coverage_floor=0,
+            rebalance_freq="W",
+        )
+        filled = topn_weights(
+            score, None, n=1, buffer_mult=2.0, coverage_floor=0,
+            rebalance_freq="W", execution_open_wide=opens,
+        )
+
+        self.assertEqual(float(ideal.loc[idx[-1], "A"]), 1.0)
+        self.assertEqual(float(filled.loc[idx[-1], "B"]), 1.0)
+
+    def test_collapse_guard_never_carries_hard_ineligible_bond(self):
+        """字段塌缩可维持合格旧仓，但到期/正股质量等硬过滤必须先执行。"""
+        from src.backtest.portfolio import topn_weights
+
+        idx = pd.bdate_range("2024-01-01", periods=10)
+        cols = [f"B{i:02d}" for i in range(10)]
+        score = pd.DataFrame(
+            np.tile(np.arange(1.0, 11.0), (len(idx), 1)),
+            index=idx,
+            columns=cols,
+        )
+        eligible = pd.DataFrame(True, index=idx, columns=cols)
+        score.loc[idx[-1], :] = np.nan
+        score.loc[idx[-1], "B09"] = 1.0
+        eligible.loc[idx[-1], "B00"] = False
+
+        weights = topn_weights(
+            score, eligible, n=2, buffer_mult=2.0,
+            rebalance_freq="W",
+        )
+
+        self.assertEqual(float(weights.loc[idx[-1], "B00"]), 0.0)
+        self.assertEqual(float(weights.loc[idx[-1], "B01"]), 1.0)
+
+    def test_multi_leg_buffer_does_not_borrow_other_legs_holding(self):
+        """合并账户里的 B 不能被第一条腿误认为自己的缓冲带老仓。"""
+        from src.backtest.portfolio import (
+            combine_target_builders,
+            topn_target_builder,
+        )
+
+        dates = pd.to_datetime(["2024-01-05", "2024-01-12"])
+        leg_one = pd.DataFrame(
+            {"A": [1.0, 2.0], "B": [2.0, 1.0]},
+            index=dates,
+        )
+        leg_two = pd.DataFrame(
+            {"A": [2.0, 2.0], "B": [1.0, 1.0]},
+            index=dates,
+        )
+        builder = combine_target_builders(
+            [
+                topn_target_builder(leg_one, None, 1, 2.0),
+                topn_target_builder(leg_two, None, 1, 2.0),
+            ],
+            [0.5, 0.5],
+        )
+
+        first = builder(dates[0], pd.Series({"A": 0.0, "B": 0.0}))
+        second = builder(dates[1], pd.Series({"A": 1.0, "B": 1.0}))
+
+        self.assertAlmostEqual(float(first["A"]), 0.5)
+        self.assertAlmostEqual(float(first["B"]), 0.5)
+        self.assertAlmostEqual(float(second["A"]), 0.5)
+        self.assertAlmostEqual(float(second["B"]), 0.5)
+
+
+class LegacyOptimizationWeeklyStateTest(unittest.TestCase):
+    def test_weight_guard_carries_last_weekly_target_on_collapse(self):
+        """旧优化脚本的塌缩兜底也必须引用上一周真实权重，不能变成全现金。"""
+        from src.backtest.run_optimizations import _topn_weight
+
+        idx = pd.bdate_range("2024-01-01", periods=10)
+        cols = [f"B{i:02d}" for i in range(10)]
+        score = pd.DataFrame(
+            np.tile(np.arange(1.0, 11.0), (len(idx), 1)),
+            index=idx,
+            columns=cols,
+        )
+        # 第二周周五只有一只有值，远低于此前 10 只的常态，应保持第一周 B00。
+        score.loc[idx[-1], :] = np.nan
+        score.loc[idx[-1], "B09"] = 1.0
+        eligible = pd.DataFrame(True, index=idx, columns=cols)
+        raw_weight = pd.DataFrame(1.0, index=idx, columns=cols)
+
+        weights = _topn_weight(
+            score, eligible, raw_weight, n=1, rebalance_freq="W",
+        )
+
+        self.assertEqual(float(weights.loc[idx[4], "B00"]), 1.0)
+        self.assertEqual(float(weights.loc[idx[-1], "B00"]), 1.0)
+        self.assertEqual(float(weights.loc[idx[-1]].sum()), 1.0)
 
 
 class DownwardWindowGuardTest(unittest.TestCase):

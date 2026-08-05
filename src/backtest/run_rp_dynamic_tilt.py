@@ -145,8 +145,13 @@ def main():
     legs, prem = _legs(score, close_w)
     eligible = combine(build_filter_masks(legs["double_low"]), ["maturity"])
 
-    leg_w = {n: topn_weights(legs[n], eligible, N_HOLD, BUFFER)
-             for n in ("double_low", "low_premium", "cb_lowvol", "debt_floor")}
+    leg_w = {
+        n: topn_weights(
+            legs[n], eligible, N_HOLD, BUFFER, rebalance_freq="W",
+            execution_open_wide=open_w,
+        )
+        for n in ("double_low", "low_premium", "cb_lowvol", "debt_floor")
+    }
     leg_nav = {n: _run(leg_w[n], open_w, close_w, 20.0) for n in leg_w}
     green = _green_series(score, close_w, eligible, leg_nav, prem)
 

@@ -10,7 +10,7 @@ import unittest
 
 import pandas as pd
 
-from src.backtest.metrics import _by_year
+from src.backtest.metrics import _by_year, anchored_nav_slice, compute_metrics
 
 
 class TestByYear(unittest.TestCase):
@@ -29,6 +29,16 @@ class TestByYear(unittest.TestCase):
         nav = pd.Series([1.0, 1.2], index=idx)
         out = _by_year(nav)
         self.assertAlmostEqual(out[2023], 20.0, places=2)
+
+    def test_anchored_slice_keeps_first_in_window_return(self):
+        idx = pd.to_datetime(["2022-12-30", "2023-01-03", "2023-01-04"])
+        nav = pd.Series([1.0, 1.1, 1.1], index=idx)
+        sliced = anchored_nav_slice(nav, start="2023-01-01")
+        self.assertEqual(list(sliced.index), list(idx))
+        self.assertAlmostEqual(
+            compute_metrics(sliced)["total_return_pct"],
+            10.0,
+        )
 
 
 if __name__ == "__main__":

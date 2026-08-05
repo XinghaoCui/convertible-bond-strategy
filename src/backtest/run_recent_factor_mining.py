@@ -20,6 +20,7 @@ from src.backtest.engine import BacktestResult
 from src.backtest.factor_statistics import moving_block_max_mean_test
 from src.backtest.loader import aligned_wides
 from src.backtest.metrics import compute_metrics
+from src.backtest.portfolio import topn_target_builder
 from src.backtest.recent_attribution import (
     build_opportunity_rows,
     complete_signal_windows,
@@ -33,6 +34,7 @@ from src.strategy.signals import deep_value_signal
 
 N_HOLD = 20
 BUFFER = 2.0
+COVERAGE_FLOOR = 0.6
 COSTS = (10.0, 20.0, 50.0)
 START_2023 = pd.Timestamp("2023-01-01")
 END_2024 = pd.Timestamp("2024-12-31")
@@ -84,6 +86,13 @@ def _run(
     eligible: pd.DataFrame,
     cost: float,
 ) -> BacktestResult:
+    target_builder = topn_target_builder(
+        score,
+        eligible,
+        N_HOLD,
+        BUFFER,
+        coverage_floor=COVERAGE_FLOOR,
+    )
     return run_cb_backtest(
         score,
         open_wide,
@@ -93,6 +102,8 @@ def _run(
         cost_bps=cost,
         eligible_wide=eligible,
         buffer_mult=BUFFER,
+        target_weight_builder=target_builder,
+        freeze_targets=True,
     )
 
 

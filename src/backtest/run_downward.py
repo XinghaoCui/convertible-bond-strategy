@@ -82,8 +82,14 @@ def run() -> dict:
 
     # 5) 双 sleeve 等权混合：先把两腿合成一张逐日目标权重表，再走【同一回测引擎】执行一次，
     #    而不是把两条净值的日收益事后混合（那会绕过引擎的成交/费用/现金口径）。
-    w_dl = topn_weights(dl_signal, maturity, n=BASE["n_hold"])
-    w_dw = topn_weights(cand, elig_dw, n=BASE["n_hold"])
+    w_dl = topn_weights(
+        dl_signal, maturity, n=BASE["n_hold"], rebalance_freq=BASE["freq"],
+        execution_open_wide=open_w,
+    )
+    w_dw = topn_weights(
+        cand, elig_dw, n=BASE["n_hold"], rebalance_freq=BASE["freq"],
+        execution_open_wide=open_w,
+    )
     w_blend = combine_weights([w_dl, w_dw], [0.5, 0.5])
     r_blend = run_backtest(dl_signal, open_w, close_w, target_weight_wide=w_blend,
                            freq=BASE["freq"], cost_bps=BASE["cost_bps"], n_hold=BASE["n_hold"])

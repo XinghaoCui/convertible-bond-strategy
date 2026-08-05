@@ -96,7 +96,13 @@ def main():
     eligible = combine(build_filter_masks(statics["double_low"]), ["maturity"])
 
     # 两条静态腿的权重表和单腿净值（用于估配比），全程不随窗口变
-    static_w = {n: topn_weights(statics[n], eligible, N_HOLD, BUFFER) for n in STATIC_LEGS}
+    static_w = {
+        n: topn_weights(
+            statics[n], eligible, N_HOLD, BUFFER, rebalance_freq="W",
+            execution_open_wide=open_w,
+        )
+        for n in STATIC_LEGS
+    }
     static_nav = {n: _run_weights(static_w[n], open_w, close_w, 20.0).nav for n in STATIC_LEGS}
 
     out = {"is_end": IS_END, "oos_start": OOS_START, "windows": {}}
@@ -104,7 +110,10 @@ def main():
 
     for win in WINDOWS:
         lv = _lowvol(close_w, win).reindex(index=score.index, columns=score.columns)
-        lv_w = topn_weights(lv, eligible, N_HOLD, BUFFER)
+        lv_w = topn_weights(
+            lv, eligible, N_HOLD, BUFFER, rebalance_freq="W",
+            execution_open_wide=open_w,
+        )
         lv_nav = _run_weights(lv_w, open_w, close_w, 20.0).nav
 
         # 单腿 cb_lowvol 表现（看防守力本身稳不稳）

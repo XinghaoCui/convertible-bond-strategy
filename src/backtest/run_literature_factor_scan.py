@@ -40,7 +40,7 @@ from src.backtest.run_recent_factor_mining import (
     _mean_overlap,
     _proxy_quintile_audit,
     _rank_ic_series,
-    _run,
+    _run as _run_frozen_targets,
     _segments,
     _selected_sets,
     _weekly_corr,
@@ -85,6 +85,17 @@ GATE_LABELS = {
     "single_year_concentration": "正主动收益单年集中度不超过 60%",
     "reality_check": "六候选主动收益校正 p 不高于 0.10",
 }
+
+
+def _run(
+    score: pd.DataFrame,
+    open_wide: pd.DataFrame,
+    close_wide: pd.DataFrame,
+    eligible: pd.DataFrame,
+    cost: float,
+):
+    """Run literature candidates under the shared signal-date target freeze."""
+    return _run_frozen_targets(score, open_wide, close_wide, eligible, cost)
 
 
 def _normalise_code(series: pd.Series) -> pd.Series:

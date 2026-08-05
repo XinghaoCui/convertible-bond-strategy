@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import queue
+import threading
 import time
 from collections.abc import Callable, Mapping
 from urllib.error import HTTPError, URLError
@@ -17,12 +19,15 @@ SZSE_QUERY_URL = "https://www.szse.cn/api/disc/announcement/annList"
 SZSE_ATTACHMENT_BASE = "https://disc.static.szse.cn/download"
 
 SSE_QUERY_VERSION = "sse_kzz_v1"
-SZSE_QUERY_VERSION = "szse_listed_cb_v1"
+SZSE_QUERY_VERSION = "szse_listed_cb_v3"
 SSE_PAGE_SIZE = 100
 SZSE_PAGE_SIZE = 50
 MAX_DATE_SPAN_DAYS = 89
 SZSE_STOCK_BATCH_SIZE = 600
-SZSE_SEARCH_TERMS = ("转债", "可转换")
+# "转2" covers abbreviated second-generation names such as 中装转2.  A bare
+# "清偿" query is intentionally excluded: it returns thousands of unrelated
+# issuer-debt notices and weakens unique-issuer matching without adding CB hits.
+SZSE_SEARCH_TERMS = ("转债", "可转换", "转2")
 
 RAW_COLUMNS = [
     "代码", "简称", "公告标题", "公告时间", "公告链接", "source",
@@ -30,10 +35,71 @@ RAW_COLUMNS = [
 ]
 
 JsonRequester = Callable[[str, str, dict[str, object]], Mapping[str, object]]
+HTTP_RESPONSE_WALL_SECONDS = 45.0
+HTTP_READ_CHUNK_BYTES = 64 * 1024
 
 
-def _http_json(method: str, url: str, data: dict[str, object]) -> Mapping[str, object]:
+def _call_with_wall_deadline(
+    operation: Callable[[], object],
+    *,
+    wall_seconds: float = HTTP_RESPONSE_WALL_SECONDS,
+) -> object:
+    """Bound connection, redirects, and body reads without a writer process."""
+    if wall_seconds <= 0:
+        raise ValueError("wall_seconds must be positive")
+    outcome: queue.Queue[tuple[bool, object]] = queue.Queue(maxsize=1)
+
+    def run() -> None:
+        try:
+            outcome.put((True, operation()))
+        except Exception as exc:  # noqa: BLE001 - re-raised in caller
+            outcome.put((False, exc))
+
+    threading.Thread(target=run, daemon=True).start()
+    try:
+        succeeded, value = outcome.get(timeout=wall_seconds)
+    except queue.Empty as exc:
+        raise TimeoutError(
+            "official JSON request exceeded wall deadline"
+        ) from exc
+    if not succeeded:
+        raise value
+    return value
+
+
+def _read_response_with_deadline(
+    response: object,
+    *,
+    wall_seconds: float = HTTP_RESPONSE_WALL_SECONDS,
+) -> bytes:
+    """Read a response under a wall-clock cap, including slow trickle bodies."""
+    if wall_seconds <= 0:
+        raise ValueError("wall_seconds must be positive")
+    deadline = time.monotonic() + wall_seconds
+    chunks: list[bytes] = []
+    read_chunk = getattr(response, "read1", None)
+    if not callable(read_chunk):
+        read_chunk = response.read
+    while True:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("official JSON response exceeded wall deadline")
+        chunk = read_chunk(HTTP_READ_CHUNK_BYTES)
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
+
+
+def _http_json(
+    method: str,
+    url: str,
+    data: dict[str, object],
+    *,
+    attempts: int = 3,
+    wall_seconds: float = HTTP_RESPONSE_WALL_SECONDS,
+) -> Mapping[str, object]:
     """Request one official JSON endpoint with bounded retries."""
+    if not isinstance(attempts, int) or isinstance(attempts, bool) or attempts < 1:
+        raise ValueError("attempts must be a positive integer")
     method = method.upper()
     headers = {
         "Accept": "application/json, text/javascript, */*; q=0.01",
@@ -57,17 +123,30 @@ def _http_json(method: str, url: str, data: dict[str, object]) -> Mapping[str, o
         raise ValueError(f"不支持的公告请求方法：{method}")
 
     last_error: Exception | None = None
-    for attempt in range(3):
+    for attempt in range(attempts):
         try:
             request = Request(request_url, data=body, headers=headers, method=method)
-            with urlopen(request, timeout=25) as response:  # noqa: S310 - fixed official hosts
-                payload = json.loads(response.read().decode("utf-8-sig"))
-            if not isinstance(payload, dict):
-                raise ValueError("官方公告接口未返回 JSON 对象")
+            def request_once(
+                request_to_send: Request = request,
+            ) -> Mapping[str, object]:
+                with urlopen(  # noqa: S310 - fixed official hosts
+                    request_to_send, timeout=25
+                ) as response:
+                    raw = _read_response_with_deadline(
+                        response, wall_seconds=wall_seconds
+                    )
+                    payload = json.loads(raw.decode("utf-8-sig"))
+                if not isinstance(payload, dict):
+                    raise ValueError("官方公告接口未返回 JSON 对象")
+                return payload
+
+            payload = _call_with_wall_deadline(
+                request_once, wall_seconds=wall_seconds
+            )
             return payload
         except (HTTPError, URLError, TimeoutError, OSError, ValueError) as exc:
             last_error = exc
-            if attempt < 2:
+            if attempt < attempts - 1:
                 time.sleep(0.5 * (2 ** attempt))
     raise RuntimeError(f"官方公告接口连续失败：{url}") from last_error
 

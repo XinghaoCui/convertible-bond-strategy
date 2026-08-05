@@ -1,0 +1,36 @@
+{
+  "snapshot_type": "historical_meeting_input",
+  "snapshot_note": "仅用于复现2026-07-29组会材料；当前主策略监控以最新严格终值闸门报告为准。",
+  "common_as_of": "2026-07-24",
+  "monitor_status": {
+    "status": "WATCH",
+    "label": "黄色观察"
+  },
+  "windows": {
+    "13": {
+      "strategy_return_pct": -1.63,
+      "benchmark_return_pct": -3.74,
+      "geometric_excess_pct": 2.20,
+      "sharpe": -0.45
+    },
+    "26": {
+      "strategy_return_pct": -7.98,
+      "benchmark_return_pct": -7.43,
+      "geometric_excess_pct": -0.60,
+      "sharpe": -1.32
+    },
+    "52": {
+      "strategy_return_pct": 1.29,
+      "benchmark_return_pct": 6.73,
+      "geometric_excess_pct": -5.10,
+      "sharpe": 0.17
+    }
+  },
+  "full_history": {
+    "cagr_pct": 18.16,
+    "max_drawdown_pct": -16.61,
+    "sharpe": 1.40,
+    "annual_turnover_pct": 854.73,
+    "status": "HISTORICAL_PROXY_SUPERSEDED_BY_TERMINAL_GATE"
+  }
+}

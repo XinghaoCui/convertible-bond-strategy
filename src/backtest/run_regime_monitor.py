@@ -129,8 +129,13 @@ def main():
     eligible = combine(build_filter_masks(legs["double_low"]), ["maturity"])
 
     # --- 三条腿净值 + RP_three 组合 ---
-    leg_w = {n: topn_weights(legs[n], eligible, N_HOLD, BUFFER) for n in
-             ("double_low", "low_premium", "cb_lowvol", "debt_floor")}
+    leg_w = {
+        n: topn_weights(
+            legs[n], eligible, N_HOLD, BUFFER, rebalance_freq="W",
+            execution_open_wide=open_w,
+        )
+        for n in ("double_low", "low_premium", "cb_lowvol", "debt_floor")
+    }
     leg_nav = {n: _run_weights(leg_w[n], open_w, close_w).nav for n in leg_w}
     rp_merged = combine_weights([leg_w[n] for n in RP_THREE_LEGS], list(RP_THREE_DEFAULT_COEFFS))
     rp_nav = _run_weights(rp_merged, open_w, close_w).nav

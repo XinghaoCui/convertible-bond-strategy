@@ -12,6 +12,7 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import re
 import time
 from pathlib import Path
 from typing import Callable, Iterable
@@ -35,6 +36,8 @@ HISTORY_COVERAGE_PATH = HISTORY_DIR / "corporate_action_history_coverage.json"
 UNIVERSE_PATH = CB_UNIVERSE_DIR / "cb_universe_latest.csv"
 
 HISTORY_QUERY_VERSION = "cninfo_event_history_v1"
+HISTORY_INTEGRITY_VERSION = 1
+HISTORY_CLASSIFIER_VERSION = "corporate_action_classifier_v2"
 DEFAULT_KEYWORDS = ("赎回", "到期", "兑付", "回售", "违约", "清偿")
 DEFAULT_CHUNK_DAYS = 366
 
@@ -47,6 +50,7 @@ EVENT_COLUMNS = [
     "event_id", "announcement_id", "bond_code", "bond_name",
     "source_stock_code", "event_type", "event_stage", "action",
     "known_at", "effective_date", "cash_per_bond", "cash_basis",
+    "source_pdf_sha256", "review_fingerprint", "reviewer", "reviewed_at",
     "announcement_title", "announcement_url", "match_state", "match_method",
     "evidence_level", "status", "fetched_at",
 ]
@@ -57,11 +61,34 @@ def classify_stage(title: object, event_type: str) -> str:
     text = clean_title(title)
     if not text:
         return "UNKNOWN"
-    if any(token in text for token in ("结果公告", "完成公告", "摘牌结果")):
+    if any(token in text for token in (
+        "结果公告",
+        "赎回结果",
+        "兑付结果",
+        "回售结果",
+        "完成公告",
+        "摘牌结果",
+    )):
         return "RESULT"
     if event_type == "OFFICIAL_NO_REDEEM":
         return "DECISION"
-    if any(token in text for token in ("实施", "赎回暨摘牌", "到期兑付暨摘牌")):
+    if any(token in text for token in (
+        "实施",
+        "赎回暨摘牌",
+        "到期兑付暨摘牌",
+        "赎回及摘牌",
+        "兑付及摘牌",
+        "到期赎回及摘牌",
+        "现金清偿",
+        "清偿暨摘牌",
+        "根据重整计划清偿",
+    )) or (
+        event_type == "OFFICIAL_MATURITY_REDEMPTION"
+        and re.search(r"到期.{0,12}(?:兑付|摘牌)", text)
+    ) or (
+        event_type == "OFFICIAL_REDEEM"
+        and re.search(r"赎回.{0,24}(?:转债|可转换公司债券).{0,4}公告", text)
+    ):
         return "IMPLEMENTATION"
     if "提示性公告" in text or "提示公告" in text or "第" in text and "次提示" in text:
         return "REMINDER"
@@ -207,6 +234,81 @@ def _atomic_json(value: dict, path: Path) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def history_integrity_payload(
+    raw: pd.DataFrame,
+    events: pd.DataFrame,
+    *,
+    raw_path: Path,
+    event_path: Path,
+) -> dict:
+    """Fingerprint both committed artifacts after their atomic replacement."""
+
+    raw_ids = raw["announcement_id"].astype(str).str.strip()
+    event_ids = events["event_id"].astype(str).str.strip()
+    keyword_counts = (
+        raw["query_keyword"].astype(str).value_counts().sort_index().to_dict()
+    )
+    return {
+        "integrity_version": HISTORY_INTEGRITY_VERSION,
+        "classifier_version": HISTORY_CLASSIFIER_VERSION,
+        "raw_documents": int(len(raw)),
+        "matched_events": int(len(events)),
+        "raw_unique_announcements": int(raw_ids[raw_ids.ne("")].nunique()),
+        "event_unique_ids": int(event_ids[event_ids.ne("")].nunique()),
+        "raw_sha256": _sha256(Path(raw_path)),
+        "event_sha256": _sha256(Path(event_path)),
+        "keyword_document_counts": {
+            str(key): int(value) for key, value in keyword_counts.items()
+        },
+    }
+
+
+def rebuild_events_from_cache(
+    *,
+    universe_path: Path = UNIVERSE_PATH,
+    raw_path: Path = RAW_HISTORY_PATH,
+    event_path: Path = EVENT_HISTORY_PATH,
+    coverage_path: Path = HISTORY_COVERAGE_PATH,
+) -> pd.DataFrame:
+    """Reapply the current classifier to the frozen raw announcement cache."""
+    universe_path = Path(universe_path)
+    raw_path = Path(raw_path)
+    event_path = Path(event_path)
+    if not universe_path.exists():
+        raise FileNotFoundError(f"缺少可转债全域：{universe_path}")
+    if not raw_path.exists():
+        raise FileNotFoundError(f"缺少历史公告原始缓存：{raw_path}")
+    universe = pd.read_csv(
+        universe_path,
+        dtype={"bond_code": str, "stock_code": str},
+    )
+    raw = _read_csv(raw_path, RAW_COLUMNS)
+    rebuilt = build_event_rows(
+        raw,
+        universe,
+        dt.datetime.now().isoformat(timespec="seconds"),
+    )
+    _atomic_csv(rebuilt, event_path)
+    state = _read_state(Path(coverage_path))
+    state.update(history_integrity_payload(
+        raw,
+        rebuilt,
+        raw_path=raw_path,
+        event_path=event_path,
+    ))
+    state["checked_at"] = dt.datetime.now().isoformat(timespec="seconds")
+    _atomic_json(state, Path(coverage_path))
+    return rebuilt
+
+
 def _read_state(path: Path) -> dict:
     if not path.exists():
         return {}
@@ -332,6 +434,8 @@ def run(start: str = PANEL_START, end: str | None = None,
         raw_cache = _merge_raw(raw_cache, fresh_raw)
         event_cache = _merge_events(event_cache, fresh_events)
 
+        _atomic_csv(raw_cache, raw_path)
+        _atomic_csv(event_cache, event_path)
         next_state = {
             "coverage_start": start_day.isoformat(),
             "covered_through": chunk_end.isoformat(),
@@ -340,12 +444,14 @@ def run(start: str = PANEL_START, end: str | None = None,
             "query_version": HISTORY_QUERY_VERSION,
             "keywords": list(keywords),
             "complete": chunk_end >= end_day,
-            "raw_documents": int(len(raw_cache)),
-            "matched_events": int(len(event_cache)),
             "last_chunk_raw_rows": int(raw_count),
         }
-        _atomic_csv(raw_cache, raw_path)
-        _atomic_csv(event_cache, event_path)
+        next_state.update(history_integrity_payload(
+            raw_cache,
+            event_cache,
+            raw_path=raw_path,
+            event_path=event_path,
+        ))
         _atomic_json(next_state, coverage_path)
         print(
             f"[corporate_history] {cursor}~{chunk_end}: raw={raw_count}, "
@@ -361,8 +467,17 @@ def main() -> None:
     parser.add_argument("--end", default=None)
     parser.add_argument("--chunk-days", type=int, default=DEFAULT_CHUNK_DAYS)
     parser.add_argument("--keywords", nargs="+", default=list(DEFAULT_KEYWORDS))
+    parser.add_argument(
+        "--rebuild-events-from-cache",
+        action="store_true",
+        help="不联网，使用当前分类器从原始公告缓存重建事件表",
+    )
     args = parser.parse_args()
-    run(args.start, args.end, args.keywords, args.chunk_days)
+    if args.rebuild_events_from_cache:
+        rebuilt = rebuild_events_from_cache()
+        print(f"[corporate_history] rebuilt events={len(rebuilt)} from raw cache")
+    else:
+        run(args.start, args.end, args.keywords, args.chunk_days)
 
 
 if __name__ == "__main__":

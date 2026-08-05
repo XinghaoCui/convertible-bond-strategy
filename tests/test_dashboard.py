@@ -35,6 +35,7 @@ class TestSectionMissingData(unittest.TestCase):
     def test_backtest_section_handles_none(self):
         html = dashboard._backtest_section_html(None)
         self.assertIn("暂无数据", html)
+        self.assertIn("终值/退市现金证据闸门", html)
 
     def test_paper_section_handles_empty(self):
         html = dashboard._paper_section_html({})
@@ -43,6 +44,34 @@ class TestSectionMissingData(unittest.TestCase):
     def test_optimization_section_handles_none(self):
         html = dashboard._optimization_section_html(None)
         self.assertIn("暂无数据", html)
+
+    def test_strategy_terminal_failure_is_disclosed_not_silently_dropped(self):
+        idx = pd.date_range("2024-01-01", periods=3, freq="D")
+        section = dashboard._backtest_section_html({
+            "nav": pd.Series([1.0, 1.01, 1.02], index=idx),
+            "benchmark": None,
+            "metrics": {
+                "cagr_pct": 1.0,
+                "max_drawdown_pct": -1.0,
+                "sharpe": 0.5,
+                "annual_turnover_pct": 10.0,
+                "by_year_pct": {},
+            },
+            "rp_three_error": "严格终值证据尚未覆盖2只历史持仓券",
+        })
+
+        self.assertIn("三腿逆波动组合历史曲线暂不可用", section)
+        self.assertIn("尚未覆盖2只", section)
+        self.assertNotIn("三条曲线统一", section)
+
+    def test_terminal_failure_summary_counts_unique_bonds(self):
+        reason = dashboard._strategy_backtest_error(RuntimeError(
+            "终值证据闸门未通过，拒绝输出历史净值："
+            "110001:long_missing, 110001:formal_exit, 110002:long_missing"
+        ))
+
+        self.assertIn("2只历史持仓券", reason)
+        self.assertIn("110001、110002", reason)
 
 
 class TestAssembleHtml(unittest.TestCase):
@@ -81,7 +110,7 @@ class TestFreshnessLine(unittest.TestCase):
         self.assertIn("2026-07-03", line)
         self.assertIn("溢价率覆盖", line)
         self.assertIn("双低主策略", line)
-        self.assertIn("三腿风险平价组合", line)
+        self.assertIn("三腿逆波动组合", line)
         self.assertNotIn("baseline_buffer", line)
         self.assertNotIn("rp_three", line)
 
@@ -108,21 +137,81 @@ class TestBacktestSharedEligibility(unittest.TestCase):
             nav=pd.Series([1.0, 1.01, 1.02], index=idx),
             turnover=pd.Series([0.0, 0.1, 0.0], index=idx),
         )
+        corporate_actions = pd.DataFrame()
+        account_recovery = pd.DataFrame()
+        last_trade_dates = {"110001": pd.Timestamp("2024-01-03")}
         with (
             patch("src.backtest.loader.aligned_wides", return_value=(score, score, score)),
             patch("src.strategy.signals.make_score", return_value=score),
             patch("src.strategy.filters.main_strategy_eligible", return_value=eligible),
-            patch("src.backtest.runner.run_cb_backtest", return_value=result),
+            patch("src.backtest.runner.run_cb_backtest", return_value=result) as run_bt,
             patch("src.backtest.benchmark.load_cbond_index", return_value=None),
             patch("src.backtest.metrics.compute_metrics", return_value={}),
+            patch.object(
+                dashboard, "_load_complete_corporate_actions",
+                return_value=corporate_actions,
+            ),
+            patch.object(
+                dashboard, "_load_verified_last_trade_dates",
+                return_value=last_trade_dates,
+            ),
+            patch.object(
+                dashboard, "_load_account_dependent_recovery",
+                return_value=account_recovery,
+            ),
             patch.object(dashboard, "_collect_rp_three", return_value=None) as collect_rp,
             patch.object(dashboard, "_collect_dl_dv_blend", return_value=None) as collect_dldv,
-            patch.object(dashboard, "_collect_stoploss_comparison", return_value=None),
+            patch.object(
+                dashboard, "_collect_stoploss_comparison", return_value=None,
+            ) as collect_stoploss,
         ):
             dashboard.collect_backtest()
 
         self.assertIs(collect_rp.call_args.args[3], eligible)
         self.assertIs(collect_dldv.call_args.args[3], eligible)
+        self.assertIs(collect_rp.call_args.args[4], corporate_actions)
+        self.assertIs(collect_dldv.call_args.args[4], corporate_actions)
+        self.assertIs(collect_rp.call_args.args[5], last_trade_dates)
+        self.assertIs(collect_dldv.call_args.args[5], last_trade_dates)
+        self.assertIs(collect_rp.call_args.args[6], account_recovery)
+        self.assertIs(collect_dldv.call_args.args[6], account_recovery)
+        self.assertIs(collect_stoploss.call_args.args[5], corporate_actions)
+        self.assertIs(collect_stoploss.call_args.args[6], last_trade_dates)
+        self.assertIs(collect_stoploss.call_args.args[7], account_recovery)
+        main_kwargs = run_bt.call_args.kwargs
+        self.assertTrue(main_kwargs["freeze_targets"])
+        self.assertTrue(callable(main_kwargs["target_weight_builder"]))
+        self.assertEqual(main_kwargs["terminal_evidence_mode"], "strict")
+        self.assertIs(main_kwargs["corporate_actions"], corporate_actions)
+        self.assertIs(
+            main_kwargs["account_dependent_recovery"], account_recovery
+        )
+        self.assertEqual(main_kwargs["terminal_account_capital_cny"], 100_000)
+        self.assertIs(main_kwargs["last_trade_date"], last_trade_dates)
+
+
+class TestBacktestEvidenceLoaders(unittest.TestCase):
+    def test_last_trade_loader_keeps_only_officially_verified_dates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "redemption" / "redemption_guard_latest.csv"
+            path.parent.mkdir(parents=True)
+            pd.DataFrame([
+                {
+                    "bond_code": "110001",
+                    "last_trade_date": "2024-01-09",
+                    "verification_state": "OFFICIAL",
+                },
+                {
+                    "bond_code": "110002",
+                    "last_trade_date": "2024-01-10",
+                    "verification_state": "UNVERIFIED",
+                },
+            ]).to_csv(path, index=False)
+            with patch.object(dashboard, "DATA_DIR", root):
+                result = dashboard._load_verified_last_trade_dates()
+
+        self.assertEqual(result, {"110001": pd.Timestamp("2024-01-09")})
 
 
 class TestYearFigureWithRp(unittest.TestCase):
@@ -261,6 +350,9 @@ class TestStoplossComparison(unittest.TestCase):
             turnover=pd.Series([0.0, 0.1, 0.0], index=idx),
             risk_log=[],
         )
+        corporate_actions = pd.DataFrame()
+        account_recovery = pd.DataFrame()
+        last_trade_dates = {"110001": pd.Timestamp("2024-01-03")}
         with (
             patch("src.backtest.realistic.execution_wides",
                   return_value=(wide, wide, wide)),
@@ -269,6 +361,9 @@ class TestStoplossComparison(unittest.TestCase):
         ):
             comparison = dashboard._collect_stoploss_comparison(
                 wide, wide, wide, eligible, benchmark=None,
+                corporate_actions=corporate_actions,
+                last_trade_dates=last_trade_dates,
+                account_recovery=account_recovery,
             )
 
         self.assertIsNotNone(comparison)
@@ -285,9 +380,48 @@ class TestStoplossComparison(unittest.TestCase):
                             for call in run_bt.call_args_list))
         self.assertTrue(all(call.kwargs["rules"] is not None
                             for call in run_bt.call_args_list))
+        self.assertTrue(all(call.kwargs["freeze_targets"]
+                            for call in run_bt.call_args_list))
+        self.assertTrue(all(callable(call.kwargs["target_weight_builder"])
+                            for call in run_bt.call_args_list))
+        self.assertTrue(all(call.kwargs["terminal_evidence_mode"] == "strict"
+                            for call in run_bt.call_args_list))
+        self.assertTrue(all(call.kwargs["corporate_actions"] is corporate_actions
+                            for call in run_bt.call_args_list))
+        self.assertTrue(all(
+            call.kwargs["account_dependent_recovery"] is account_recovery
+            for call in run_bt.call_args_list
+        ))
+        self.assertTrue(all(
+            call.kwargs["terminal_account_capital_cny"] == 100_000
+            for call in run_bt.call_args_list
+        ))
+        self.assertTrue(all(call.kwargs["last_trade_date"] is last_trade_dates
+                            for call in run_bt.call_args_list))
 
 
 class TestBacktestSectionScope(unittest.TestCase):
+    def test_backtest_section_discloses_conditional_cash_tier_policy(self):
+        idx = pd.date_range("2024-01-01", periods=2, freq="D")
+        nav = pd.Series([1.0, 1.01], index=idx)
+        metrics = {
+            "cagr_pct": 10.0,
+            "max_drawdown_pct": -2.0,
+            "sharpe": 1.2,
+            "annual_turnover_pct": 100.0,
+            "by_year_pct": {2024: 1.0},
+        }
+        rendered = dashboard._backtest_section_html({
+            "nav": nav,
+            "benchmark": None,
+            "metrics": metrics,
+            "terminal_account_recovery": [
+                {"bond": "113578"}, {"bond": "128114"},
+            ],
+        })
+        self.assertIn("10万元独立模拟债权人", rendered)
+        self.assertIn("超过现金档时本页会停止生成", rendered)
+
     def test_backtest_section_uses_concise_boss_facing_scope(self):
         idx = pd.date_range("2024-01-01", periods=4, freq="D")
         nav = pd.Series([1.0, 1.01, 1.02, 1.03], index=idx)

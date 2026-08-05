@@ -25,3 +25,6 @@ notebooks/.ipynb_checkpoints/
 .DS_Store
 Thumbs.db
 
+
+# 临时/草稿工作件(PDF复核、临时脚本),不进对外仓库
+tmp/

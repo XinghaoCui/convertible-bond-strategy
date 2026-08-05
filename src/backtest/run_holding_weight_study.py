@@ -30,6 +30,7 @@ import numpy as np
 import pandas as pd
 
 from src.backtest.engine import run_backtest
+from src.backtest.calendar import rebalance_dates
 from src.backtest.loader import aligned_wides
 from src.backtest.metrics import TRADING_DAYS, compute_metrics
 from src.config import REPORTS_DIR, ensure_dirs
@@ -58,7 +59,7 @@ def _seg(nav):
     }
 
 
-def _baseline_selection(raw_score, eligible):
+def _baseline_selection(raw_score, eligible, rebalance_freq: str = "W"):
     """复刻主策略选券：每期双低分升序 + 到期过滤 + 缓冲带x2，返回逐日选中券清单。
 
     与 generate_signals._baseline_target 同构，但对全历史逐日产出，供各权重方案共用，
@@ -67,7 +68,11 @@ def _baseline_selection(raw_score, eligible):
     band_n = int(round(N_HOLD * BUFFER_MULT))
     prev: list[str] = []
     picks: dict[pd.Timestamp, list[str]] = {}
+    active_dates = set(rebalance_dates(pd.DatetimeIndex(raw_score.index), rebalance_freq))
     for d in raw_score.index:
+        if d not in active_dates:
+            picks[d] = list(prev)
+            continue
         ok = eligible.loc[d].fillna(False).astype(bool)
         ranked = list(raw_score.loc[d][ok].dropna().sort_values().index)
         if not ranked:

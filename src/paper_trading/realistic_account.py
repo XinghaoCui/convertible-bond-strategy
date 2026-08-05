@@ -51,7 +51,7 @@ FILL_COLUMNS = [
 NAV_COLUMNS = ["date", "strategy", "nav", "cash", "market_value", "source"]
 ACTION_COLUMNS = [
     "event_id", "date", "strategy", "bond_code", "event_type", "cash_per_share",
-    "status", "notes", "applied_at",
+    "status", "applied_date", "shares", "cash_amount", "notes", "applied_at",
 ]
 
 
@@ -61,7 +61,8 @@ def _read(path: Path, columns: list[str]) -> pd.DataFrame:
     text_names = {
         "strategy", "bond_code", "bond_name", "order_id", "fill_id", "event_id", "signal_date",
         "execution_date", "action", "last_attempt_date", "status", "last_reason", "order_kind",
-        "created_at", "updated_at", "applied_at", "price_source", "reason", "notes",
+        "created_at", "updated_at", "applied_date", "applied_at",
+        "price_source", "reason", "notes",
         "source", "date", "event_type",
     }
     text_columns = [column for column in columns if column in text_names]
@@ -720,12 +721,20 @@ def apply_corporate_actions(as_of: str) -> dict:
             continue
         shares = float(positions.loc[pmask, "shares"].iloc[0])
         aidx = accounts.index[amask][0]
-        accounts.loc[aidx, "cash"] = float(accounts.loc[aidx, "cash"]) + shares * float(cash_per_share)
+        cash_amount = shares * float(cash_per_share)
+        accounts.loc[aidx, "cash"] = float(accounts.loc[aidx, "cash"]) + cash_amount
         accounts.loc[aidx, "updated_at"] = as_of
         if event_type in close_types:
             positions = positions.loc[~pmask].copy()
-        actions.loc[idx, ["status", "applied_at"]] = [
-            "APPLIED", dt.datetime.now().isoformat(timespec="seconds"),
+        actions.loc[
+            idx,
+            ["status", "applied_date", "shares", "cash_amount", "applied_at"],
+        ] = [
+            "APPLIED",
+            as_of,
+            shares,
+            cash_amount,
+            dt.datetime.now().isoformat(timespec="seconds"),
         ]
         applied += 1
     _write(ACCOUNTS_PATH, accounts, ACCOUNT_COLUMNS)

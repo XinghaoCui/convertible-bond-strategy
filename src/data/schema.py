@@ -36,6 +36,8 @@ META_COLUMNS = [
     "is_listed",            # 是否已上市（list_date 非空）
     "in_redeem_universe",   # 是否出现在集思录强赎表（即在转股期、可交易）
     "in_spot_universe",     # 是否出现在新浪实时行情表
+    "outstanding_size_source",  # JISILU_CURRENT / ISSUE_SIZE_FALLBACK / MISSING
+    "outstanding_size_is_fallback",  # 剩余规模是否只是发行规模兜底
     "snapshot_date",        # 快照日期
 ]
 

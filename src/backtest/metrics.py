@@ -7,6 +7,37 @@ import pandas as pd
 TRADING_DAYS = 244  # 可转债年均交易日，近似
 
 
+def anchored_nav_slice(
+    nav: pd.Series,
+    *,
+    start: pd.Timestamp | str | None = None,
+    end: pd.Timestamp | str | None = None,
+) -> pd.Series:
+    """Slice a performance window while retaining its prior-close anchor.
+
+    Period returns beginning on ``start`` need the last NAV before that date
+    as their denominator.  Slicing first and then calling ``pct_change`` would
+    silently discard the first in-window trading day's return.
+    """
+    clean = nav.dropna().sort_index()
+    if clean.empty:
+        return clean
+    start_ts = pd.Timestamp(start) if start is not None else None
+    end_ts = pd.Timestamp(end) if end is not None else None
+    mask = pd.Series(True, index=clean.index)
+    if start_ts is not None:
+        mask &= clean.index >= start_ts
+    if end_ts is not None:
+        mask &= clean.index <= end_ts
+    sample = clean.loc[mask.to_numpy()]
+    if sample.empty or start_ts is None:
+        return sample
+    prior = clean[clean.index < start_ts]
+    if prior.empty:
+        return sample
+    return pd.concat([prior.iloc[[-1]], sample])
+
+
 def compute_metrics(nav: pd.Series, turnover: pd.Series | None = None,
                     benchmark: pd.Series | None = None) -> dict:
     nav = nav.dropna()

@@ -35,14 +35,16 @@ def simple_returns(
 ) -> pd.DataFrame:
     """Return close-to-close simple returns using only current/past prices.
 
-    Missing closes inside a listed series are forward-filled, representing a
-    flat marked price during suspension.  Values before the first valid close
-    remain missing.  If ``max_abs_return`` is supplied, observations strictly
-    outside that band become missing; they are not winsorized into fake returns.
+    A return is defined only when both the current and immediately preceding
+    market-trading-day closes are valid.  Suspension days therefore remain
+    missing, and a cumulative move on the first quoted day after a gap is not
+    treated as an ordinary one-day return.  If ``max_abs_return`` is supplied,
+    observations strictly outside that band become missing; they are not
+    winsorized into fake returns.
     """
     if max_abs_return is not None and max_abs_return <= 0:
         raise ValueError("max_abs_return must be positive or None")
-    numeric = prices.apply(pd.to_numeric, errors="coerce").ffill()
+    numeric = prices.apply(pd.to_numeric, errors="coerce")
     returns = numeric.pct_change(fill_method=None)
     if max_abs_return is not None:
         returns = returns.where(returns.abs() <= float(max_abs_return))

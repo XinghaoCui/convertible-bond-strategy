@@ -23,6 +23,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 from src.backtest.engine import run_backtest  # noqa: E402
+from src.backtest.calendar import rebalance_dates  # noqa: E402
 from src.backtest.loader import aligned_wides  # noqa: E402
 from src.backtest.metrics import compute_metrics  # noqa: E402
 from src.backtest.portfolio import CoverageGuard  # noqa: E402
@@ -61,7 +62,10 @@ def run() -> dict:
                      _layered_weights_buffered(raw_score, maturity, field),
                      "各层保留仍在缓冲带内的旧持仓，目标是减少边际换仓。"))
     variants.append(("layered_monthly", "三层组合+月度调仓", raw_score,
-                     _layered_weights(raw_score, maturity, field, 12, 8, 5),
+                     _layered_weights(
+                         raw_score, maturity, field, 12, 8, 5,
+                         rebalance_freq="M",
+                     ),
                      "用月度调仓控制换手。"))
     variants.append(("layered_smooth", "三层组合+20日平滑", smooth20,
                      _layered_weights(smooth20, maturity, field, 12, 8, 5),
@@ -128,7 +132,8 @@ def _layer_scores(raw_score, field):
     return raw_score, defensive_score, aggressive_score
 
 
-def _layered_weights(raw_score, eligible, field, core_n, defensive_n, aggressive_n) -> pd.DataFrame:
+def _layered_weights(raw_score, eligible, field, core_n, defensive_n, aggressive_n,
+                     rebalance_freq: str = "W") -> pd.DataFrame:
     """无缓冲带的三层组合权重，但带字段塌缩护栏。
 
     def/aggr 层依赖 premium/floor/conv_value（东财价值序列，更新可能滞后价格面板），
@@ -142,11 +147,17 @@ def _layered_weights(raw_score, eligible, field, core_n, defensive_n, aggressive
              ("aggr", aggressive_score, aggressive_n, 0.15)]
     prev = {name: [] for name, *_ in specs}
     guards = {name: CoverageGuard() for name, *_ in specs}
+    active_dates = set(rebalance_dates(pd.DatetimeIndex(raw_score.index), rebalance_freq))
     for d in raw_score.index:
         ok = eligible.loc[d].fillna(False).astype(bool)
         for name, score, n, weight in specs:
             ranked = list(score.loc[d][ok].dropna().sort_values().index)
-            if guards[name].collapsed(len(ranked)):
+            collapsed = guards[name].collapsed(len(ranked))
+            if d not in active_dates:
+                _add_bucket(out, d, prev[name], weight)
+                continue
+            if collapsed:
+                prev[name] = [code for code in prev[name] if bool(ok.get(code, False))]
                 _add_bucket(out, d, prev[name], weight)
                 continue
             sel = ranked[:n]
@@ -182,12 +193,14 @@ def _downward_refined_score(down_raw, field) -> pd.DataFrame:
     return _rank_score(down_raw, floor_gap, premium, revisions, weights=(0.45, 0.25, 0.20, 0.10))
 
 
-def _sleeve_weights(raw_score, down_score, eligible, field, dl_n, dw_n, dw_weight) -> pd.DataFrame:
+def _sleeve_weights(raw_score, down_score, eligible, field, dl_n, dw_n, dw_weight,
+                    rebalance_freq: str = "W") -> pd.DataFrame:
     out = pd.DataFrame(0.0, index=raw_score.index, columns=raw_score.columns)
     floor_health = field["bond_price"] >= field["bond_floor"] * 0.90
     dl_weight = 1.0 - dw_weight
     prev = {"dl": [], "dw": []}
     guards = {"dl": CoverageGuard(), "dw": CoverageGuard()}
+    active_dates = set(rebalance_dates(pd.DatetimeIndex(raw_score.index), rebalance_freq))
     for d in raw_score.index:
         ok = eligible.loc[d].fillna(False).astype(bool)
         dl_ranked = list(raw_score.loc[d][ok].dropna().sort_values().index)
@@ -196,7 +209,15 @@ def _sleeve_weights(raw_score, down_score, eligible, field, dl_n, dw_n, dw_weigh
         for name, ranked, n, weight in (("dl", dl_ranked, dl_n, dl_weight),
                                         ("dw", dw_ranked, dw_n, dw_weight)):
             # 字段塌缩护栏：该篮子候选骤降到常态以下时维持上期选券
-            if guards[name].collapsed(len(ranked)):
+            collapsed = guards[name].collapsed(len(ranked))
+            if d not in active_dates:
+                _add_bucket(out, d, prev[name], weight)
+                continue
+            if collapsed:
+                hard_ok = ok if name == "dl" else dw_ok
+                prev[name] = [
+                    code for code in prev[name] if bool(hard_ok.get(code, False))
+                ]
                 _add_bucket(out, d, prev[name], weight)
                 continue
             sel = ranked[:n]

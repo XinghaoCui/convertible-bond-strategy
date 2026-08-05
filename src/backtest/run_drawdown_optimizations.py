@@ -114,7 +114,10 @@ def run() -> dict:
 
     # 4) 双策略组合：主策略 + 三层缓冲。合成一张逐日目标权重表后走【同一引擎】执行一次，
     #    不再用两条净值的日收益事后混合（那会绕过引擎的真实成交/费用/现金口径）。
-    base_w = topn_weights(raw_score, maturity, n=20, buffer_mult=2.0)
+    base_w = topn_weights(
+        raw_score, maturity, n=20, buffer_mult=2.0, rebalance_freq="W",
+        execution_open_wide=open_w,
+    )
     for w_layer in (0.50, 0.70):
         w_combo = combine_weights([base_w, layered_w], [1.0 - w_layer, w_layer])
         r20 = run_backtest(raw_score, open_w, close_w, n_hold=20, freq="W", cost_bps=20.0,
@@ -229,6 +232,7 @@ def _layered_weights_buffered(
     counts: tuple[int, int, int] = (12, 8, 5),
     buffer_mult: float = 2.0,
     coverage_floor: float = 0.6,
+    rebalance_freq: str = "W",
 ) -> pd.DataFrame:
     """三层组合权重（core 双低 / def 债性 / aggr 弹性），各层带降换手缓冲带。
 
@@ -243,6 +247,8 @@ def _layered_weights_buffered(
     core_score, defensive_score, aggressive_score = _layer_scores(raw_score, field)
     prev = {"core": [], "def": [], "aggr": []}
     recent = {"core": deque(maxlen=20), "def": deque(maxlen=20), "aggr": deque(maxlen=20)}
+    from src.backtest.calendar import rebalance_dates
+    active_dates = set(rebalance_dates(pd.DatetimeIndex(raw_score.index), rebalance_freq))
     specs = [
         ("core", core_score, counts[0], int(round(counts[0] * buffer_mult)), layer_weights[0]),
         ("def", defensive_score, counts[1], int(round(counts[1] * buffer_mult)), layer_weights[1]),
@@ -253,11 +259,18 @@ def _layered_weights_buffered(
         for name, score, n, band_n, weight in specs:
             ranked = list(score.loc[d][ok].dropna().sort_values().index)
             # 字段塌缩护栏：该层有效券数远低于近期常态 → 维持上期持仓，不塌缩选券
+            collapsed = False
             if coverage_floor > 0 and recent[name] and prev[name]:
                 norm = pd.Series(recent[name]).median()
                 if len(ranked) < norm * coverage_floor:
-                    _add_bucket(out, d, prev[name], weight)
-                    continue  # prev 不变，也不用塌缩日计数污染该层常态基线
+                    collapsed = True
+            if d not in active_dates:
+                _add_bucket(out, d, prev[name], weight)
+                continue
+            if collapsed:
+                prev[name] = [code for code in prev[name] if bool(ok.get(code, False))]
+                _add_bucket(out, d, prev[name], weight)
+                continue  # 稀疏计数不污染常态基线，但硬过滤仍立即生效
             recent[name].append(len(ranked))
             band = set(ranked[:band_n])
             kept = [c for c in prev[name] if c in band]

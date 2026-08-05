@@ -74,6 +74,36 @@ class RecentAttributionTest(unittest.TestCase):
         self.assertFalse(bool(row["label_complete"]))
         self.assertTrue(np.isnan(row["forward_return"]))
 
+    def test_missing_entry_open_remains_visible_as_execution_failure(self):
+        calendar = pd.bdate_range("2025-01-06", "2025-01-31")
+        score = pd.DataFrame(
+            {"A": 1.0, "B": 2.0},
+            index=calendar,
+        )
+        opens = pd.DataFrame(100.0, index=calendar, columns=["A", "B"])
+        closes = opens.copy()
+        opens.loc["2025-01-13", "A"] = np.nan
+        windows = complete_signal_windows(calendar)
+
+        rows = build_opportunity_rows(
+            score,
+            opens,
+            closes,
+            None,
+            windows,
+            n_hold=1,
+            buffer_mult=1.0,
+        )
+        row = rows[
+            rows["signal_date"].eq(pd.Timestamp("2025-01-10"))
+            & rows["bond_code"].eq("A")
+        ].iloc[0]
+
+        self.assertFalse(bool(row["entry_tradable"]))
+        self.assertFalse(bool(row["selected"]))
+        self.assertFalse(bool(row["label_complete"]))
+        self.assertTrue(np.isnan(row["forward_return"]))
+
     def test_missing_exit_open_can_use_disclosed_prior_close_mark(self):
         calendar = pd.bdate_range("2025-01-06", "2025-01-31")
         cols = list("ABCDE")
@@ -96,6 +126,27 @@ class RecentAttributionTest(unittest.TestCase):
         self.assertTrue(bool(row["label_is_proxy"]))
         self.assertEqual(row["exit_price_source"], "prior_close_mark")
         self.assertAlmostEqual(float(row["forward_return"]), -0.20)
+
+    def test_future_resumption_does_not_erase_frozen_holding(self):
+        calendar = pd.bdate_range("2025-01-06", periods=50)
+        cols = ["A", "B"]
+        score = pd.DataFrame({"A": 1.0, "B": 2.0}, index=calendar)
+        opens = pd.DataFrame(100.0, index=calendar, columns=cols)
+        closes = opens.copy()
+        opens.loc[calendar[6:36], "A"] = np.nan
+        closes.loc[calendar[6:36], "A"] = np.nan
+        windows = complete_signal_windows(calendar)
+
+        rows = build_opportunity_rows(
+            score, opens, closes, None, windows,
+            n_hold=1, buffer_mult=2.0,
+        )
+        after_long_gap = rows[
+            rows["signal_date"].eq(pd.Timestamp("2025-02-07"))
+        ]
+
+        self.assertFalse(after_long_gap.empty)
+        self.assertEqual(int(after_long_gap["stuck_holdings_count"].iloc[0]), 1)
 
     def test_rejects_unknown_missing_exit_policy(self):
         calendar = pd.bdate_range("2025-01-06", "2025-01-31")

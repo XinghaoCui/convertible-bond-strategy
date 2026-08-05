@@ -259,8 +259,11 @@ def run(strategy: str = "baseline_buffer", capital: float = 100_000.0, date: str
         candidates_eligible = eligible
         strategy_note = "三层组合 + 层内缓冲 + 波动目标18%/底仓70%，当前优化后回撤控制候选。"
     elif strategy == "rp_three":
-        from src.strategy.multi_leg import (RP_THREE_DEFAULT_COEFFS, build_rp_three_weights,
-                                            leg_signals)
+        from src.strategy.multi_leg import (
+            RP_THREE_DEFAULT_COEFFS,
+            build_rp_three_target_builder,
+            leg_signals,
+        )
         legs = leg_signals(raw_score.index, raw_score.columns, close_wide)
         # RP_three 的 low_premium/debt_floor 腿依赖 premium_em_pct/bond_floor 字段，
         # 这两个字段来自东财价值序列、更新滞后于价格面板约半个月（实测 06-05 起归零）。
@@ -278,16 +281,19 @@ def run(strategy: str = "baseline_buffer", capital: float = 100_000.0, date: str
         if live_risk_guard:
             from src.paper_trading.redemption_guard import apply_to_eligibility
             eligible = apply_to_eligibility(eligible, signal_date, redemption)
-        weights = build_rp_three_weights(legs, eligible, coeffs=list(RP_THREE_DEFAULT_COEFFS),
-                                         n_hold=20, buffer_mult=2.0)
-        target = _target_from_weights(weights, signal_date)
+        builder = build_rp_three_target_builder(
+            legs, eligible, coeffs=list(RP_THREE_DEFAULT_COEFFS),
+            n_hold=20, buffer_mult=2.0,
+        )
+        target = builder(signal_date, current)
+        target = target[target > 0]
         cash_weight = max(0.0, 1.0 - float(target.sum()))
         candidates_eligible = eligible
-        strategy_note = ("风险平价(low_premium 进攻 + cb_lowvol 防守 + debt_floor 价值)，"
-                         "2026-06-29 组合候选，OOS 优于双低但 IS 偏弱/有 regime 依赖，与双低并行跟踪。")
+        strategy_note = ("固定逆波动率(low_premium进攻 + cb_lowvol防守 + debt_floor价值)，"
+                         "以较低年化换更浅回撤和更高历史夏普，与双低并行跟踪。")
     elif strategy == "dl_dv_blend":
         from src.strategy.filters import main_strategy_eligible
-        from src.strategy.multi_leg import build_dl_dv_blend_weights, leg_signals
+        from src.strategy.multi_leg import build_dl_dv_blend_target_builder, leg_signals
         from src.strategy.signals import deep_value_signal
         # 防御 blend：双低主腿 50% + 深度价值篮子 50%，用主策略资格（到期+正股质量筛）
         eligible_base = main_strategy_eligible(raw_score)
@@ -306,9 +312,12 @@ def run(strategy: str = "baseline_buffer", capital: float = 100_000.0, date: str
             from src.paper_trading.redemption_guard import apply_to_eligibility
             eligible_base = apply_to_eligibility(eligible_base, signal_date, redemption)
         dv = deep_value_signal(raw_score.index, raw_score.columns)
-        weights = build_dl_dv_blend_weights(raw_score, dv, eligible_base,
-                                            dl_weight=0.5, n_hold=20, buffer_mult=2.0)
-        target = _target_from_weights(weights, signal_date)
+        builder = build_dl_dv_blend_target_builder(
+            raw_score, dv, eligible_base,
+            dl_weight=0.5, n_hold=20, buffer_mult=2.0,
+        )
+        target = builder(signal_date, current)
+        target = target[target > 0]
         cash_weight = max(0.0, 1.0 - float(target.sum()))
         candidates_eligible = eligible_base
         strategy_note = ("双低50% + 深度价值篮子50%（低转股价值+价贴债底）凸组合，防御 blend，"

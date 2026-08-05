@@ -30,6 +30,8 @@ def merge_universe(
     """合并各源，返回带规范列的全域表。akshare_df 必须有，jisilu_df 可为空。"""
     base = akshare_df.copy()
     base["in_redeem_universe"] = False
+    base["outstanding_size_source"] = "MISSING"
+    base["outstanding_size_is_fallback"] = False
 
     if jisilu_df is not None and not jisilu_df.empty:
         jsl = jisilu_df.copy()
@@ -42,11 +44,17 @@ def merge_universe(
         )
         base["in_redeem_universe"] = base["in_redeem_universe"].fillna(False)
 
-        # 剩余规模缺失时用发行规模兜底（标注口径在 docs）
+        # 剩余规模缺失时用发行规模兜底，但来源必须逐行显式保留。
+        # 否则下游会把“非空”误读成真实余额覆盖，历史因子尤其危险。
         if "outstanding_size" in base.columns and "issue_size" in base.columns:
+            observed = base["outstanding_size"].notna()
+            base.loc[observed, "outstanding_size_source"] = "JISILU_CURRENT"
+            fallback = ~observed & base["issue_size"].notna()
             base["outstanding_size"] = base["outstanding_size"].where(
                 base["outstanding_size"].notna(), base["issue_size"]
             )
+            base.loc[fallback, "outstanding_size_source"] = "ISSUE_SIZE_FALLBACK"
+            base.loc[fallback, "outstanding_size_is_fallback"] = True
     else:
         # 集思录整表缺失时 in_redeem_universe 全为 False，可交易性判断只剩
         # 溢价率/新浪两条通道。打印警告让人知道这份快照的该字段不可信。

@@ -7,7 +7,8 @@
 实现：
     维护现金 + 每只券的份额。调仓日在开盘把组合调成等权 top N，按成交额计交易成本。
     调仓之间份额不变（买入持有，权重自然漂移），每日收盘算净值。
-    停牌（当日无价）则保持持有不动；退市（长期无价）在调仓日按最后价清算。
+    停牌（当日无价）则保持持有不动；长期缺价默认冻结份额并沿用最后有效收盘盯市，
+    只有显式公司行为现金事件或主动研究压力情景才移除份额。
 
 真实成交模型（传入 rules 时启用，默认 None 时行为与历史基线完全一致）：
     - 交易费用按 CBTradingRules 分项计（佣金/经手费/监管费；可转债免印花税）。
@@ -20,13 +21,14 @@
 
 已知简化（详见 docs/engine_realism.md）：
     - 只有日线，无分钟/tick/盘口，撮合按 t+1 开盘价 + 滑点近似，不做盘口队列。
-    - 退市清算用最后有效收盘价；若提供 last_trade_date 等信息则在 risk_log 标注，
-      未提供时按 STALE_DAYS 启发式清算并视为已知局限，不假装精确。
+    - 长期缺价不等于已收到现金：默认冻结持仓并按最后有效收盘盯市，只有显式
+      公司行为现金事件或主动开启的困境回收压力情景才移除份额。
     - 强赎/回售/转股套利的按公告日时间线、T+0 日内多次回转：当前数据不支持，
       统一入口 runner.assert_supported 会显式报错，不静默用简化假设。
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -35,13 +37,14 @@ import pandas as pd
 from src.backtest.calendar import next_trading_day, rebalance_dates
 from src.backtest.trading_rules import CBTradingRules
 
-STALE_DAYS = 10  # 持仓超过这么多交易日没有新价，视为退市，调仓日清算
+STALE_DAYS = 10  # 持仓连续缺价超过该阈值时触发所选长期缺价政策
 
 
 @dataclass
 class BacktestResult:
     nav: pd.Series                      # 每日净值（起点 1.0）
-    holdings_count: pd.Series           # 每个调仓段的持仓只数
+    holdings_count: pd.Series           # 成交后实际非零持仓只数
+    target_count: pd.Series             # 当次调仓目标名单只数
     turnover: pd.Series                 # 每个调仓日的换手率（买+卖合计口径：全换仓一次≈2.0）
     cost: pd.Series                     # 每个调仓日的交易成本 / 调仓前组合净值
     rebalances: list = field(default_factory=list)
@@ -67,6 +70,7 @@ def run_backtest(
     buffer_mult: float = 1.0,
     cost_bps_wide: pd.DataFrame | None = None,
     target_weight_wide: pd.DataFrame | None = None,
+    target_weight_builder: Callable[[pd.Timestamp, pd.Series], pd.Series] | None = None,
     rules: CBTradingRules | None = None,
     volume_wide: pd.DataFrame | None = None,
     limit_up_wide: pd.DataFrame | None = None,
@@ -76,10 +80,13 @@ def run_backtest(
     stop_loss_pct: float | None = None,
     freeze_targets: bool = False,
     retry_unfilled_days: int = 0,
-    terminal_value_policy: str = "last_close",
+    terminal_value_policy: str = "freeze",
+    terminal_evidence_mode: str = "degrade",
     distress_terminal_threshold: float = 90.0,
     distress_recovery_pct: float = 0.0,
     corporate_actions: pd.DataFrame | None = None,
+    account_dependent_recovery: pd.DataFrame | None = None,
+    terminal_account_capital_cny: float | None = None,
 ) -> BacktestResult:
     """跑一次回测。三张 wide 表均为 date(index) × bond_code(columns)。
 
@@ -104,19 +111,55 @@ def run_backtest(
     执行日缺开盘价的目标券不临时换入候补；配合 retry_unfilled_days 可把停牌、涨跌停
     和容量不足的未成交目标顺延重试。该模式应传显式 target_weight_wide。
 
-    terminal_value_policy="distress_zero" 时，长期无新价且最后有效价格低于
-    distress_terminal_threshold 的券按 distress_recovery_pct 回收；这是公司行为时间线
-    不完整时的保守压力情景，不是对真实清偿率的断言。默认仍按最后收盘价清算。
+    target_weight_builder 用于缓冲带必须读取“上一期实际持仓”的组合。引擎在每个信号日
+    收盘后把真实 shares 传给回调并冻结返回权重，下一交易日才执行。它与
+    target_weight_wide 二选一；整手、现金、停牌、涨跌停或容量造成的未成交都会自然反馈
+    到下一期，不再把理想目标误当成真实持仓。
+
+    terminal_value_policy="freeze"（默认）时，长期缺价券继续占用资本并按最后有效收盘盯市。
+    "stale_mark_to_cash" 是研究敏感性代理：连续缺价超过阈值后，按当时已知的上一收盘
+    转成现金并永久禁买；它没有读取未来是否复牌，但不代表现实中能按旧价成交，只能用于
+    因子/组合横向对比，不能称为可执行账户。
+    terminal_value_policy="distress_zero" 时，长期无新价且执行日开盘前已知的最后价格低于
+    distress_terminal_threshold，才按 distress_recovery_pct 回收并移除份额；这是公司
+    行为时间线不完整时的保守压力情景，不是对真实清偿率的断言。
+    terminal_evidence_mode="degrade" 时，缺少公司行为历史、长期缺价、越过最后交易日仍
+    持有或正式退出未完成都会写入 params["terminal_evidence_issues"]，但保留份额继续盯市。
+    "strict" 则要求传入公司行为历史，且上述证据缺口会令回测显式失败；严格模式禁止配合
+    stale_mark_to_cash/distress_zero 这类研究代理。
     corporate_actions 传入时启用历史公司行为审计口径：正式赎回/到期兑付公告从 known_at
     之后的第一个交易日开始强制退出，未成交每日重试，并从该日起永久禁止重新买入。
-    只有显式 effective_date + cash_per_bond 的现金结算事件才按现金入账；标题级事件不猜金额。
+    只有显式 effective_date + cash_per_bond 的现金结算事件才按现金入账；有 known_at 时，
+    还必须等公告后的下一交易日与生效日两者较晚者，标题级事件不猜金额、不回填历史现金。
+
+    account_dependent_recovery 只处理按债权人总债权分档的重整券，必须同时传入明确的
+    terminal_account_capital_cny。引擎把当时持仓份额换算为该模拟账户的实际张数与完整债权；
+    只有完整债权不超过官方全现金档时才结算。超过门槛意味着股票或信托回收需要估值，严格
+    模式会继续阻断，不把小额档金额错误外推给全部持仓。
     """
-    if freeze_targets and target_weight_wide is None:
-        raise ValueError("freeze_targets=True 必须传 target_weight_wide，避免执行日重新选券")
+    if target_weight_wide is not None and target_weight_builder is not None:
+        raise ValueError("target_weight_wide 与 target_weight_builder 只能传一个")
+    if freeze_targets and target_weight_wide is None and target_weight_builder is None:
+        raise ValueError("freeze_targets=True 必须传目标权重表或构造器，避免执行日重新选券")
     if retry_unfilled_days < 0:
         raise ValueError("retry_unfilled_days 不能为负")
-    if terminal_value_policy not in {"last_close", "distress_zero"}:
+    if terminal_value_policy == "last_close":
+        terminal_value_policy = "freeze"
+    if terminal_value_policy not in {
+        "freeze", "stale_mark_to_cash", "distress_zero",
+    }:
         raise ValueError(f"未知 terminal_value_policy：{terminal_value_policy}")
+    if terminal_evidence_mode not in {"degrade", "strict"}:
+        raise ValueError(f"未知 terminal_evidence_mode：{terminal_evidence_mode}")
+    if terminal_account_capital_cny is not None:
+        terminal_account_capital_cny = float(terminal_account_capital_cny)
+        if not np.isfinite(terminal_account_capital_cny) or terminal_account_capital_cny <= 0:
+            raise ValueError("terminal_account_capital_cny 必须是正的有限金额")
+    if terminal_evidence_mode == "strict":
+        if corporate_actions is None:
+            raise RuntimeError("严格终值证据模式要求显式传入完整公司行为历史")
+        if terminal_value_policy != "freeze":
+            raise ValueError("严格终值证据模式禁止使用研究代理终值政策")
     calendar = close_wide.index
     if start:
         calendar = calendar[calendar >= pd.Timestamp(start)]
@@ -124,10 +167,21 @@ def run_backtest(
         calendar = calendar[calendar <= pd.Timestamp(end)]
     calendar = pd.DatetimeIndex(sorted(calendar.unique()))
 
-    close_ff = close_wide.reindex(calendar).ffill()          # 盯市价：停牌/退市沿用最后价
+    ltd = _normalize_last_trade_date(last_trade_date)
+    raw_close = close_wide.reindex(calendar).copy()
+    open_px = open_wide.reindex(calendar).copy()
+    # last_trade_date 是“最后可在市场成交的日期”，不是提醒标签。其后的行情即使
+    # 源表里残留也不能用于成交或更新盯市，否则会把摘牌后的脏数据当作退出价格。
+    column_by_code = {str(column): column for column in close_wide.columns}
+    for code, last_day in ltd.items():
+        column = column_by_code.get(str(code))
+        if column is None:
+            continue
+        after_last_trade = calendar > pd.Timestamp(last_day).normalize()
+        raw_close.loc[after_last_trade, column] = np.nan
+        open_px.loc[after_last_trade, column] = np.nan
+    close_ff = raw_close.ffill()                              # 停牌/终止仅沿用旧价盯市
     prev_close_ff = close_ff.shift(1)                         # 执行日开盘前可知的上一有效收盘价
-    raw_close = close_wide.reindex(calendar)                  # 原始收盘，判断退市用
-    open_px = open_wide.reindex(calendar)
     score = score_wide.reindex(calendar)
     cost_rate = cost_bps / 1e4
     cost_rate_wide = None
@@ -136,16 +190,15 @@ def run_backtest(
     target_weights = None
     if target_weight_wide is not None:
         target_weights = target_weight_wide.reindex(index=calendar, columns=close_wide.columns)
+    elif target_weight_builder is not None:
+        target_weights = pd.DataFrame(
+            np.nan, index=calendar, columns=close_wide.columns, dtype=float,
+        )
 
     # 真实成交模型的可选输入，统一对齐到回测坐标
     vol_w = volume_wide.reindex(index=calendar, columns=close_wide.columns) if volume_wide is not None else None
     lim_up_w = limit_up_wide.reindex(index=calendar, columns=close_wide.columns) if limit_up_wide is not None else None
     lim_dn_w = limit_down_wide.reindex(index=calendar, columns=close_wide.columns) if limit_down_wide is not None else None
-    ltd = _normalize_last_trade_date(last_trade_date)
-
-    # 每只券最后一个有真实收盘价的日期，用于退市判断
-    last_valid = raw_close.apply(lambda c: c.last_valid_index())
-
     sig_days = [d for d in rebalance_dates(calendar, freq) if d in set(calendar)]
     exec_map = {}  # exec_day -> signal_day
     for sd in sig_days:
@@ -159,6 +212,11 @@ def run_backtest(
 
     bonds = close_wide.columns
     shares = pd.Series(0.0, index=bonds)
+    # 截至当前执行时点已经观察到的最后行情位置。逐日更新，绝不预先读取整段样本
+    # 的 last_valid_index，否则会通过“未来是否复牌”改变今天的清算决定。
+    last_seen_pos = pd.Series(-1, index=bonds, dtype=int)
+    stale_logged: set[str] = set()
+    terminal_blocked: set[str] = set()
     cash = 1.0
     if stop_loss_pct is not None:
         stop_loss_pct = float(stop_loss_pct)
@@ -168,25 +226,47 @@ def run_backtest(
     stop_pending: dict[pd.Timestamp, set[str]] = {}
 
     nav_idx, nav_val = [], []
-    hold_counts, turnovers, costs, rebs = {}, {}, {}, []
+    hold_counts, target_counts, turnovers, costs, rebs = {}, {}, {}, {}, []
     trades, exec_log, risk_log = [], [], []
     cash_ledger, fee_ledger = {}, {}
 
     pos_to_day = {d: i for i, d in enumerate(calendar)}
-    corporate_state = _prepare_corporate_actions(corporate_actions, calendar)
+    corporate_state = _prepare_corporate_actions(
+        corporate_actions,
+        calendar,
+        account_dependent_recovery=account_dependent_recovery,
+        terminal_account_capital_cny=terminal_account_capital_cny,
+    )
+    if terminal_evidence_mode == "strict" and corporate_state["evidence_issues"]:
+        detail = ", ".join(corporate_state["evidence_issues"])
+        raise RuntimeError(f"公司行为现金证据缺少逐时点可得时间：{detail}")
     corporate_pending: dict[pd.Timestamp, set[str]] = {}
     for code, start_day in corporate_state["exit_start"].items():
         corporate_pending.setdefault(start_day, set()).add(code)
     applied_corporate_cash: set[str] = set()
+    applied_account_recovery: set[str] = set()
+    account_recovery_failures: dict[str, str] = {}
+    account_recovery_audit: list[dict] = []
 
     for d in calendar:
         stop_exclude = stop_pending.pop(d, set()) if stop_loss_pct is not None else set()
         corporate_exclude = corporate_pending.pop(d, set())
+        cash, shares, account_applied = _apply_account_dependent_recovery_events(
+            d,
+            shares,
+            cash,
+            corporate_state["account_recovery_events"],
+            terminal_account_capital_cny,
+            applied_account_recovery,
+            account_recovery_failures,
+            account_recovery_audit,
+            risk_log,
+        )
         cash, shares, cash_applied = _apply_corporate_cash_events(
             d, shares, cash, corporate_state["cash_events"], applied_corporate_cash,
             risk_log,
         )
-        if cash_applied:
+        if cash_applied or account_applied:
             cash_ledger[d] = cash
             fee_ledger[d] = 0.0
             rebs.append(d)
@@ -203,20 +283,23 @@ def run_backtest(
                 initial_capital=initial_capital, last_trade_date=ltd,
                 trades=trades, exec_log=exec_log, risk_log=risk_log,
             )
-            cash, shares, n_sel, turn, cost_pct, fee_abs = _rebalance(
+            cash, shares, n_actual, n_target, turn, cost_pct, fee_abs = _rebalance(
                 d, sd, shares, cash, open_px, close_ff, prev_close_ff, raw_close,
-                score, last_valid, n_hold, cost_rate, eligible_wide, calendar, pos_to_day,
+                score, last_seen_pos, n_hold, cost_rate, eligible_wide, calendar, pos_to_day,
                 buffer_mult, cost_rate_wide, target_weights, ctx,
                 stop_exclude=stop_exclude,
                 retry_only=retry_only,
                 freeze_targets=freeze_targets,
+                stale_logged=stale_logged,
+                terminal_blocked=terminal_blocked,
                 terminal_value_policy=terminal_value_policy,
                 distress_terminal_threshold=distress_terminal_threshold,
                 distress_recovery_pct=distress_recovery_pct,
                 corporate_exclude=corporate_exclude,
                 corporate_blocked=corporate_blocked,
             )
-            hold_counts[d] = n_sel
+            hold_counts[d] = n_actual
+            target_counts[d] = n_target
             turnovers[d] = turn
             costs[d] = cost_pct
             cash_ledger[d] = cash
@@ -297,26 +380,107 @@ def run_backtest(
                 d, shares, stop_peaks, open_px, raw_close, close_ff, calendar,
                 stop_loss_pct, stop_pending, risk_log,
             )
+        observed_close = raw_close.loc[d].notna()
+        if bool(observed_close.any()):
+            last_seen_pos.loc[observed_close] = pos_to_day[d]
+            stale_logged.difference_update(map(str, observed_close[observed_close].index))
+        if target_weight_builder is not None and d in sig_days:
+            built = target_weight_builder(pd.Timestamp(d), shares.copy())
+            if not isinstance(built, pd.Series):
+                built = pd.Series(built, dtype=float)
+            row = pd.to_numeric(
+                built.reindex(close_wide.columns), errors="coerce",
+            ).fillna(0.0)
+            if (row < 0).any() or not np.isfinite(row.to_numpy()).all():
+                raise ValueError(f"{d.date()} target_weight_builder 返回负值或非有限权重")
+            target_weights.loc[d] = row
+
+    terminal_issues = list(corporate_state["evidence_issues"])
+    terminal_issues.extend(account_recovery_failures.values())
+    if corporate_actions is None:
+        terminal_issues.append("corporate_actions_not_supplied")
+    if terminal_value_policy != "freeze":
+        terminal_issues.append(f"research_terminal_proxy:{terminal_value_policy}")
+
+    unresolved_terminal: dict[str, list[str]] = {}
+    end_day = pd.Timestamp(calendar[-1])
+    end_pos = len(calendar) - 1
+    for bond in shares[shares.abs() > 1e-12].index:
+        code = str(bond)
+        reasons: list[str] = []
+        exit_start = corporate_state["exit_start"].get(code)
+        if exit_start is not None and end_day >= exit_start:
+            reasons.append("formal_exit_unresolved")
+        last_trade = ltd.get(code)
+        if last_trade is not None and end_day > last_trade:
+            reasons.append("past_last_trade_date_without_cash_evidence")
+        seen_pos = int(last_seen_pos.get(bond, -1))
+        if seen_pos < 0:
+            reasons.append("held_without_observed_close")
+        elif seen_pos < end_pos - STALE_DAYS:
+            reasons.append("long_missing_without_cash_evidence")
+        if reasons:
+            unresolved_terminal[code] = sorted(set(reasons))
+            risk_log.append({
+                "date": str(end_day.date()),
+                "bond": code,
+                "event": "terminal_evidence_missing",
+                "reasons": unresolved_terminal[code],
+                "note": "未制造退出价；持仓仍保留在组合中",
+            })
+            terminal_issues.extend(
+                f"{code}:{reason}" for reason in unresolved_terminal[code]
+            )
+    terminal_issues = sorted(set(terminal_issues))
+    if terminal_evidence_mode == "strict" and terminal_issues:
+        raise RuntimeError(
+            "终值证据闸门未通过，拒绝输出历史净值："
+            + ", ".join(terminal_issues)
+        )
 
     nav = pd.Series(nav_val, index=pd.DatetimeIndex(nav_idx), name="nav")
     return BacktestResult(
         nav=nav,
         holdings_count=pd.Series(hold_counts).sort_index(),
+        target_count=pd.Series(target_counts).sort_index(),
         turnover=pd.Series(turnovers).sort_index(),
         cost=pd.Series(costs).sort_index(),
         rebalances=rebs,
         params={"n_hold": n_hold, "freq": freq, "cost_bps": cost_bps,
                 "buffer_mult": buffer_mult,
                 "dynamic_cost": cost_bps_wide is not None,
-                "custom_weights": target_weight_wide is not None,
+                "custom_weights": (
+                    target_weight_wide is not None or target_weight_builder is not None
+                ),
+                "dynamic_weight_builder": target_weight_builder is not None,
                 "stop_loss_pct": stop_loss_pct,
                 "freeze_targets": freeze_targets,
                 "retry_unfilled_days": retry_unfilled_days,
                 "terminal_value_policy": terminal_value_policy,
+                "terminal_evidence_mode": terminal_evidence_mode,
+                "terminal_evidence_status": (
+                    "verified_for_supplied_data" if not terminal_issues else "degraded"
+                ),
+                "terminal_evidence_issues": terminal_issues,
+                "unresolved_terminal_positions": unresolved_terminal,
+                "terminal_data_supplied": corporate_actions is not None,
                 "distress_terminal_threshold": distress_terminal_threshold,
                 "distress_recovery_pct": distress_recovery_pct,
                 "corporate_actions": corporate_actions is not None,
                 "corporate_action_exits": len(corporate_state["exit_start"]),
+                "corporate_cash_events": len(corporate_state["cash_events"]),
+                "corporate_cash_events_applied": len(applied_corporate_cash),
+                "account_dependent_recovery_events": len(
+                    corporate_state["account_recovery_events"]
+                ),
+                "account_dependent_recovery_events_applied": len(
+                    applied_account_recovery
+                ),
+                "account_dependent_recovery_failures": dict(
+                    account_recovery_failures
+                ),
+                "account_dependent_recovery_audit": account_recovery_audit,
+                "terminal_account_capital_cny": terminal_account_capital_cny,
                 "realistic_rules": rules is not None,
                 "volume_cap": rules.volume_cap_pct if rules is not None else None,
                 "initial_capital": initial_capital,
@@ -363,16 +527,29 @@ def _first_trading_day_on_or_after(calendar: pd.DatetimeIndex, day) -> pd.Timest
     return pd.Timestamp(later[0]) if len(later) else None
 
 
-def _prepare_corporate_actions(actions: pd.DataFrame | None,
-                               calendar: pd.DatetimeIndex) -> dict:
+def _prepare_corporate_actions(
+    actions: pd.DataFrame | None,
+    calendar: pd.DatetimeIndex,
+    *,
+    account_dependent_recovery: pd.DataFrame | None = None,
+    terminal_account_capital_cny: float | None = None,
+) -> dict:
     """Normalize optional point-in-time corporate actions for the engine."""
-    state = {"exit_start": {}, "cash_events": []}
-    if actions is None or not isinstance(actions, pd.DataFrame) or actions.empty:
-        return state
-    raw = actions.copy().fillna("")
+    state = {
+        "exit_start": {},
+        "cash_events": [],
+        "account_recovery_events": [],
+        "evidence_issues": [],
+    }
     from src.data.corporate_actions import FORMAL_EXIT_TYPES, executable_actions
 
-    strict = executable_actions(raw)
+    raw = (
+        actions.copy().fillna("")
+        if isinstance(actions, pd.DataFrame) and not actions.empty
+        else pd.DataFrame()
+    )
+
+    strict = executable_actions(raw) if not raw.empty else pd.DataFrame()
     for _, event in strict.iterrows():
         code = str(event.get("bond_code", "")).zfill(6)
         known_at = pd.to_datetime(event.get("known_at"), errors="coerce")
@@ -385,7 +562,7 @@ def _prepare_corporate_actions(actions: pd.DataFrame | None,
         if old is None or start_day < old:
             state["exit_start"][code] = start_day
 
-    if "cash_per_bond" in raw and "effective_date" in raw:
+    if not raw.empty and "cash_per_bond" in raw and "effective_date" in raw:
         for _, event in raw.iterrows():
             code = str(event.get("bond_code", "")).zfill(6)
             event_id = str(event.get("event_id", "")).strip()
@@ -393,26 +570,130 @@ def _prepare_corporate_actions(actions: pd.DataFrame | None,
             event_type = str(event.get("event_type", "")).upper()
             cash = pd.to_numeric(event.get("cash_per_bond"), errors="coerce")
             effective = pd.to_datetime(event.get("effective_date"), errors="coerce")
+            known_at = pd.to_datetime(event.get("known_at"), errors="coerce")
             active = str(event.get("status", "ACTIVE")).upper() in {"", "ACTIVE", "CONFIRMED"}
             if (
                 action != "CASH_SETTLE" or event_type not in FORMAL_EXIT_TYPES
-                or not event_id or not code
+                or not event_id or not code.isdigit() or len(code) != 6
                 or pd.isna(cash) or cash < 0 or pd.isna(effective) or not active
             ):
                 continue
-            block_day = _first_trading_day_on_or_after(calendar, effective)
-            if block_day is not None:
+            effective_day = _first_trading_day_on_or_after(calendar, effective)
+            if pd.isna(known_at):
+                # 兼容旧研究数据，但明确降级：缺公告可得时间时只能把生效日当作
+                # 最早可用日。strict 模式会据此拒绝整个回测。
+                settlement_day = effective_day
+                state["evidence_issues"].append(
+                    f"{code}:{event_id}:cash_event_missing_known_at"
+                )
+            else:
+                known_day = _first_trading_day_after(calendar, known_at)
+                candidates = [day for day in (effective_day, known_day) if day is not None]
+                settlement_day = max(candidates) if len(candidates) == 2 else None
+            if settlement_day is not None:
                 old = state["exit_start"].get(code)
-                if old is None or block_day < old:
-                    state["exit_start"][code] = block_day
+                if old is None or settlement_day < old:
+                    state["exit_start"][code] = settlement_day
             state["cash_events"].append({
                 "event_id": event_id,
                 "bond_code": code,
                 "effective_date": pd.Timestamp(effective).normalize(),
+                "settlement_day": settlement_day,
                 "cash_per_bond": float(cash),
                 "event_type": event_type,
             })
-    state["cash_events"].sort(key=lambda x: (x["effective_date"], x["event_id"]))
+
+    recovery = pd.DataFrame()
+    if isinstance(account_dependent_recovery, pd.DataFrame) and not account_dependent_recovery.empty:
+        from src.data.build_terminal_account_dependent_recovery import (
+            OUTPUT_COLUMNS,
+            validate_output,
+        )
+
+        try:
+            recovery = validate_output(
+                account_dependent_recovery.reindex(columns=OUTPUT_COLUMNS)
+            )
+        except ValueError as exc:
+            state["evidence_issues"].append(
+                f"account_dependent_recovery_invalid:{exc}"
+            )
+            recovery = pd.DataFrame(columns=OUTPUT_COLUMNS)
+        if terminal_account_capital_cny is None:
+            state["evidence_issues"].append(
+                "account_dependent_recovery_missing_terminal_account_capital"
+            )
+        for _, event in recovery.iterrows():
+            code = str(event.get("bond_code", "")).zfill(6)
+            event_id = str(event.get("evidence_id", "")).strip()
+            known_at = pd.to_datetime(event.get("known_at"), errors="coerce")
+            payment_date = pd.to_datetime(
+                event.get("cash_payment_date"), errors="coerce"
+            )
+            claim_per_bond = pd.to_numeric(
+                event.get("small_claim_cash_per_bond"), errors="coerce"
+            )
+            threshold = pd.to_numeric(
+                event.get("cash_threshold_cny"), errors="coerce"
+            )
+            if (
+                not event_id
+                or not code.isdigit()
+                or len(code) != 6
+                or pd.isna(known_at)
+                or pd.isna(payment_date)
+                or pd.isna(claim_per_bond)
+                or float(claim_per_bond) <= 0
+                or pd.isna(threshold)
+                or float(threshold) <= 0
+            ):
+                state["evidence_issues"].append(
+                    f"{code}:{event_id}:account_recovery_terms_invalid"
+                )
+                continue
+            known_day = _first_trading_day_after(calendar, known_at)
+            payment_day = _first_trading_day_on_or_after(calendar, payment_date)
+            if known_day is not None:
+                old = state["exit_start"].get(code)
+                if old is None or known_day < old:
+                    state["exit_start"][code] = known_day
+            settlement_day = (
+                max(known_day, payment_day)
+                if known_day is not None and payment_day is not None
+                else None
+            )
+            if settlement_day is None:
+                continue
+            state["account_recovery_events"].append({
+                "event_id": event_id,
+                "bond_code": code,
+                "known_at": pd.Timestamp(known_at).normalize(),
+                "settlement_day": settlement_day,
+                "claim_per_bond_cny": float(claim_per_bond),
+                "cash_threshold_cny": float(threshold),
+                "aggregation_scope": str(event.get("aggregation_scope", "")),
+            })
+
+    ordinary_cash_codes = {
+        event["bond_code"] for event in state["cash_events"]
+    }
+    account_codes = {
+        event["bond_code"] for event in state["account_recovery_events"]
+    }
+    for code in sorted(ordinary_cash_codes & account_codes):
+        state["evidence_issues"].append(
+            f"{code}:cash_event_overlaps_account_dependent_recovery"
+        )
+    state["cash_events"].sort(
+        key=lambda x: (
+            x["settlement_day"] if x["settlement_day"] is not None
+            else pd.Timestamp.max,
+            x["event_id"],
+        )
+    )
+    state["account_recovery_events"].sort(
+        key=lambda x: (x["settlement_day"], x["event_id"])
+    )
     return state
 
 
@@ -421,7 +702,8 @@ def _apply_corporate_cash_events(d, shares, cash, cash_events, applied: set[str]
     applied_count = 0
     for event in cash_events:
         event_id = event["event_id"]
-        if event_id in applied or d < event["effective_date"]:
+        settlement_day = event.get("settlement_day")
+        if event_id in applied or settlement_day is None or d < settlement_day:
             continue
         applied.add(event_id)
         code = event["bond_code"]
@@ -446,13 +728,106 @@ def _apply_corporate_cash_events(d, shares, cash, cash_events, applied: set[str]
     return cash, shares, applied_count
 
 
+def _apply_account_dependent_recovery_events(
+    d,
+    shares,
+    cash,
+    events,
+    account_capital_cny,
+    applied: set[str],
+    failures: dict[str, str],
+    audit: list[dict],
+    risk_log: list,
+):
+    """Settle only creditor claims proven to fit wholly inside the cash tier."""
+    applied_count = 0
+    if account_capital_cny is None:
+        return cash, shares, applied_count
+    capital = float(account_capital_cny)
+    for event in events:
+        event_id = event["event_id"]
+        settlement_day = event["settlement_day"]
+        if (
+            event_id in applied
+            or event_id in failures
+            or d < settlement_day
+        ):
+            continue
+        code = event["bond_code"]
+        held = float(shares.get(code, 0.0)) if code in shares.index else 0.0
+        if held < -1e-12:
+            reason = f"{code}:account_recovery_negative_position"
+            failures[event_id] = reason
+            risk_log.append({
+                "date": str(d.date()),
+                "bond": code,
+                "event": "account_dependent_recovery_blocked",
+                "event_id": event_id,
+                "reason": reason,
+            })
+            continue
+        actual_bonds = max(0.0, held) * capital
+        claim_per_bond = float(event["claim_per_bond_cny"])
+        total_claim = actual_bonds * claim_per_bond
+        threshold = float(event["cash_threshold_cny"])
+        if total_claim > threshold + 0.01:
+            reason = (
+                f"{code}:account_cash_tier_exceeded:"
+                f"claim={total_claim:.2f}>threshold={threshold:.2f}"
+            )
+            failures[event_id] = reason
+            risk_log.append({
+                "date": str(d.date()),
+                "bond": code,
+                "event": "account_dependent_recovery_blocked",
+                "event_id": event_id,
+                "actual_bonds": actual_bonds,
+                "total_claim_cny": total_claim,
+                "cash_threshold_cny": threshold,
+                "reason": "NONCASH_RECOVERY_VALUATION_REQUIRED",
+            })
+            continue
+        applied.add(event_id)
+        if held <= 1e-12:
+            risk_log.append({
+                "date": str(d.date()),
+                "bond": code,
+                "event": "account_dependent_recovery_no_position",
+                "event_id": event_id,
+            })
+            applied_count += 1
+            continue
+        cash_received_cny = total_claim
+        cash += cash_received_cny / capital
+        shares[code] = 0.0
+        row = {
+            "date": str(d.date()),
+            "bond": code,
+            "event": "account_dependent_cash_tier_settled",
+            "event_id": event_id,
+            "account_capital_cny": capital,
+            "actual_bonds": actual_bonds,
+            "claim_per_bond_cny": claim_per_bond,
+            "total_claim_cny": total_claim,
+            "cash_threshold_cny": threshold,
+            "cash_received_cny": cash_received_cny,
+            "aggregation_scope": event.get("aggregation_scope", ""),
+        }
+        audit.append(dict(row))
+        risk_log.append(row)
+        applied_count += 1
+    return cash, shares, applied_count
+
+
 def _rebalance(d, sd, shares, cash, open_px, close_ff, prev_close_ff, raw_close, score,
-               last_valid, n_hold, cost_rate, eligible_wide, calendar, pos_to_day,
+               last_seen_pos, n_hold, cost_rate, eligible_wide, calendar, pos_to_day,
                buffer_mult=1.0, cost_rate_wide=None, target_weight_wide=None,
                ctx: _ExecContext | None = None, stop_exclude: set[str] | None = None,
                retry_only: set[str] | None = None,
                freeze_targets: bool = False,
-               terminal_value_policy: str = "last_close",
+               stale_logged: set[str] | None = None,
+               terminal_blocked: set[str] | None = None,
+               terminal_value_policy: str = "freeze",
                distress_terminal_threshold: float = 90.0,
                distress_recovery_pct: float = 0.0,
                corporate_exclude: set[str] | None = None,
@@ -462,40 +837,81 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, prev_close_ff, raw_close,
     sc = score.loc[sd]
     pos_d = pos_to_day[d]
 
-    # 退市清算：持有但已长期无新价的券，按最后收盘价折成现金
+    # 长期缺价只说明当前无法交易，不证明已经退市或收到兑付款。默认冻结持仓，
+    # 不按旧价生成现金；困境零回收只在调用方显式开启压力情景时生效。
     held = shares[shares != 0].index
     for b in held:
-        lv = last_valid.get(b)
-        if lv is None or pos_to_day.get(lv, -1) < pos_d - STALE_DAYS:
+        op = o.get(b)
+        has_open_today = op is not None and np.isfinite(op) and op > 0
+        seen_pos = int(last_seen_pos.get(b, -1))
+        if not has_open_today and seen_pos >= 0 and seen_pos < pos_d - STALE_DAYS:
             if corporate_blocked and str(b) in corporate_blocked:
                 if ctx is not None:
                     ctx.risk_log.append({"date": str(d.date()), "bond": str(b),
                                          "event": "corporate_action_stale_wait",
                                          "note": "已有公告日退出风险，不用长期缺价启发式猜现金"})
                 continue
-            settle_px = float(close_ff.loc[d, b])
-            event = "delisting_settled"
+            known_px = float(prev_close_ff.loc[d, b])
+            if (
+                terminal_value_policy == "stale_mark_to_cash"
+                and np.isfinite(known_px)
+                and known_px > 0
+            ):
+                cash += float(shares[b] * known_px)
+                shares[b] = 0.0
+                if terminal_blocked is not None:
+                    terminal_blocked.add(str(b))
+                if ctx is not None:
+                    ctx.risk_log.append({
+                        "date": str(d.date()),
+                        "bond": str(b),
+                        "event": "stale_mark_to_cash_proxy",
+                        "settlement_price": known_px,
+                        "note": (
+                            "研究敏感性代理：按当时已知旧收盘转现金，"
+                            "不代表可按该价真实成交"
+                        ),
+                    })
+                continue
             if (terminal_value_policy == "distress_zero"
-                    and np.isfinite(settle_px)
-                    and settle_px < distress_terminal_threshold):
-                settle_px *= distress_recovery_pct
-                event = "distress_terminal_settled"
-            cash += float(shares[b] * settle_px)
-            shares[b] = 0.0
-            if ctx is not None:
-                ctx.risk_log.append({"date": str(d.date()), "bond": str(b),
-                                     "event": event,
-                                     "settlement_price": settle_px,
-                                     "note": "长期无新价，按配置的终值政策清算"})
+                    and np.isfinite(known_px)
+                    and known_px < distress_terminal_threshold):
+                recovery_px = known_px * distress_recovery_pct
+                cash += float(shares[b] * recovery_px)
+                shares[b] = 0.0
+                if terminal_blocked is not None:
+                    terminal_blocked.add(str(b))
+                if ctx is not None:
+                    ctx.risk_log.append({
+                        "date": str(d.date()), "bond": str(b),
+                        "event": "distress_terminal_settled",
+                        "settlement_price": recovery_px,
+                        "last_known_price": known_px,
+                        "note": "显式困境压力情景回收，不代表真实兑付",
+                    })
+                continue
+            code = str(b)
+            if stale_logged is None or code not in stale_logged:
+                if stale_logged is not None:
+                    stale_logged.add(code)
+                if ctx is not None:
+                    ctx.risk_log.append({
+                        "date": str(d.date()), "bond": code,
+                        "event": "stale_position_frozen",
+                        "last_known_price": known_px if np.isfinite(known_px) else None,
+                        "note": "长期缺价但无现金事件，冻结份额并沿用最后价盯市",
+                    })
 
-    # 候选：次日有开盘价、有双低分、价格为正，再叠加可选的静态过滤
+    # 候选名单只能由信号日收盘信息决定。执行日开盘只决定名单内每只券能否成交，
+    # 不能先看开盘可交易性再把停牌目标替换成下一名候补。
     tradable = o[o.notna() & (o > 0)].index
-    elig = sc[tradable]
-    elig = elig[elig.notna()]
+    elig = sc[sc.notna()]
     if stop_exclude:
         elig = elig.drop(labels=[b for b in stop_exclude if b in elig.index], errors="ignore")
     if corporate_blocked:
         elig = elig.drop(labels=[b for b in corporate_blocked if b in elig.index], errors="ignore")
+    if terminal_blocked:
+        elig = elig.drop(labels=[b for b in terminal_blocked if b in elig.index], errors="ignore")
     if eligible_wide is not None:
         em = eligible_wide.loc[sd] if sd in eligible_wide.index else None
         if em is not None:
@@ -511,7 +927,8 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, prev_close_ff, raw_close,
             # 回退会选出毫无意义的券（假信号）。要清仓请传显式全 0 行。
             if ctx is not None and ctx.last_trade_date:
                 _flag_last_trade_risk(d, shares, ctx)  # 无指令日也要告警临近摘牌的持仓
-            return cash, shares, int((shares != 0).sum()), 0.0, 0.0, 0.0
+            actual = int((shares.abs() > 1e-12).sum())
+            return cash, shares, actual, actual, 0.0, 0.0, 0.0
         # 权重模式只受"次日可交易"约束，不受分数/eligible 约束：权重表在构造时
         # 已经做过选券与过滤，这里再按当日分数筛会把"分数恰好缺失的持仓券"静默
         # 当成 0 权重卖出，topn_weights 的塌缩护栏日恰恰给分数缺失的券保留权重，
@@ -524,6 +941,8 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, prev_close_ff, raw_close,
             tw.loc[[b for b in stop_exclude if b in tw.index]] = 0.0
         if corporate_blocked:
             tw.loc[[b for b in corporate_blocked if b in tw.index]] = 0.0
+        if terminal_blocked:
+            tw.loc[[b for b in terminal_blocked if b in tw.index]] = 0.0
         tw = tw[tw > 0]
         target = list(map(str, tw.sort_values(ascending=False).index))
         weight_sum = float(tw.sum())
@@ -717,7 +1136,8 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, prev_close_ff, raw_close,
 
     turn = traded_value / port_val if port_val > 0 else 0.0
     cost_pct = cost / port_val if port_val > 0 else 0.0
-    return cash, shares, len(target), turn, cost_pct, cost
+    actual_count = int((shares.abs() > 1e-12).sum())
+    return cash, shares, actual_count, len(target), turn, cost_pct, cost
 
 
 def _liquidate_stops(d, stop_bonds, shares, cash, open_px, close_ff, prev_close_ff,

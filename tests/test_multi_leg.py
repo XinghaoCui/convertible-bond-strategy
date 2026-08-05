@@ -1,7 +1,7 @@
 """多腿组合策略 multi_leg 的单元测试。
 
 锁定可断言的契约（不依赖真实历史数据）：
-  - 风险平价配比：波动越大权重越小，且归一化到 1
+  - 固定逆波动率配比：波动越大权重越小，且归一化到 1
   - 配比顺序与 RP_THREE_LEGS 对齐
   - IS 段波动只用 ≤IS_END 的数据（无前视）
   - build_rp_three_weights 产出合法权重表（逐日和 ≤1、非负、date×bond）
@@ -30,18 +30,18 @@ class TestRiskParityCoeffs(unittest.TestCase):
         }
 
     def test_coeffs_sum_to_one(self):
-        c = multi_leg.risk_parity_coeffs(self.navs)
+        c = multi_leg.inverse_volatility_coeffs(self.navs)
         self.assertAlmostEqual(sum(c), 1.0, places=6)
 
     def test_lower_vol_gets_higher_weight(self):
-        # 风险平价：低波腿（cb_lowvol）权重应高于高波腿（low_premium）
-        c = multi_leg.risk_parity_coeffs(self.navs)
+        # 逆波动率：低波腿（cb_lowvol）权重应高于高波腿（low_premium）
+        c = multi_leg.inverse_volatility_coeffs(self.navs)
         names = list(multi_leg.RP_THREE_LEGS)
         w = dict(zip(names, c))
         self.assertGreater(w["cb_lowvol"], w["low_premium"])
 
     def test_coeffs_all_positive(self):
-        c = multi_leg.risk_parity_coeffs(self.navs)
+        c = multi_leg.inverse_volatility_coeffs(self.navs)
         self.assertTrue(all(x > 0 for x in c))
 
 
@@ -113,7 +113,9 @@ class TestDlRpBlend(unittest.TestCase):
         self.assertTrue((w.values >= -1e-9).all())
         self.assertTrue((w.sum(axis=1) <= 1.0 + 1e-6).all())
         w1 = multi_leg.build_dl_dv_blend_weights(dl, dv, None, dl_weight=1.0, n_hold=2, buffer_mult=1.0)
-        pd.testing.assert_frame_equal(w1, topn_weights(dl, None, 2, 1.0))
+        pd.testing.assert_frame_equal(
+            w1, topn_weights(dl, None, 2, 1.0, rebalance_freq="W"),
+        )
 
     def test_dl_weight_one_equals_double_low_leg(self):
         """dl_weight=1 时组合退化为纯双低腿（RP_three 权重为 0）。"""
@@ -125,7 +127,7 @@ class TestDlRpBlend(unittest.TestCase):
                     "low_premium": dl, "cb_lowvol": dl, "debt_floor": dl}
         w = multi_leg.build_dl_rp_blend_weights(dl, leg_sigs, None, dl_weight=1.0,
                                                 n_hold=2, buffer_mult=1.0)
-        dl_only = topn_weights(dl, None, 2, 1.0)
+        dl_only = topn_weights(dl, None, 2, 1.0, rebalance_freq="W")
         pd.testing.assert_frame_equal(w, dl_only)
 
 

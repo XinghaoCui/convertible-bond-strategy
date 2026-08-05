@@ -9,6 +9,7 @@ import argparse
 import datetime as dt
 import json
 import re
+import time
 from pathlib import Path
 from collections.abc import Callable, Mapping
 
@@ -35,8 +36,9 @@ NO_REDEEM_MAX_AGE_DAYS = 30
 CONDITION_NOTICE_MAX_AGE_DAYS = 30
 INITIAL_LOOKBACK_DAYS = 240
 QUERY_OVERLAP_DAYS = 3
+SOURCE_FETCH_RETRY_DELAYS = (1.0, 3.0)
 CNINFO_QUERY_VERSION = "cninfo_market_v1"
-QUERY_VERSION = "official_multi_source_v2"
+QUERY_VERSION = "official_multi_source_v3"
 REQUIRED_OFFICIAL_SOURCES = ("CNINFO", "SSE", "SZSE")
 SOURCE_QUERY_VERSIONS = {
     "CNINFO": CNINFO_QUERY_VERSION,
@@ -76,13 +78,37 @@ def classify_title(title: object) -> str:
     text = clean_title(title)
     if not text:
         return "UNKNOWN"
+    # "可转债募集资金进行现金管理后到期赎回理财产品" describes
+    # the issuer redeeming a deposit/investment product, not redeeming the CB.
+    # Treat it as unrelated even when the title also contains "到期赎回".
+    if (
+        "募集资金" in text
+        and re.search(
+            r"闲置|现金管理|委托理财|理财产品|结构性存款|收益凭证",
+            text,
+        )
+        and "赎回" in text
+    ):
+        return "UNKNOWN"
     if re.search(r"不提前赎回|不行使.{0,8}提前赎回|不实施.{0,8}赎回", text):
         return "OFFICIAL_NO_REDEEM"
-    if re.search(r"未能按期兑付|不能按期兑付|无法按期兑付|实质性违约|违约处置|清偿安排|偿付风险", text):
+    if re.search(
+        r"未能按期兑付|不能按期兑付|无法按期兑付|实质性违约|违约处置"
+        r"|清偿安排|现金清偿|清偿暨摘牌|根据重整计划清偿|偿付风险",
+        text,
+    ):
         return "OFFICIAL_DEFAULT"
-    if re.search(r"到期兑付暨摘牌|到期赎回|到期兑付|兑付结果|即将到期.{0,8}停止交易", text):
+    if re.search(
+        r"到期兑付暨摘牌|到期赎回|到期兑付|到期.{0,12}(?:兑付|摘牌)"
+        r"|兑付结果|即将到期.{0,8}停止交易",
+        text,
+    ):
         return "OFFICIAL_MATURITY_REDEMPTION"
-    if re.search(r"提前赎回|赎回暨摘牌|实施.{0,8}赎回|强制赎回|赎回结果", text):
+    if re.search(
+        r"提前赎回|赎回暨摘牌|实施.{0,8}赎回|赎回.{0,8}实施|强制赎回|赎回结果"
+        r"|赎回.{0,24}(?:转债|可转换公司债券).{0,4}公告",
+        text,
+    ):
         return "OFFICIAL_REDEEM"
     if re.search(r"预计.{0,8}(满足|触发).{0,12}赎回|可能.{0,8}(满足|触发).{0,12}赎回|赎回条件", text):
         return "CONDITION_NOTICE"
@@ -304,6 +330,12 @@ def _read_cache(path: Path) -> pd.DataFrame:
         out.loc[legacy, "match_state"] = "MATCHED"
         out.loc[legacy, "match_method"] = "LEGACY_CACHE"
         out.loc[out["source"].eq(""), "source"] = "CNINFO"
+        # Classification rules evolve independently from source query APIs.
+        # Reclassify cached titles when the current rules recognise them so a
+        # wrapper-version bump does not require a fragile full CNInfo replay.
+        current_status = out["announcement_title"].map(classify_title)
+        recognised = current_status.ne("UNKNOWN")
+        out.loc[recognised, "official_status"] = current_status[recognised]
         missing_id = out["source_announcement_id"].eq("") & out["source"].eq("CNINFO")
         out.loc[missing_id, "source_announcement_id"] = out.loc[
             missing_id, "announcement_url"
@@ -412,10 +444,12 @@ def _coverage_window(today: dt.date, state: dict,
 
 def _source_coverage_state(coverage: dict, source: str) -> dict:
     """Read one source state, including the pre-migration CNInfo manifest."""
-    if coverage.get("query_version") == QUERY_VERSION:
-        sources = coverage.get("sources", {})
-        if isinstance(sources, Mapping) and isinstance(sources.get(source), dict):
-            return dict(sources[source])
+    # The wrapper version includes matching/classification logic.  Each nested
+    # source has its own query version, which _coverage_window validates below.
+    # Reuse an unchanged source's contiguous coverage across wrapper upgrades.
+    sources = coverage.get("sources", {})
+    if isinstance(sources, Mapping) and isinstance(sources.get(source), dict):
+        return dict(sources[source])
     if source == "CNINFO" and coverage.get("query_version") == CNINFO_QUERY_VERSION:
         return dict(coverage)
     return {}
@@ -433,6 +467,28 @@ def _default_source_fetchers() -> dict[str, SourceFetcher]:
         "SSE": fetch_sse_announcements,
         "SZSE": fetch_szse_announcements,
     }
+
+
+def _fetch_source_with_retry(
+    source: str,
+    fetcher: SourceFetcher,
+    start_date: dt.date,
+    end_date: dt.date,
+    universe: pd.DataFrame,
+) -> pd.DataFrame:
+    """Retry transient official-source failures without weakening fail-closed commits."""
+    for attempt in range(len(SOURCE_FETCH_RETRY_DELAYS) + 1):
+        try:
+            return fetcher(start_date, end_date, universe)
+        except Exception as exc:  # noqa: BLE001 - final failure is re-raised unchanged
+            if attempt >= len(SOURCE_FETCH_RETRY_DELAYS):
+                raise
+            delay = SOURCE_FETCH_RETRY_DELAYS[attempt]
+            print(
+                f"[redemption] {source} 抓取失败（第{attempt + 1}次）：{exc!r}；"
+                f"{delay:g}秒后重试"
+            )
+            time.sleep(delay)
 
 
 def build_guard(universe: pd.DataFrame, official: pd.DataFrame,
@@ -627,7 +683,9 @@ def run(universe_path: Path = UNIVERSE_PATH, guard_path: Path = GUARD_PATH,
             today, previous_state, query_version,
         )
         continuous_start = min(continuous_start, query_start)
-        raw = configured_fetchers[source](query_start, today, universe)
+        raw = _fetch_source_with_retry(
+            source, configured_fetchers[source], query_start, today, universe,
+        )
         row_count = 0 if raw is None else len(raw)
         request_count = int(getattr(raw, "attrs", {}).get("request_count", 1))
         fresh = _normalise_market_official(raw, universe, fetched_at, source=source)

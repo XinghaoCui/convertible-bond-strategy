@@ -29,9 +29,10 @@ from src.config import DATA_DIR, REPORTS_DIR, ensure_dirs
 
 _PLACEHOLDER = '<div class="placeholder">暂无数据：{reason}</div>'
 _PAPER_STRATEGIES = ("baseline_buffer", "rp_three", "dl_dv_blend")
+_TERMINAL_ACCOUNT_CAPITAL_CNY = 100_000.0
 _STRATEGY_LABELS = {
     "baseline_buffer": "双低主策略",
-    "rp_three": "三腿风险平价组合",
+    "rp_three": "三腿逆波动组合",
     "dl_dv_blend": "双低深度价值组合",
 }
 _STRATEGY_COLORS = {
@@ -76,6 +77,52 @@ def _code_label(value, labels: dict[str, str]) -> str:
 # 采集层：三类数据分而治之
 # ---------------------------------------------------------------------------
 
+def _load_complete_corporate_actions(index: pd.DatetimeIndex) -> pd.DataFrame:
+    """主曲线只接受覆盖完整的公司行为历史；缺口由 collect_backtest 降级占位。"""
+    from src.data.corporate_actions import load_history
+
+    return load_history(
+        require_complete=True,
+        start=pd.Timestamp(index.min()),
+        through=pd.Timestamp(index.max()),
+    )
+
+
+def _load_verified_last_trade_dates() -> dict[str, pd.Timestamp]:
+    """只接受官方核验过的最后交易日；快照缺失时拒绝生成正式主曲线。"""
+    from src.data.corporate_actions import load_verified_last_trade_dates
+
+    return load_verified_last_trade_dates(
+        DATA_DIR / "redemption" / "redemption_guard_latest.csv"
+    )
+
+
+def _load_account_dependent_recovery() -> pd.DataFrame:
+    """Load hashed cash-tier evidence; account claims are checked in the engine."""
+    from src.data.corporate_actions import load_account_dependent_recovery
+
+    return load_account_dependent_recovery()
+
+
+def _strategy_backtest_error(exc: Exception) -> str:
+    """Turn a strict terminal-data failure into a short dashboard disclosure."""
+    message = str(exc)
+    marker = "拒绝输出历史净值："
+    if marker in message:
+        reasons = [item.strip() for item in message.split(marker, 1)[1].split(",")]
+        codes = sorted({item.split(":", 1)[0] for item in reasons if item})
+        sample = "、".join(codes[:6])
+        suffix = "等" if len(codes) > 6 else ""
+        return (
+            f"严格终值证据尚未覆盖{len(codes)}只历史持仓券"
+            f"（{sample}{suffix}），为避免制造退出价格，历史曲线暂不展示"
+        )
+    compact = " ".join(message.split())
+    if len(compact) > 180:
+        compact = compact[:177] + "..."
+    return f"回测生成失败：{compact or type(exc).__name__}"
+
+
 def collect_backtest() -> dict | None:
     """实时跑主策略、RP_three 与 dl_dv_blend，返回净值/基准/指标。
 
@@ -87,6 +134,7 @@ def collect_backtest() -> dict | None:
         from src.backtest.benchmark import load_cbond_index
         from src.backtest.loader import aligned_wides
         from src.backtest.metrics import compute_metrics
+        from src.backtest.portfolio import topn_target_builder
         from src.backtest.runner import run_cb_backtest
         from src.strategy.filters import main_strategy_eligible
         from src.strategy.signals import make_score
@@ -95,8 +143,20 @@ def collect_backtest() -> dict | None:
         raw = make_score("raw").reindex(index=score.index, columns=score.columns)
         # 主策略 2026-07-05 起纳入正股质量筛，回测口径与纸面盘选券一致
         eligible = main_strategy_eligible(raw)
+        corporate_actions = _load_complete_corporate_actions(raw.index)
+        account_recovery = _load_account_dependent_recovery()
+        last_trade_dates = _load_verified_last_trade_dates()
+        target_builder = topn_target_builder(
+            raw, eligible, n=20, buffer_mult=2.0, coverage_floor=0,
+        )
         result = run_cb_backtest(raw, open_w, close_w, n_hold=20, freq="W",
-                                 cost_bps=10.0, eligible_wide=eligible, buffer_mult=2.0)
+                                 cost_bps=10.0, eligible_wide=eligible, buffer_mult=2.0,
+                                 target_weight_builder=target_builder, freeze_targets=True,
+                                 corporate_actions=corporate_actions,
+                                 account_dependent_recovery=account_recovery,
+                                 terminal_account_capital_cny=_TERMINAL_ACCOUNT_CAPITAL_CNY,
+                                 last_trade_date=last_trade_dates,
+                                 terminal_evidence_mode="strict")
         bench = load_cbond_index()
         metrics = compute_metrics(result.nav, result.turnover, bench)
     except Exception as exc:  # noqa: BLE001 - 回测区块失败降级为占位，不拖垮整页
@@ -107,81 +167,126 @@ def collect_backtest() -> dict | None:
     bench_aligned = None
     if bench is not None:
         bench_aligned = bench.reindex(result.nav.index).ffill().dropna()
-    out = {"nav": result.nav, "benchmark": bench_aligned, "metrics": metrics}
+    out = {
+        "nav": result.nav,
+        "benchmark": bench_aligned,
+        "metrics": metrics,
+        "terminal_account_recovery": getattr(result, "params", {}).get(
+            "account_dependent_recovery_audit", []
+        ),
+    }
 
     # 三条曲线共用同一张主策略资格表，保证横向对比只改变信号与配权。
-    rp = _collect_rp_three(score, open_w, close_w, eligible)
-    if rp is not None:
+    rp = _collect_rp_three(
+        score, open_w, close_w, eligible, corporate_actions, last_trade_dates,
+        account_recovery,
+    )
+    if rp and rp.get("error"):
+        out["rp_three_error"] = rp["error"]
+    elif rp is not None:
         out["rp_three_nav"] = rp["nav"]
         out["rp_three_metrics"] = rp["metrics"]
-    dldv = _collect_dl_dv_blend(score, open_w, close_w, eligible)
-    if dldv is not None:
+    dldv = _collect_dl_dv_blend(
+        score, open_w, close_w, eligible, corporate_actions, last_trade_dates,
+        account_recovery,
+    )
+    if dldv and dldv.get("error"):
+        out["dl_dv_blend_error"] = dldv["error"]
+    elif dldv is not None:
         out["dl_dv_blend_nav"] = dldv["nav"]
         out["dl_dv_blend_metrics"] = dldv["metrics"]
-    stoploss = _collect_stoploss_comparison(raw, open_w, close_w, eligible, bench)
+    stoploss = _collect_stoploss_comparison(
+        raw, open_w, close_w, eligible, bench, corporate_actions,
+        last_trade_dates, account_recovery,
+    )
     if stoploss is not None:
         out["stoploss_comparison"] = stoploss
     return out
 
 
 def _collect_rp_three(score, open_w, close_w,
-                      eligible_wide: pd.DataFrame | None = None) -> dict | None:
-    """RP_three 组合净值（风险平价 low_premium+cb_lowvol+debt_floor，固定配比）。失败返回 None。"""
+                      eligible_wide: pd.DataFrame | None = None,
+                      corporate_actions: pd.DataFrame | None = None,
+                      last_trade_dates: dict[str, pd.Timestamp] | None = None,
+                      account_recovery: pd.DataFrame | None = None) -> dict | None:
+    """RP_three 组合净值（low_premium+cb_lowvol+debt_floor 固定逆波动率）。"""
     try:
         from src.backtest.metrics import compute_metrics
         from src.backtest.runner import run_cb_backtest
         from src.strategy.filters import main_strategy_eligible
-        from src.strategy.multi_leg import (RP_THREE_DEFAULT_COEFFS, build_rp_three_weights,
-                                            leg_signals)
+        from src.strategy.multi_leg import (
+            RP_THREE_DEFAULT_COEFFS,
+            build_rp_three_target_builder,
+            leg_signals,
+        )
         from src.strategy.signals import make_score
 
         raw = make_score("raw").reindex(index=score.index, columns=score.columns)
         eligible = (eligible_wide.reindex(index=raw.index, columns=raw.columns)
                     if eligible_wide is not None else main_strategy_eligible(raw))
         legs = leg_signals(score.index, score.columns, close_w)
-        weights = build_rp_three_weights(legs, eligible, coeffs=list(RP_THREE_DEFAULT_COEFFS),
-                                         n_hold=20, buffer_mult=2.0)
-        # score_wide 传 raw 信号而非权重表：引擎用它做候选资格判定，
-        # 权重表当 score 传只是碰巧能跑（权重行恰好稠密），不符合接口约定
+        builder = build_rp_three_target_builder(
+            legs, eligible, coeffs=list(RP_THREE_DEFAULT_COEFFS),
+            n_hold=20, buffer_mult=2.0,
+        )
         result = run_cb_backtest(raw, open_w, close_w, n_hold=20, freq="W",
                                  cost_bps=10.0, eligible_wide=eligible,
-                                 target_weight_wide=weights)
+                                 target_weight_builder=builder, freeze_targets=True,
+                                 corporate_actions=corporate_actions,
+                                 account_dependent_recovery=account_recovery,
+                                 terminal_account_capital_cny=_TERMINAL_ACCOUNT_CAPITAL_CNY,
+                                 last_trade_date=last_trade_dates,
+                                 terminal_evidence_mode="strict")
         return {"nav": result.nav, "metrics": compute_metrics(result.nav, result.turnover)}
-    except Exception:  # noqa: BLE001 - 组合候选失败不应拖垮整个仪表盘
-        return None
+    except Exception as exc:  # noqa: BLE001 - 组合候选失败不应拖垮整个仪表盘
+        print(f"[dashboard] 三腿逆波动组合生成失败，独立曲线降级：{exc!r}")
+        return {"error": _strategy_backtest_error(exc)}
 
 
 def _collect_dl_dv_blend(score, open_w, close_w,
-                         eligible_wide: pd.DataFrame | None = None) -> dict | None:
+                         eligible_wide: pd.DataFrame | None = None,
+                         corporate_actions: pd.DataFrame | None = None,
+                         last_trade_dates: dict[str, pd.Timestamp] | None = None,
+                         account_recovery: pd.DataFrame | None = None) -> dict | None:
     """双低50%+深度价值50%的统一权重回测；失败时只降级该曲线。"""
     try:
         from src.backtest.metrics import compute_metrics
         from src.backtest.runner import run_cb_backtest
         from src.strategy.filters import main_strategy_eligible
-        from src.strategy.multi_leg import build_dl_dv_blend_weights
+        from src.strategy.multi_leg import build_dl_dv_blend_target_builder
         from src.strategy.signals import deep_value_signal, make_score
 
         raw = make_score("raw").reindex(index=score.index, columns=score.columns)
         eligible = (eligible_wide.reindex(index=raw.index, columns=raw.columns)
                     if eligible_wide is not None else main_strategy_eligible(raw))
         deep_value = deep_value_signal(score.index, score.columns)
-        weights = build_dl_dv_blend_weights(
+        builder = build_dl_dv_blend_target_builder(
             raw, deep_value, eligible, dl_weight=0.5, n_hold=20, buffer_mult=2.0,
         )
         result = run_cb_backtest(
             raw, open_w, close_w, n_hold=20, freq="W", cost_bps=10.0,
-            eligible_wide=eligible, target_weight_wide=weights,
+            eligible_wide=eligible, target_weight_builder=builder,
+            freeze_targets=True, corporate_actions=corporate_actions,
+            account_dependent_recovery=account_recovery,
+            terminal_account_capital_cny=_TERMINAL_ACCOUNT_CAPITAL_CNY,
+            last_trade_date=last_trade_dates,
+            terminal_evidence_mode="strict",
         )
         return {"nav": result.nav, "metrics": compute_metrics(result.nav, result.turnover)}
-    except Exception:  # noqa: BLE001 - 防御组合失败不应拖垮主策略展示
-        return None
+    except Exception as exc:  # noqa: BLE001 - 防御组合失败不应拖垮主策略展示
+        print(f"[dashboard] 双低深度价值组合生成失败，独立曲线降级：{exc!r}")
+        return {"error": _strategy_backtest_error(exc)}
 
 
 def _collect_stoploss_comparison(raw, open_w, close_w, eligible_wide,
-                                 benchmark: pd.Series | None = None) -> dict | None:
+                                 benchmark: pd.Series | None = None,
+                                 corporate_actions: pd.DataFrame | None = None,
+                                 last_trade_dates: dict[str, pd.Timestamp] | None = None,
+                                 account_recovery: pd.DataFrame | None = None) -> dict | None:
     """同一执行口径重跑无止损与三档追踪止损；失败只降级独立图。"""
     try:
         from src.backtest.metrics import compute_metrics
+        from src.backtest.portfolio import topn_target_builder
         from src.backtest.realistic import execution_wides
         from src.backtest.run_stoploss import BASE, STOP_LEVELS, STOPLOSS_RULES
         from src.backtest.runner import run_cb_backtest
@@ -194,10 +299,20 @@ def _collect_stoploss_comparison(raw, open_w, close_w, eligible_wide,
         )
         variants = []
         for key, label, stop_pct in specs:
+            target_builder = topn_target_builder(
+                raw, eligible_wide, n=BASE["n_hold"],
+                buffer_mult=BASE["buffer_mult"], coverage_floor=0,
+            )
             result = run_cb_backtest(
                 raw, open_w, close_w, eligible_wide=eligible_wide,
                 stop_loss_pct=stop_pct, rules=STOPLOSS_RULES,
                 limit_up_wide=limit_up, limit_down_wide=limit_down,
+                target_weight_builder=target_builder, freeze_targets=True,
+                corporate_actions=corporate_actions,
+                account_dependent_recovery=account_recovery,
+                terminal_account_capital_cny=_TERMINAL_ACCOUNT_CAPITAL_CNY,
+                last_trade_date=last_trade_dates,
+                terminal_evidence_mode="strict",
                 **BASE,
             )
             events = result.risk_log
@@ -410,7 +525,7 @@ def _nav_figure(nav: pd.Series, benchmark: pd.Series | None,
                              name="双低主策略（研究回测）", mode="lines"))
     if rp_nav is not None and len(rp_nav):
         r = rp_nav / rp_nav.iloc[0]
-        fig.add_trace(go.Scatter(x=r.index, y=r.values, name="三腿风险平价组合", mode="lines"))
+        fig.add_trace(go.Scatter(x=r.index, y=r.values, name="三腿逆波动组合", mode="lines"))
     if dldv_nav is not None and len(dldv_nav):
         d = dldv_nav / dldv_nav.iloc[0]
         fig.add_trace(go.Scatter(x=d.index, y=d.values,
@@ -433,7 +548,7 @@ def _drawdown_figure(nav: pd.Series, rp_nav: pd.Series | None = None,
     if rp_nav is not None and len(rp_nav):
         r = rp_nav / rp_nav.iloc[0]
         rdd = (r / r.cummax() - 1.0) * 100
-        fig.add_trace(go.Scatter(x=rdd.index, y=rdd.values, name="三腿风险平价组合",
+        fig.add_trace(go.Scatter(x=rdd.index, y=rdd.values, name="三腿逆波动组合",
                                  line=dict(color="#2563eb")))
     if dldv_nav is not None and len(dldv_nav):
         d = dldv_nav / dldv_nav.iloc[0]
@@ -452,7 +567,7 @@ def _year_figure(by_year_pct: dict, rp_by_year: dict | None = None,
     fig = go.Figure(go.Bar(x=years, y=vals, name="双低主策略", marker_color="#2563eb"))
     if rp_by_year:
         rp_vals = [float(rp_by_year.get(y, 0.0)) for y in years]
-        fig.add_trace(go.Bar(x=years, y=rp_vals, name="三腿风险平价组合",
+        fig.add_trace(go.Bar(x=years, y=rp_vals, name="三腿逆波动组合",
                              marker_color="#dc2626"))
     if dldv_by_year:
         dldv_vals = [float(dldv_by_year.get(y, 0.0)) for y in years]
@@ -679,26 +794,43 @@ def _fig_div(fig: go.Figure) -> str:
 
 def _backtest_section_html(backtest: dict | None) -> str:
     if not backtest:
-        return _placeholder("回测数据不可用（引擎未跑通或面板缺失）")
+        return _placeholder(
+            "历史净值暂不展示：引擎、面板或终值/退市现金证据闸门未通过；"
+            "下方可执行纸面账户仍按实际张数、现金和已确认成交独立更新"
+        )
     m = backtest["metrics"]
     ex = (m.get("excess") or {}).get("excess_cagr_pct")
     ex_txt = f' ｜ 对中证转债超额年化 {ex}%' if ex is not None else ""
     cards = ('<div class="meta">历史研究口径：每周产生信号、下一交易日开盘成交、单边交易成本10个基点。'
-             '三条曲线统一使用到期不少于1年、正股价格不低于2元的资格条件。主策略持有20只并使用'
+             '已成功生成的候选曲线统一使用到期不少于1年、正股价格不低于2元的资格条件。主策略持有20只并使用'
              '2倍缓冲区；双低深度价值组合由'
              '双低前20只与深度价值前20只各占一半，两部分分别使用2倍缓冲区。现实执行结果见下方纸面账户。</div>')
+    recovery_rows = backtest.get("terminal_account_recovery") or []
+    if recovery_rows:
+        codes = "、".join(str(row.get("bond", "")) for row in recovery_rows)
+        cards += (
+            '<div class="meta">复杂清偿口径：历史曲线按10万元独立模拟债权人核算。'
+            f'{html.escape(codes)}在事件日的完整债权均低于官方全现金档，按公告金额结算；'
+            '任一账户债权超过现金档时本页会停止生成，不估算抵债股票或信托份额。</div>'
+        )
     cards += (f'<div class="cards">双低主策略：年化收益率 {m.get("cagr_pct")}% ｜ '
               f'最大回撤 {m.get("max_drawdown_pct")}% ｜ 夏普 {m.get("sharpe")} ｜ '
               f'年化换手率 {m.get("annual_turnover_pct")}%{ex_txt}</div>')
-    cards += ('<div class="meta">说明：本页统一展示双低主策略、三腿风险平价组合与'
-              '双低深度价值组合的历史研究回测和纸面跟踪。</div>')
+    cards += ('<div class="meta">说明：本页只展示通过严格终值证据闸门的历史研究曲线；'
+              '纸面账户的跟踪范围与历史曲线可用性分别列示。</div>')
     rp_nav = backtest.get("rp_three_nav")
     rpm = backtest.get("rp_three_metrics")
     if rpm is not None:
-        cards += (f'<div class="cards">三腿风险平价组合：年化收益率 {rpm.get("cagr_pct")}% ｜ '
+        cards += (f'<div class="cards">三腿逆波动组合：年化收益率 {rpm.get("cagr_pct")}% ｜ '
                   f'最大回撤 {rpm.get("max_drawdown_pct")}% ｜ 夏普 {rpm.get("sharpe")} ｜ '
                   f'年化换手率 {rpm.get("annual_turnover_pct")}% '
                   f'（与双低主策略并行跟踪）</div>')
+    elif backtest.get("rp_three_error"):
+        cards += (
+            '<div class="cards"><strong>三腿逆波动组合历史曲线暂不可用</strong>：'
+            f'{html.escape(str(backtest["rp_three_error"]))}。'
+            '纸面账户仍按实际张数和现金独立记录。</div>'
+        )
     dldv_nav = backtest.get("dl_dv_blend_nav")
     dldvm = backtest.get("dl_dv_blend_metrics")
     if dldvm is not None:
@@ -706,6 +838,12 @@ def _backtest_section_html(backtest: dict | None) -> str:
                   f'最大回撤 {dldvm.get("max_drawdown_pct")}% ｜ 夏普 {dldvm.get("sharpe")} ｜ '
                   f'年化换手率 {dldvm.get("annual_turnover_pct")}% '
                   f'（双低占50%，深度价值占50%）</div>')
+    elif backtest.get("dl_dv_blend_error"):
+        cards += (
+            '<div class="cards"><strong>双低深度价值组合历史曲线暂不可用</strong>：'
+            f'{html.escape(str(backtest["dl_dv_blend_error"]))}。'
+            '纸面账户仍按实际张数和现金独立记录。</div>'
+        )
     divs = [
         _fig_div(_nav_figure(backtest["nav"], backtest.get("benchmark"), rp_nav, dldv_nav)),
         _fig_div(_drawdown_figure(backtest["nav"], rp_nav, dldv_nav)),
@@ -718,7 +856,7 @@ def _backtest_section_html(backtest: dict | None) -> str:
 
 def _stoploss_section_html(comparison: dict | None) -> str:
     if not comparison or not comparison.get("variants"):
-        return _placeholder("止损实验数据不可用；正式三策略回测与纸面账户不受影响")
+        return _placeholder("止损实验数据不可用；下方可执行纸面账户不受影响")
     rows = []
     for variant in comparison["variants"]:
         metrics = variant.get("metrics") or {}
@@ -940,10 +1078,13 @@ def run() -> str:
     ensure_dirs()
     backtest = collect_backtest()
     paper = collect_paper()
-    data_date = "未知"
+    freshness_data = collect_freshness()
+    data_date = str((freshness_data or {}).get("panel_end") or "未知")
     if backtest and len(backtest["nav"]):
         data_date = str(backtest["nav"].index.max().date())
-    freshness = _freshness_line(collect_freshness())
+    elif paper and paper.get("signal_date"):
+        data_date = max(data_date, str(paper["signal_date"])) if data_date != "未知" else str(paper["signal_date"])
+    freshness = _freshness_line(freshness_data)
     body = embed_plotlyjs(assemble_html(backtest, None, paper, data_date,
                                         freshness=freshness))
     today = dt.date.today().isoformat()

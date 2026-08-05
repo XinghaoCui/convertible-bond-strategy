@@ -1,4 +1,7 @@
-"""组合层验证：把已验证的信号腿用风险平价/固定配比合成，看能否控回撤的同时抬 OOS 夏普。
+"""历史组合层验证：用固定逆波动率/等权配比合成既有信号腿。
+
+当前主组合结论以 ``run_main_combo`` 为准。本脚本保留用于复现早期四组腿实验，
+但已同步修正周频缓冲语义、主策略过滤和组合方法名称。
 
 signal_lab 当时（2026-06-29 幸存者面板口径，具体数字已被 2026-07-05 真全历史面板
 重校准取代，仅保留为研究动机）发现：
@@ -10,14 +13,14 @@ signal_lab 当时（2026-06-29 幸存者面板口径，具体数字已被 2026-0
 组合做法（守铁律）：每条腿先用 topn_weights 生成等权 top-N 权重，再 combine_weights
 线性合并成一张逐日目标权重表，喂引擎执行一次得真实组合净值，不是两条净值事后混合。
 
-权重系数无前视：风险平价系数用 IS 段（≤2022）各腿波动的倒数估计，固定用于全程，
-所以 OOS 是真正的样本外检验。同时跑等权组合做对照。
+权重系数无前视：逆波动率系数用 IS 段（≤2022）各腿波动的倒数估计，固定用于全程。
+它未使用腿间协方差，不是严格的等风险贡献风险平价。同时跑等权组合做对照。
 
 测试组合：
-  RP_atk_def      风险平价(low_premium + cb_lowvol)    ， 进攻+防守
+  RP_atk_def      固定逆波动率(low_premium + cb_lowvol)，进攻+防守
   EW_atk_def      等权(low_premium + cb_lowvol)
-  RP_three        风险平价(low_premium + cb_lowvol + debt_floor)
-  RP_orthogonal   风险平价(low_premium + cb_lowvol + cb_mom) ， 加正交动量腿
+  RP_three        固定逆波动率(low_premium + cb_lowvol + debt_floor)
+  RP_orthogonal   固定逆波动率(low_premium + cb_lowvol + cb_mom)，加正交动量腿
   vs 单腿 double_low / low_premium / debt_floor 基准
 
 运行：py -3.14 -B -m src.backtest.run_portfolio_combo
@@ -31,10 +34,10 @@ import pandas as pd
 
 from src.backtest.loader import aligned_wides
 from src.backtest.metrics import compute_metrics
-from src.backtest.portfolio import combine_weights, topn_weights
+from src.backtest.portfolio import combine_target_builders, topn_target_builder
 from src.backtest.runner import run_cb_backtest
-from src.config import DATA_DIR, REPORTS_DIR, ensure_dirs
-from src.strategy.filters import build_filter_masks, combine
+from src.config import REPORTS_DIR, ensure_dirs
+from src.strategy.filters import main_strategy_eligible
 from src.strategy.signals import _panel, _wide
 
 IS_END = "2022-12-30"
@@ -60,12 +63,11 @@ def _legs(score, close_w):
     return legs
 
 
-def _run_weights(weight_wide, open_w, close_w, cost_bps):
-    """用目标权重表跑引擎（组合执行一次）。"""
-    # 引擎需要 score 入参；传权重时用 target_weight_wide，score 仅占位（不影响选券）。
+def _run_builder(builder, score, open_w, close_w, cost_bps):
+    """用读取真实持仓的目标构造器跑引擎（组合执行一次）。"""
     return run_cb_backtest(
-        weight_wide, open_w, close_w, n_hold=N_HOLD, freq="W",
-        cost_bps=cost_bps, target_weight_wide=weight_wide,
+        score, open_w, close_w, n_hold=N_HOLD, freq="W",
+        cost_bps=cost_bps, target_weight_builder=builder,
     )
 
 
@@ -90,13 +92,13 @@ def _seg(nav):
 
 
 def _leg_weekly_vol_is(nav):
-    """IS 段周收益年化波动（无前视：只用 ≤IS_END 的数据估计风险平价系数）。"""
+    """IS 段周收益年化波动（只用 ≤IS_END 数据估计逆波动率系数）。"""
     wk = _slice(nav, end=IS_END).resample("W").last().dropna().pct_change().dropna()
     return float(wk.std() * np.sqrt(52)) if len(wk) > 5 else np.nan
 
 
-def _risk_parity_coeffs(navs, names):
-    """波动倒数归一化，得到风险平价配比（IS 段波动）。"""
+def _inverse_volatility_coeffs(navs, names):
+    """波动倒数归一化，得到固定逆波动率配比（IS 段波动）。"""
     vols = np.array([_leg_weekly_vol_is(navs[n]) for n in names])
     inv = 1.0 / vols
     return (inv / inv.sum()).tolist()
@@ -106,25 +108,33 @@ def main():
     ensure_dirs()
     score, open_w, close_w = aligned_wides()
     legs = _legs(score, close_w)
-    eligible = combine(build_filter_masks(legs["double_low"]), ["maturity"])
+    eligible = main_strategy_eligible(legs["double_low"])
 
-    # 每条腿的等权 top-N 权重表（带缓冲），以及单腿净值（用于估风险平价系数和单腿对照）
-    leg_weights, leg_navs = {}, {}
+    # 每条腿的等权 top-N 权重表，以及单腿净值（用于估逆波动率系数和单腿对照）
+    leg_builders, leg_navs = {}, {}
     for name, sig in legs.items():
-        w = topn_weights(sig, eligible, N_HOLD, BUFFER)
-        leg_weights[name] = w
-        leg_navs[name] = _run_weights(w, open_w, close_w, 20.0).nav
+        builder = topn_target_builder(
+            sig, eligible, N_HOLD, BUFFER,
+        )
+        leg_builders[name] = builder
+        leg_navs[name] = _run_builder(
+            builder, legs["double_low"], open_w, close_w, 20.0,
+        ).nav
 
     out = {"is_end": IS_END, "oos_start": OOS_START, "single": {}, "combos": {}, "coeffs": {}}
 
     # 单腿对照（走权重口径，保证和组合可比）
     for name in ("double_low", "low_premium", "debt_floor", "cb_lowvol"):
         out["single"][name] = {
-            "cost20": _seg(_run_weights(leg_weights[name], open_w, close_w, 20.0).nav),
-            "cost50": _seg(_run_weights(leg_weights[name], open_w, close_w, 50.0).nav),
+            "cost20": _seg(_run_builder(
+                leg_builders[name], legs["double_low"], open_w, close_w, 20.0,
+            ).nav),
+            "cost50": _seg(_run_builder(
+                leg_builders[name], legs["double_low"], open_w, close_w, 50.0,
+            ).nav),
         }
 
-    # 组合定义：(名称, 腿列表, 是否风险平价)
+    # 组合定义：(名称, 腿列表, 是否使用固定逆波动率)
     combos = {
         "RP_atk_def": (["low_premium", "cb_lowvol"], True),
         "EW_atk_def": (["low_premium", "cb_lowvol"], False),
@@ -132,13 +142,17 @@ def main():
         "RP_orthogonal": (["low_premium", "cb_lowvol", "cb_mom"], True),
     }
     for cname, (names, rp) in combos.items():
-        coeffs = _risk_parity_coeffs(leg_navs, names) if rp else [1.0 / len(names)] * len(names)
+        coeffs = _inverse_volatility_coeffs(leg_navs, names) if rp else [1.0 / len(names)] * len(names)
         out["coeffs"][cname] = dict(zip(names, [round(c, 3) for c in coeffs]))
-        merged = combine_weights([leg_weights[n] for n in names], coeffs)
+        merged = combine_target_builders([leg_builders[n] for n in names], coeffs)
         out["combos"][cname] = {
             "legs": names,
-            "cost20": _seg(_run_weights(merged, open_w, close_w, 20.0).nav),
-            "cost50": _seg(_run_weights(merged, open_w, close_w, 50.0).nav),
+            "cost20": _seg(_run_builder(
+                merged, legs["double_low"], open_w, close_w, 20.0,
+            ).nav),
+            "cost50": _seg(_run_builder(
+                merged, legs["double_low"], open_w, close_w, 50.0,
+            ).nav),
         }
 
     _report(out)
@@ -149,9 +163,10 @@ def _fmt(m):
 
 
 def _report(out):
-    lines = ["# 组合层验证：风险平价多腿组合\n"]
+    lines = ["# 组合层验证：固定逆波动率多腿组合\n"]
     lines.append(f"口径 N=20 周度 缓冲带x2；IS ≤{IS_END}，OOS ≥{OOS_START}。每格 CAGR%/回撤%/夏普。")
-    lines.append("风险平价系数用 IS 段波动倒数估计、固定用于全程，OOS 为真样本外。\n")
+    lines.append("系数用 IS 段波动倒数估计、固定用于全程；未使用协方差，"
+                 "不称为严格风险平价。\n")
 
     lines.append("## 单腿对照\n")
     lines.append("| 腿 | 20bp 全样本 | 20bp OOS | 50bp OOS |")

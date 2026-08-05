@@ -1,7 +1,7 @@
 """Pure helpers for recent double-low opportunity attribution.
 
-The module reconstructs the weekly signal opportunity set with the same rank,
-eligibility, next-open tradability and buffer semantics as the baseline engine.
+The module reconstructs the weekly signal opportunity set with signal-day
+eligibility and separately disclosed next-open execution status.
 It deliberately labels candidates with the *next execution open to the following
 execution open* return.  Those labels are diagnostic hindsight, never a trading
 input.
@@ -66,11 +66,12 @@ def build_opportunity_rows(
 
     Selection mirrors the baseline engine's simple research path:
     - the signal is known at ``signal_date`` close;
-    - a candidate needs a positive ``entry_date`` open;
+    - signal-day candidates are retained even if ``entry_date`` has no open;
+    - only candidates with a positive ``entry_date`` open can enter the target;
     - existing tradable holdings inside top ``buffer_mult * n_hold`` are kept;
     - suspended old holdings remain stuck but are not relabelled as target names;
-    - holdings more than ten trading days beyond their final close are removed,
-      matching the engine's legacy terminal heuristic.
+    - suspended holdings remain frozen until a tradable open or an explicit
+      corporate-action exit; data absence alone never manufactures cash.
 
     ``forward_return`` is hindsight.  The default keeps it missing when the
     scheduled exit open is absent.  ``missing_exit_policy='prior_close_mark'``
@@ -103,9 +104,6 @@ def build_opportunity_rows(
         for name, wide in (features or {}).items()
     }
 
-    calendar = pd.DatetimeIndex(score.index)
-    pos_by_day = {pd.Timestamp(day): pos for pos, day in enumerate(calendar)}
-    final_close = closes.apply(lambda col: col.last_valid_index())
     held: set[str] = set()
     out: list[pd.DataFrame] = []
     band_n = max(n_hold, int(round(n_hold * buffer_mult)))
@@ -117,12 +115,6 @@ def build_opportunity_rows(
         if signal not in score.index or entry not in opens.index or exit_day not in opens.index:
             continue
 
-        entry_pos = pos_by_day.get(entry, -1)
-        held = {
-            code for code in held
-            if final_close.get(code) is not None
-            and pos_by_day.get(pd.Timestamp(final_close.get(code)), -1) >= entry_pos - 10
-        }
         entry_open = pd.to_numeric(opens.loc[entry], errors="coerce")
         tradable = set(entry_open[(entry_open > 0) & np.isfinite(entry_open)].index.astype(str))
         held_before = set(held)
@@ -130,11 +122,15 @@ def build_opportunity_rows(
 
         signal_score = pd.to_numeric(score.loc[signal], errors="coerce")
         candidates = signal_score[signal_score.notna()].index.astype(str)
-        candidates = pd.Index([code for code in candidates if code in tradable])
         if eligible is not None:
             ok = eligible.loc[signal].reindex(candidates).fillna(False).astype(bool)
             candidates = candidates[ok.to_numpy()]
-        ranked = list(signal_score.reindex(candidates).sort_values(kind="mergesort").index.astype(str))
+        signal_ranked = list(
+            signal_score.reindex(candidates)
+            .sort_values(kind="mergesort")
+            .index.astype(str)
+        )
+        ranked = [code for code in signal_ranked if code in tradable]
 
         strict = set(ranked[:n_hold])
         if buffer_mult <= 1.0:
@@ -151,7 +147,7 @@ def build_opportunity_rows(
         target_set = set(target)
         held = target_set | stuck
 
-        if not ranked:
+        if not signal_ranked:
             continue
         exit_open = pd.to_numeric(opens.loc[exit_day], errors="coerce")
         prior_close_mark = pd.to_numeric(
@@ -161,11 +157,12 @@ def build_opportunity_rows(
             "signal_date": signal,
             "entry_date": entry,
             "exit_date": exit_day,
-            "bond_code": ranked,
-            "score": [float(signal_score.get(code)) for code in ranked],
-            "rank": np.arange(1, len(ranked) + 1, dtype=int),
+            "bond_code": signal_ranked,
+            "score": [float(signal_score.get(code)) for code in signal_ranked],
+            "rank": np.arange(1, len(signal_ranked) + 1, dtype=int),
         })
-        frame["rank_pct"] = frame["rank"] / float(len(ranked))
+        frame["rank_pct"] = frame["rank"] / float(len(signal_ranked))
+        frame["entry_tradable"] = frame["bond_code"].isin(tradable)
         frame["selected"] = frame["bond_code"].isin(target_set)
         frame["strict_topn"] = frame["bond_code"].isin(strict)
         frame["buffer_only"] = frame["selected"] & ~frame["strict_topn"]
@@ -183,7 +180,9 @@ def build_opportunity_rows(
             frame.loc[valid_fallback, "exit_label_price"] = fallback[valid_fallback]
             frame.loc[valid_fallback, "exit_price_source"] = "prior_close_mark"
         valid_label = (
-            frame["exit_label_price"].gt(0)
+            frame["entry_open"].gt(0)
+            & np.isfinite(frame["entry_open"])
+            & frame["exit_label_price"].gt(0)
             & np.isfinite(frame["exit_label_price"])
         )
         frame["forward_return"] = np.where(
@@ -407,7 +406,7 @@ def _empty_rows(features: Mapping[str, pd.DataFrame] | None) -> pd.DataFrame:
     columns = [
         "signal_date", "entry_date", "exit_date", "bond_code", "score", "rank",
         "rank_pct", "selected", "strict_topn", "buffer_only", "retained", "new_entry",
-        "stuck_holdings_count", "entry_open", "exit_open", "exit_label_price",
+        "entry_tradable", "stuck_holdings_count", "entry_open", "exit_open", "exit_label_price",
         "exit_price_source", "forward_return", "label_complete", "label_is_proxy",
         "realized_rank", "return_pct_rank", "realized_topn",
         "missed_winner", "held_loser",
