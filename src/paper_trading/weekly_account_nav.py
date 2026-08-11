@@ -16,6 +16,13 @@ import numpy as np
 import pandas as pd
 
 from src.config import DATA_DIR
+from src.paper_trading.realistic_account import (
+    EVIDENCE_CLASSES,
+    EVIDENCE_LIVE_PROXY,
+    EVIDENCE_RECONSTRUCTION,
+    EVIDENCE_UNCLASSIFIED,
+    classify_fill_evidence,
+)
 
 PAPER_DIR = DATA_DIR / "paper"
 MIGRATION_SOURCE = "MIGRATED_WEIGHT_SNAPSHOT"
@@ -110,6 +117,7 @@ def _read_sidecars(paper_dir: Path) -> dict[str, pd.DataFrame]:
                     "order_id": str,
                     "status": str,
                     "action": str,
+                    "evidence_class": str,
                     "event_id": str,
                     "event_type": str,
                     "source": str,
@@ -277,7 +285,7 @@ def _validate_positions(
         column
         for column in (
             "strategy", "bond_code", "bond_name", "shares", "last_price",
-            "market_value", "current_weight", "updated_at",
+            "market_value", "current_weight", "updated_at", "valuation_at",
         )
         if column in rows.columns
     ]
@@ -288,6 +296,8 @@ def _validate_positions(
 
 def _validate_fills(fills: pd.DataFrame, strategy: str) -> pd.DataFrame:
     rows = _strategy_rows(fills, strategy)
+    if "evidence_class" not in rows.columns:
+        rows["evidence_class"] = ""
     if rows.empty:
         rows["execution_date"] = pd.to_datetime(rows["execution_date"])
         return rows
@@ -321,6 +331,20 @@ def _validate_fills(fills: pd.DataFrame, strategy: str) -> pd.DataFrame:
             f"fill gross amount does not match price x shares: {fill_ids}"
         )
     rows["status"] = rows["status"].fillna("").astype(str).str.upper()
+    rows["evidence_class"] = rows.apply(
+        lambda row: classify_fill_evidence(
+            row.get("evidence_class", ""),
+            notes=row.get("notes", ""),
+            price_source=row.get("price_source", ""),
+        ),
+        axis=1,
+    )
+    invalid_evidence = ~rows["evidence_class"].isin(EVIDENCE_CLASSES)
+    if invalid_evidence.any():
+        values = sorted(rows.loc[invalid_evidence, "evidence_class"].unique())
+        raise AccountLedgerError(
+            f"fills_realistic.csv contains invalid evidence classes: {values}"
+        )
     return rows.sort_values(["execution_date", "fill_id"]).reset_index(drop=True)
 
 
@@ -537,6 +561,15 @@ def _intervals(
                 else "UNEXPLAINED_OR_CORPORATE_ACTION"
             ),
             "fill_count": int(len(period_fills)),
+            "live_proxy_fill_count": int(
+                period_fills["evidence_class"].eq(EVIDENCE_LIVE_PROXY).sum()
+            ),
+            "reconstruction_fill_count": int(
+                period_fills["evidence_class"].eq(EVIDENCE_RECONSTRUCTION).sum()
+            ),
+            "unclassified_fill_count": int(
+                period_fills["evidence_class"].eq(EVIDENCE_UNCLASSIFIED).sum()
+            ),
             "partial_fill_count": int(
                 period_fills["status"].eq("PARTIAL").sum()
             ),
@@ -634,10 +667,14 @@ def build_weekly_account_nav(
         "NAV and interval returns use nav_realistic.csv; fills and explicit "
         "corporate-action cash only explain cash movements. Target weights "
         "and orders.csv are never read.",
+        "Historical-open reconstructions remain in fill_count and cash "
+        "reconciliation, but only LIVE_PUBLIC_QUOTE_PROXY rows count as live "
+        "execution proxies; reconstructions are not slippage evidence.",
         "Open and partially filled order remainders are disclosed separately "
         "and never counted as holdings or return.",
         "PANEL_CLOSE is accepted as the recorded close mark, but the current "
-        "sidecar schema does not retain per-position historical mark timestamps.",
+        "sidecar keeps valuation_at separate from position updated_at; legacy "
+        "rows without valuation_at remain readable.",
     )
     return WeeklyAccountResult(
         strategy=strategy,

@@ -1,6 +1,6 @@
 ﻿# 注册两个 Windows 计划任务，把纸面盘日常闭环完全自动化：
 #   CB_EveningLoop  每天 20:00  晚间闭环（数据更新、面板重建、信号/日报/仪表盘）
-#   CB_AutoFills    每天 09:35  自动记录真实成交价（盘口/今开口径）
+#   CB_AutoFills    每天 09:35  记录可验证的实时盘口代理成交价
 # 用法（仓库根或任意位置）：
 #   powershell -NoProfile -ExecutionPolicy Bypass -File platforms\windows\register_auto_fills.ps1
 # 卸载：
@@ -11,8 +11,8 @@
 #   - 两个脚本都自己判断交易日，非交易日静默退出，触发器只管每天到点。
 #   - AllowStartIfOnBatteries：笔记本用电池也照跑（PowerShell 默认电池不启动，
 #     会让定时任务静默哑火，2026-07-06 实测踩过）。
-#   - StartWhenAvailable：错过触发（关机/睡眠）则开机后补跑；auto_fills 补跑自动
-#     降级为今开价口径，evening_loop 补跑照常（数据晚点到位而已）。
+#   - StartWhenAvailable：错过触发（关机/睡眠）会在开机后启动程序；auto_fills 若已离开
+#     09:30~10:15 实时窗口会明确退出，不用今开倒填。evening_loop 可照常补跑。
 #   - WakeToRun：允许从睡眠唤醒（关机状态无法唤醒，属 Windows 限制）。
 #   - 日志：data\paper\auto_fills.log 与 data\paper\evening_loop.log。
 
@@ -41,6 +41,6 @@ function Register-CbTask {
 Register-CbTask -Name "CB_EveningLoop" -BatFile "run_evening_loop.bat" -At "20:00" `
     -Desc "可转债纸面盘：交易日 20:00 晚间闭环（数据/面板/信号/日报/仪表盘）" -LimitMinutes 120
 Register-CbTask -Name "CB_AutoFills" -BatFile "run_auto_fills.bat" -At "09:35" `
-    -Desc "可转债纸面盘：交易日 09:35 自动记录真实成交价到 trades.csv" -LimitMinutes 30
+    -Desc "可转债纸面盘：交易日 09:35 记录公共实时盘口代理价" -LimitMinutes 30
 
 Write-Host "日志目录: $(Join-Path $RepoRoot 'data\paper')（auto_fills.log / evening_loop.log）"

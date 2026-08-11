@@ -11,12 +11,15 @@ import requests
 
 from src.data.fetch_corporate_action_history import EVENT_COLUMNS
 from src.data.extract_corporate_action_pdf import (
+    PDF_CACHE_DIR,
     PDF_EXTRACT_COLUMNS,
     PARSER_VERSION,
     _download,
+    _select_event_bond_codes,
     _sse_challenge_cookie,
     extract_from_events,
     extract_fields_from_text,
+    pdf_cache_path,
     pdf_url_from_announcement,
     parse_pdf_url,
     select_preferred_events,
@@ -53,6 +56,19 @@ class CorporateActionPdfExtractTest(unittest.TestCase):
             "https://static.cninfo.com.cn/finalpage/2026-07-02/1225403829.PDF",
         )
 
+    def test_explicit_event_batch_is_exact_and_fail_closed(self):
+        events = pd.DataFrame([
+            self._event("e1", bond_code="110001"),
+            self._event("e2", bond_code="123001"),
+        ])
+
+        selected = _select_event_bond_codes(events, ["123001"])
+        self.assertEqual(selected["bond_code"].tolist(), ["123001"])
+        with self.assertRaisesRegex(RuntimeError, "absent"):
+            _select_event_bond_codes(events, ["128999"])
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            _select_event_bond_codes(events, ["123001", "123001"])
+
     def test_preserves_direct_exchange_pdf_url(self):
         url = (
             "https://static.sse.com.cn/disclosure/listedinfo/"
@@ -65,22 +81,38 @@ class CorporateActionPdfExtractTest(unittest.TestCase):
 
     def test_parse_pdf_url_records_exact_pdf_hash(self):
         payload = b"%PDF-test-body"
-        with (
-            patch(
-                "src.data.extract_corporate_action_pdf._download",
-                return_value=payload,
-            ),
-            patch(
-                "src.data.extract_corporate_action_pdf.text_from_pdf_bytes",
-                return_value="赎回价格为101.2元/张",
-            ),
-        ):
-            fields, status = parse_pdf_url("https://example.test/a.pdf")
+        digest = hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory() as td:
+            cache_dir = Path(td) / "pdf-cache"
+            with (
+                patch(
+                    "src.data.extract_corporate_action_pdf._download",
+                    return_value=payload,
+                ),
+                patch(
+                    "src.data.extract_corporate_action_pdf.text_from_pdf_bytes",
+                    return_value="赎回价格为101.2元/张",
+                ),
+            ):
+                fields, status = parse_pdf_url(
+                    "https://example.test/a.pdf",
+                    pdf_cache_dir=cache_dir,
+                )
+
+            cached = pdf_cache_path(digest, cache_dir)
+            self.assertTrue(cached.is_file())
+            self.assertEqual(cached.read_bytes(), payload)
+            self.assertFalse(any(cache_dir.rglob("*.tmp")))
 
         self.assertEqual(status, "OK")
+        self.assertEqual(fields["pdf_sha256"], digest)
+
+    def test_default_pdf_cache_directory_is_content_addressed(self):
+        digest = "a" * 64
+
         self.assertEqual(
-            fields["pdf_sha256"],
-            hashlib.sha256(payload).hexdigest(),
+            pdf_cache_path(digest),
+            PDF_CACHE_DIR / digest[:2] / f"{digest}.pdf",
         )
 
     def test_non_sse_download_retries_transient_transport_error(self):
@@ -143,6 +175,64 @@ class CorporateActionPdfExtractTest(unittest.TestCase):
             "100.122",
         )
 
+    def test_interest_only_tax_amount_is_not_personal_terminal_cash(self):
+        fields = extract_fields_from_text(
+            "\u8d4e\u56de\u4ef7\u683c=\u9762\u503c+\u5f53\u671f\u5e94\u8ba1\u5229\u606f="
+            "100.00+0.18=100.18\u5143/\u5f20\u3002"
+            "\u4e2a\u4eba\u6295\u8d44\u8005\u5b9e\u9645\u6d3e\u53d1\u5229\u606f\u4e3a0.14\u5143\uff08\u7a0e\u540e\uff09\u3002"
+        )
+
+        self.assertEqual(fields["cash_per_bond_gross"], "100.18")
+        self.assertEqual(fields["cash_per_bond_personal_net"], "")
+
+    def test_tax_after_redemption_price_is_not_gross_price(self):
+        fields = extract_fields_from_text(
+            "个人投资者税后赎回价格100.12元/张，"
+            "实际赎回价格100.15元/张。"
+        )
+
+        self.assertEqual(fields["cash_per_bond_gross"], "100.15")
+        self.assertEqual(fields["cash_per_bond_personal_net"], "100.12")
+
+        tax_only = extract_fields_from_text(
+            "个人投资者税后赎回价格100.12元/张。"
+        )
+        self.assertEqual(tax_only["cash_per_bond_gross"], "")
+        self.assertEqual(tax_only["cash_per_bond_personal_net"], "100.12")
+
+    def test_amount_anchor_does_not_cross_sentence_into_face_value(self):
+        fields = extract_fields_from_text(
+            "赎回价格另行公告。债券面值100元/张。"
+        )
+
+        self.assertEqual(fields["cash_per_bond_gross"], "")
+        self.assertEqual(fields["cash_basis"], "")
+
+    def test_redeem_formula_uses_total_not_principal_or_interest(self):
+        fields = extract_fields_from_text(
+            "\u8d4e\u56de\u4ef7\u683c=\u503a\u5238\u9762\u503c+\u5f53\u671f\u5229\u606f="
+            "100\u00d71.50%\u00d71/365=0.004\u5143/\u5f20\uff1b"
+            "\u8d4e\u56de\u4ef7\u683c=\u503a\u5238\u9762\u503c+\u5f53\u671f\u5229\u606f="
+            "100.004\u5143/\u5f20\u3002"
+        )
+
+        self.assertEqual(fields["cash_per_bond_gross"], "100.004")
+
+    def test_redeem_total_without_equals_prefers_explicit_total(self):
+        fields = extract_fields_from_text(
+            "赎回价格为债券面值100元/张加当期利息0.004元/张，"
+            "合计100.004元/张。"
+        )
+
+        self.assertEqual(fields["cash_per_bond_gross"], "100.004")
+
+    def test_redeem_components_without_total_stay_unparsed(self):
+        fields = extract_fields_from_text(
+            "赎回价格为债券面值100元/张加当期利息0.004元/张。"
+        )
+
+        self.assertEqual(fields["cash_per_bond_gross"], "")
+
     def test_extracts_no_redeem_interval(self):
         text = "公司决定自2026年7月1日至2026年9月30日期间不提前赎回本次可转债。"
         fields = extract_fields_from_text(text)
@@ -171,6 +261,27 @@ class CorporateActionPdfExtractTest(unittest.TestCase):
 
         self.assertEqual(fields["payment_date"], "2023-05-18")
         self.assertEqual(reverse["payment_date"], "2023-05-18")
+
+    def test_generic_interest_payment_date_is_not_terminal_cash_date(self):
+        fields = extract_fields_from_text(
+            "利息支付日为2024年1月10日。"
+            "投资者赎回款到账日为2024年1月20日。"
+        )
+
+        self.assertEqual(fields["payment_date"], "2024-01-20")
+
+    def test_extracts_redemption_cash_arrival_aliases(self):
+        cb_funds = extract_fields_from_text(
+            "可转债赎回资金到账日为6月30日。",
+            reference_date="2026-06-17",
+        )
+        investor_cash = extract_fields_from_text(
+            "投资者赎回款到账日为4月1日。",
+            reference_date="2026-03-24",
+        )
+
+        self.assertEqual(cb_funds["payment_date"], "2026-06-30")
+        self.assertEqual(investor_cash["payment_date"], "2026-04-01")
 
     def test_uses_nearest_date_before_investor_cash_phrase(self):
         holder_phrase = extract_fields_from_text(
@@ -247,6 +358,13 @@ class CorporateActionPdfExtractTest(unittest.TestCase):
         self.assertEqual(result.iloc[0]["event_stage"], "IMPLEMENTATION")
         self.assertIn("实施公告", result.iloc[0]["announcement_title"])
 
+    def test_conflicting_duplicate_event_ids_fail_closed(self):
+        first = self._event("e1", bond_code="110001")
+        second = self._event("e1", bond_code="110002")
+
+        with self.assertRaisesRegex(ValueError, "conflicting duplicate event_id"):
+            select_preferred_events(pd.DataFrame([first, second]))
+
     def test_parser_cannot_promote_a_row_to_executable_evidence(self):
         with tempfile.TemporaryDirectory() as td:
             out = Path(td) / "pdf.csv"
@@ -302,6 +420,8 @@ class CorporateActionPdfExtractTest(unittest.TestCase):
         self.assertEqual(preserved["parse_status"], "PARSED_NEEDS_REVIEW")
 
     def test_success_is_skipped_but_event_metadata_is_backfilled(self):
+        payload = b"%PDF-cached-success"
+        digest = hashlib.sha256(payload).hexdigest()
         old = {column: "" for column in PDF_EXTRACT_COLUMNS}
         old.update({
             "event_id": "e1",
@@ -314,12 +434,16 @@ class CorporateActionPdfExtractTest(unittest.TestCase):
                 "https://static.cninfo.com.cn/finalpage/"
                 "2026-07-02/1.PDF"
             ),
-            "pdf_sha256": "a" * 64,
+            "pdf_sha256": digest,
             "cash_per_bond_gross": "101.2",
             "parsed_at": "2026-07-03T10:00:00",
         })
         with tempfile.TemporaryDirectory() as td:
             out = Path(td) / "pdf.csv"
+            cache_dir = Path(td) / "pdf-cache"
+            cached = pdf_cache_path(digest, cache_dir)
+            cached.parent.mkdir(parents=True)
+            cached.write_bytes(payload)
             pd.DataFrame([old], columns=PDF_EXTRACT_COLUMNS).to_csv(
                 out,
                 index=False,
@@ -330,6 +454,7 @@ class CorporateActionPdfExtractTest(unittest.TestCase):
                 result = extract_from_events(
                     pd.DataFrame([self._event("e1")]),
                     out_path=out,
+                    pdf_cache_dir=cache_dir,
                 )
 
         parser.assert_not_called()
@@ -338,6 +463,117 @@ class CorporateActionPdfExtractTest(unittest.TestCase):
         self.assertEqual(row["event_type"], "OFFICIAL_REDEEM")
         self.assertIn("实施公告", row["announcement_title"])
         self.assertEqual(row["parsed_at"], "2026-07-03T10:00:00")
+
+    def test_success_with_missing_cached_pdf_is_redownloaded(self):
+        payload = b"%PDF-redownloaded-missing-cache"
+        downloaded_digest = hashlib.sha256(payload).hexdigest()
+        old = {column: "" for column in PDF_EXTRACT_COLUMNS}
+        old.update({
+            "event_id": "e1",
+            "announcement_id": "1",
+            "bond_code": "110001",
+            "announcement_date": "2026-07-02",
+            "pdf_url": (
+                "https://static.cninfo.com.cn/finalpage/"
+                "2026-07-02/1.PDF"
+            ),
+            "pdf_sha256": "a" * 64,
+            "parse_status": "PARSED_NEEDS_REVIEW",
+            "parser_version": PARSER_VERSION,
+            "cash_per_bond_gross": "101.2",
+            "parsed_at": "2026-07-03T10:00:00",
+        })
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "pdf.csv"
+            cache_dir = Path(td) / "pdf-cache"
+            pd.DataFrame([old], columns=PDF_EXTRACT_COLUMNS).to_csv(
+                out,
+                index=False,
+            )
+            with (
+                patch(
+                    "src.data.extract_corporate_action_pdf._download",
+                    return_value=payload,
+                ) as downloader,
+                patch(
+                    "src.data.extract_corporate_action_pdf.text_from_pdf_bytes",
+                    return_value="赎回价格为102元/张。",
+                ),
+            ):
+                result = extract_from_events(
+                    pd.DataFrame([self._event("e1")]),
+                    out_path=out,
+                    pdf_cache_dir=cache_dir,
+                )
+            downloader.assert_called_once_with(
+                "https://static.cninfo.com.cn/finalpage/2026-07-02/1.PDF"
+            )
+            self.assertEqual(
+                pdf_cache_path(downloaded_digest, cache_dir).read_bytes(),
+                payload,
+            )
+
+        self.assertEqual(
+            result.set_index("event_id").loc["e1", "pdf_sha256"],
+            downloaded_digest,
+        )
+
+    def test_success_with_hash_mismatched_cached_pdf_is_redownloaded(self):
+        payload = b"%PDF-redownloaded-corrupt-cache"
+        downloaded_digest = hashlib.sha256(payload).hexdigest()
+        expected_digest = hashlib.sha256(b"%PDF-expected").hexdigest()
+        old = {column: "" for column in PDF_EXTRACT_COLUMNS}
+        old.update({
+            "event_id": "e1",
+            "announcement_id": "1",
+            "bond_code": "110001",
+            "announcement_date": "2026-07-02",
+            "pdf_url": (
+                "https://static.cninfo.com.cn/finalpage/"
+                "2026-07-02/1.PDF"
+            ),
+            "pdf_sha256": expected_digest,
+            "parse_status": "PARSED_NEEDS_REVIEW",
+            "parser_version": PARSER_VERSION,
+        })
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "pdf.csv"
+            cache_dir = Path(td) / "pdf-cache"
+            cached = pdf_cache_path(expected_digest, cache_dir)
+            cached.parent.mkdir(parents=True)
+            cached.write_bytes(b"%PDF-corrupt")
+            pd.DataFrame([old], columns=PDF_EXTRACT_COLUMNS).to_csv(
+                out,
+                index=False,
+            )
+            with (
+                patch(
+                    "src.data.extract_corporate_action_pdf._download",
+                    return_value=payload,
+                ) as downloader,
+                patch(
+                    "src.data.extract_corporate_action_pdf.text_from_pdf_bytes",
+                    return_value="赎回价格为103元/张。",
+                ),
+            ):
+                result = extract_from_events(
+                    pd.DataFrame([self._event("e1")]),
+                    out_path=out,
+                    pdf_cache_dir=cache_dir,
+                )
+            downloader.assert_called_once_with(
+                "https://static.cninfo.com.cn/finalpage/2026-07-02/1.PDF"
+            )
+            self.assertEqual(cached.read_bytes(), b"%PDF-corrupt")
+            self.assertEqual(
+                pdf_cache_path(downloaded_digest, cache_dir).read_bytes(),
+                payload,
+            )
+
+        self.assertEqual(
+            result.set_index("event_id").loc["e1", "pdf_sha256"],
+            downloaded_digest,
+        )
 
     def test_success_with_changed_pdf_url_is_revalidated(self):
         old = {column: "" for column in PDF_EXTRACT_COLUMNS}

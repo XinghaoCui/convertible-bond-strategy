@@ -199,6 +199,7 @@ class MainStrategyMonitorTest(unittest.TestCase):
                     "action": "BUY",
                     "price": 101,
                     "gross_amount": 1010,
+                    "evidence_class": "LIVE_PUBLIC_QUOTE_PROXY",
                 },
             ]
         )
@@ -242,6 +243,7 @@ class MainStrategyMonitorTest(unittest.TestCase):
                 "action": "SELL",
                 "price": 99,
                 "gross_amount": 990,
+                "evidence_class": "LIVE_PUBLIC_QUOTE_PROXY",
             }]
         )
 
@@ -270,6 +272,7 @@ class MainStrategyMonitorTest(unittest.TestCase):
                 "action": "BUY",
                 "price": 101,
                 "gross_amount": 1010,
+                "evidence_class": "LIVE_PUBLIC_QUOTE_PROXY",
             }]
         )
 
@@ -302,6 +305,7 @@ class MainStrategyMonitorTest(unittest.TestCase):
                 "action": "BUY",
                 "price": 102,
                 "gross_amount": 1020,
+                "evidence_class": "LIVE_PUBLIC_QUOTE_PROXY",
             }]
         )
 
@@ -311,6 +315,51 @@ class MainStrategyMonitorTest(unittest.TestCase):
         self.assertEqual(row["median_calendar_lag_days"], 5.0)
         self.assertEqual(row["max_calendar_lag_days"], 5)
         self.assertEqual(row["weighted_implementation_shortfall_bp"], 200.0)
+
+    def test_historical_open_reconstruction_is_not_execution_evidence(self):
+        nav = pd.DataFrame(
+            [{"date": "2026-08-04", "strategy": "baseline_buffer",
+              "nav": 100000, "cash": 10000}]
+        )
+        pending = pd.DataFrame([
+            {
+                "strategy": "baseline_buffer", "status": "FILLED",
+                "order_id": "spot", "planned_price": 100,
+                "remaining_shares": 0,
+            },
+            {
+                "strategy": "baseline_buffer", "status": "FILLED",
+                "order_id": "open", "planned_price": 100,
+                "remaining_shares": 0,
+            },
+        ])
+        fills = pd.DataFrame([
+            {
+                "strategy": "baseline_buffer", "status": "FILLED",
+                "order_id": "spot", "signal_date": "2026-07-10",
+                "execution_date": "2026-07-15", "action": "BUY",
+                "price": 101, "gross_amount": 1010,
+                "evidence_class": "LIVE_PUBLIC_QUOTE_PROXY",
+            },
+            {
+                "strategy": "baseline_buffer", "status": "FILLED",
+                "order_id": "open", "signal_date": "2026-07-31",
+                "execution_date": "2026-08-03", "action": "BUY",
+                "price": 100, "gross_amount": 1000,
+                "evidence_class": "HISTORICAL_OPEN_RECONSTRUCTION",
+            },
+        ])
+
+        row = summarize_paper_account(nav, pending, fills)
+
+        self.assertEqual(row["ledger_fill_records"], 2)
+        self.assertEqual(row["live_proxy_fill_records"], 1)
+        self.assertEqual(row["reconstruction_fill_records"], 1)
+        self.assertEqual(row["unclassified_fill_records"], 0)
+        self.assertEqual(row["fill_records"], 1)
+        self.assertEqual(row["filled_orders"], 1)
+        self.assertEqual(row["latest_execution_date"], "2026-07-15")
+        self.assertEqual(row["weighted_implementation_shortfall_bp"], 100.0)
 
     def test_old_failed_order_is_history_not_current_alert(self):
         nav = pd.DataFrame(

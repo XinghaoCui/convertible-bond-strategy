@@ -380,13 +380,16 @@ def render_markdown(payload: dict) -> str:
             f"- 活跃余单：{paper['active_orders']} 笔，剩余 {paper['active_remaining_shares']} 张",
             f"- 失败订单：{paper['failed_orders']} 笔",
             f"- 历史失败订单：{paper['historical_failed_orders']} 笔",
-            f"- 成交记录：{paper['fill_records']} 条，涉及 {paper['filled_orders']} 笔订单，"
+            f"- 实时公开盘口代理成交：{paper['fill_records']} 条，涉及 {paper['filled_orders']} 笔订单，"
             f"成交金额 {paper['filled_gross_amount']:.2f} 元",
+            f"- 账本成交总数：{paper.get('ledger_fill_records', paper['fill_records'])} 条；"
+            f"其中历史开盘重建 {paper.get('reconstruction_fill_records', 0)} 条，"
+            f"未分类 {paper.get('unclassified_fill_records', 0)} 条",
             f"- 最近成交日：{paper['latest_execution_date'] or '不可得'}",
             f"- 信号到成交的自然日延迟：中位 {_days(paper['median_calendar_lag_days'])}，"
             f"最大 {_days(paper['max_calendar_lag_days'])}",
             f"- 金额加权实现偏差：{_bp(paper['weighted_implementation_shortfall_bp'])}",
-            "- 实现偏差包含信号日至实际成交日的市场涨跌；只有严格次日成交样本才能近似用于滑点校准。",
+            "- 实现偏差只使用实时公开盘口代理；历史开盘重建只维持现金和净值连续性，不进入成交率、滑点或容量校准。",
             f"- 说明：{paper['fixed_windows_note']}",
         ])
         available_paper_windows = [

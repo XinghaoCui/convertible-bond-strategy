@@ -111,6 +111,40 @@ class NoLookAheadTest(unittest.TestCase):
 
 
 class FrozenSignalTargetTest(unittest.TestCase):
+    def test_suspended_held_target_does_not_dilute_other_targets(self):
+        dates = pd.bdate_range("2024-01-01", periods=11)
+        score = pd.DataFrame({"A": 1.0, "B": 2.0}, index=dates)
+        open_w = pd.DataFrame(100.0, index=dates, columns=score.columns)
+        close_w = open_w.copy()
+        weights = pd.DataFrame(0.5, index=dates, columns=score.columns)
+
+        # Both names were bought at the first weekly execution.  At the next
+        # execution A remains a 50% target but is suspended.
+        open_w.loc[dates[-1], "A"] = np.nan
+        close_w.loc[dates[-1], "A"] = np.nan
+
+        result = run_backtest(
+            score,
+            open_w,
+            close_w,
+            n_hold=2,
+            freq="W",
+            target_weight_wide=weights,
+            freeze_targets=True,
+            rules=ZERO_COST_RULES,
+            initial_capital=100_000,
+        )
+
+        execution_day = dates[-1]
+        second_day_trades = [
+            row for row in result.trades
+            if pd.Timestamp(row["date"]) == execution_day
+        ]
+        self.assertEqual(second_day_trades, [])
+        self.assertAlmostEqual(float(result.turnover.loc[execution_day]), 0.0)
+        self.assertAlmostEqual(float(result.cash_ledger.loc[execution_day]), 0.0)
+        self.assertAlmostEqual(float(result.nav.loc[execution_day]), 1.0)
+
     def test_suspended_frozen_target_does_not_buy_next_ranked_candidate(self):
         dates = pd.bdate_range("2024-01-01", periods=6)
         score = pd.DataFrame(

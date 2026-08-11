@@ -17,6 +17,7 @@ from src.data.fetch_terminal_gap_official import (
     _fetch_in_parallel,
     _read_manifest,
     _resolve_window,
+    _select_bond_codes,
     _szse_query_universe,
     run,
 )
@@ -133,6 +134,17 @@ class TerminalGapOfficialTest(unittest.TestCase):
                 "non-identical duplicates",
             ):
                 _read_manifest(path, ("NO_OFFICIAL_EVENT_MATCH",))
+
+    def test_explicit_bond_batch_is_exact_and_fail_closed(self) -> None:
+        manifest = pd.DataFrame({
+            "bond_code": ["110001", "123001"],
+            "gap_class": ["FORMAL_EXIT_BODY_CASH_REQUIRED"] * 2,
+        })
+
+        selected = _select_bond_codes(manifest, ["123001"])
+        self.assertEqual(selected["bond_code"].tolist(), ["123001"])
+        with self.assertRaisesRegex(RuntimeError, "absent"):
+            _select_bond_codes(manifest, ["128999"])
 
     def test_parallel_fetch_covers_every_chunk_and_sums_requests(self) -> None:
         calls: list[tuple[dt.date, dt.date]] = []

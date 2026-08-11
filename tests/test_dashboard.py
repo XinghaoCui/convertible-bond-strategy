@@ -60,7 +60,7 @@ class TestSectionMissingData(unittest.TestCase):
             "rp_three_error": "严格终值证据尚未覆盖2只历史持仓券",
         })
 
-        self.assertIn("三腿逆波动组合历史曲线暂不可用", section)
+        self.assertIn("三腿固定逆波动率组合历史曲线暂不可用", section)
         self.assertIn("尚未覆盖2只", section)
         self.assertNotIn("三条曲线统一", section)
 
@@ -110,7 +110,7 @@ class TestFreshnessLine(unittest.TestCase):
         self.assertIn("2026-07-03", line)
         self.assertIn("溢价率覆盖", line)
         self.assertIn("双低主策略", line)
-        self.assertIn("三腿逆波动组合", line)
+        self.assertIn("三腿固定逆波动率组合", line)
         self.assertNotIn("baseline_buffer", line)
         self.assertNotIn("rp_three", line)
 
@@ -488,6 +488,10 @@ class TestDashboardStrategyScope(unittest.TestCase):
                 keep: pd.Series([100000.0, 101000.0], index=idx),
                 retired: pd.Series([100000.0, 99000.0], index=idx),
             },
+            "actual_account_audit": {
+                keep: {"status": "OK", "warnings": []},
+                retired: {"status": "DEGRADED", "warnings": ["gap"]},
+            },
             "actual_pending": pd.DataFrame([
                 {"strategy": keep, "status": "PLANNED", "action": "BUY",
                  "bond_code": "110001", "order_id": "keep-1"},
@@ -502,7 +506,7 @@ class TestDashboardStrategyScope(unittest.TestCase):
 
         filtered = dashboard._dashboard_paper_only(paper)
         for key in ("holdings", "nav", "periods", "reconstructed_nav", "actual_accounts",
-                    "actual_holdings", "actual_nav"):
+                    "actual_holdings", "actual_nav", "actual_account_audit"):
             self.assertIn(keep, filtered[key])
             self.assertNotIn(retired, filtered[key])
         for key in ("actual_pending", "redemption_alerts"):
@@ -515,6 +519,36 @@ class TestDashboardStrategyScope(unittest.TestCase):
         self.assertNotIn(keep, html)
         self.assertNotIn("BUY", html)
         self.assertNotIn(retired, html)
+
+    def test_degraded_account_is_warned_and_not_shown_as_valid_nav(self):
+        idx = pd.to_datetime(["2026-07-31", "2026-08-04"])
+        paper = {
+            "signal_date": "2026-07-31",
+            "actual_accounts": {},
+            "actual_holdings": {
+                "rp_three": pd.DataFrame([{
+                    "bond_code": "110001", "bond_name": "测试转债",
+                    "shares": 10, "current_weight": 0.01,
+                }]),
+            },
+            "actual_nav": {},
+            "reconstructed_nav": {},
+            "periods": {},
+            "actual_account_audit": {
+                "rp_three": {
+                    "status": "DEGRADED",
+                    "warnings": ["cash residual 5590.80"],
+                },
+            },
+        }
+
+        rendered = dashboard._paper_section_html(paper)
+
+        self.assertIn("账户账本失败关闭", rendered)
+        self.assertIn("三腿固定逆波动率组合", rendered)
+        self.assertIn("5590.80", rendered)
+        self.assertIn("现金残差", rendered)
+        self.assertNotIn("可执行纸面账户（真实张数/现金/费用）", rendered)
 
 
 class TestOptimizationFreshness(unittest.TestCase):

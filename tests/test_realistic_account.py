@@ -220,6 +220,103 @@ class TestRealisticAccount(unittest.TestCase):
         self.assertEqual(result["fills"], 2)
         self.assertEqual(int(fills.iloc[1]["shares"]), 90)
         self.assertIn("@09:35:02", fills.iloc[1]["notes"])
+        self.assertTrue(
+            fills["evidence_class"].eq(ra.EVIDENCE_LIVE_PROXY).all()
+        )
+        self.assertTrue(fills["recorded_at"].astype(str).str.len().gt(0).all())
+        self.assertEqual(fills["run_id"].nunique(), 1)
+        self.assertEqual(
+            list(fills["quote_timestamp"]),
+            ["2026-07-09T09:35:01", "2026-07-09T09:35:02"],
+        )
+
+    def test_open_fill_is_historical_reconstruction_not_live_evidence(self):
+        self._write_state(cash=100_000.0, shares=0)
+        ra._write(ra.PENDING_PATH, pd.DataFrame([
+            self._order("buy", "110002", "BUY", 100, target_weight=0.1),
+        ]), ra.PENDING_COLUMNS)
+        quote = {
+            "110002": {
+                "open": 100.0, "volume": 100_000, "ticktime": "historical",
+            },
+        }
+
+        with patch.object(
+            ra, "_previous_close_map", return_value={"110002": 100.0},
+        ):
+            ra.execute_pending(quote, "OPEN", dt.date(2026, 7, 9))
+
+        fill = ra._read(ra.FILLS_PATH, ra.FILL_COLUMNS).iloc[0]
+        self.assertEqual(fill["evidence_class"], ra.EVIDENCE_RECONSTRUCTION)
+        self.assertAlmostEqual(float(fill["price"]), 100.12)
+        self.assertEqual(fill["quote_timestamp"], "2026-07-09T09:30:00")
+        self.assertTrue(fill["recorded_at"])
+        self.assertTrue(fill["run_id"].startswith("open-2026-07-09-"))
+
+    def test_legacy_fill_without_evidence_column_is_classified_on_read(self):
+        rows = pd.DataFrame([
+            {
+                "fill_id": "spot", "price_source": "ask",
+                "notes": "REALISTIC_PAPER_SPOT(ask@09:35:00)",
+            },
+            {
+                "fill_id": "open", "price_source": "open",
+                "notes": "REALISTIC_PAPER_OPEN(open@)",
+            },
+            {"fill_id": "unknown", "price_source": "last", "notes": ""},
+        ])
+        rows.to_csv(ra.FILLS_PATH, index=False)
+
+        loaded = ra._read(ra.FILLS_PATH, ra.FILL_COLUMNS).set_index("fill_id")
+
+        self.assertEqual(
+            loaded.loc["spot", "evidence_class"], ra.EVIDENCE_LIVE_PROXY,
+        )
+        self.assertEqual(
+            loaded.loc["open", "evidence_class"], ra.EVIDENCE_RECONSTRUCTION,
+        )
+        self.assertEqual(
+            loaded.loc["unknown", "evidence_class"], ra.EVIDENCE_UNCLASSIFIED,
+        )
+        self.assertTrue(loaded["recorded_at"].eq("").all())
+        self.assertTrue(loaded["quote_timestamp"].eq("").all())
+        self.assertTrue(loaded["run_id"].eq("").all())
+
+    def test_schema_migration_persists_evidence_and_actual_mark_date(self):
+        self._write_state(cash=90_000.0, shares=100)
+        legacy_fills = pd.DataFrame([
+            {
+                "fill_id": "spot", "price_source": "ask",
+                "notes": "REALISTIC_PAPER_SPOT(ask@09:35:00)",
+            },
+            {
+                "fill_id": "open", "price_source": "open",
+                "notes": "REALISTIC_PAPER_OPEN(open@)",
+            },
+        ])
+        legacy_fills.to_csv(ra.FILLS_PATH, index=False)
+        daily = ra.DATA_DIR / "daily"
+        daily.mkdir(parents=True)
+        pd.DataFrame([
+            {"date": "2026-07-08", "bond_code": "110001", "bond_price": 100.0},
+            {"date": "2026-07-09", "bond_code": "110002", "bond_price": 105.0},
+        ]).to_csv(daily / "double_low_panel.csv", index=False)
+
+        result = ra.migrate_ledger_evidence_schema("2026-07-09")
+
+        fills = pd.read_csv(ra.FILLS_PATH, dtype=str).fillna("")
+        positions = pd.read_csv(ra.POSITIONS_PATH, dtype=str).fillna("")
+        self.assertIn("evidence_class", fills.columns)
+        self.assertIn("recorded_at", fills.columns)
+        self.assertEqual(
+            list(fills["evidence_class"]),
+            [ra.EVIDENCE_LIVE_PROXY, ra.EVIDENCE_RECONSTRUCTION],
+        )
+        self.assertIn("valuation_at", positions.columns)
+        self.assertEqual(positions.iloc[0]["valuation_at"], "2026-07-08")
+        self.assertEqual(result["live_proxy_fills"], 1)
+        self.assertEqual(result["reconstruction_fills"], 1)
+        self.assertEqual(result["unresolved_valuation_rows"], [])
 
     def test_same_day_is_idempotent_and_second_day_exhausts_retry(self):
         self._write_state(cash=100_000.0, shares=0)
@@ -415,6 +512,24 @@ class TestRealisticAccount(unittest.TestCase):
         self.assertAlmostEqual(float(marked.iloc[0]["nav"]), 100_500.0)
         nav = ra._read(ra.NAV_PATH, ra.NAV_COLUMNS)
         self.assertEqual(nav.iloc[-1]["source"], "PANEL_CLOSE")
+        position = ra._read(ra.POSITIONS_PATH, ra.POSITION_COLUMNS).iloc[0]
+        self.assertEqual(position["updated_at"], "2026-07-08")
+        self.assertEqual(position["valuation_at"], "2026-07-09")
+
+    def test_stale_panel_mark_keeps_its_actual_valuation_date(self):
+        self._write_state(cash=90_000.0, shares=100)
+        daily = ra.DATA_DIR / "daily"
+        daily.mkdir(parents=True)
+        pd.DataFrame([
+            {"date": "2026-07-08", "bond_code": "110001", "bond_price": 100.0},
+            {"date": "2026-07-09", "bond_code": "110002", "bond_price": 105.0},
+        ]).to_csv(daily / "double_low_panel.csv", index=False)
+
+        marked = ra.snapshot_from_panel("2026-07-09")
+
+        self.assertEqual(marked.iloc[0]["date"], "2026-07-09")
+        position = ra._read(ra.POSITIONS_PATH, ra.POSITION_COLUMNS).iloc[0]
+        self.assertEqual(position["valuation_at"], "2026-07-08")
 
     def test_migration_day_snapshot_does_not_apply_corporate_action(self):
         self._write_state(cash=90_000.0, shares=100)

@@ -792,7 +792,12 @@ def hac_mean_test(values: pd.Series, max_lag: int = 4) -> dict:
 
 
 def benjamini_hochberg(p_values: dict[str, float | None]) -> dict[str, float | None]:
-    """Benjamini-Hochberg FDR q-values, preserving missing inputs."""
+    """BH q-values with the preregistered family size kept fixed.
+
+    Missing p-values remain missing, but they still count as tests in the
+    multiplicity denominator.  Otherwise a data-blocked candidate would make
+    the surviving candidates easier to pass merely by disappearing.
+    """
     valid = sorted(
         (
             (name, float(value))
@@ -804,9 +809,9 @@ def benjamini_hochberg(p_values: dict[str, float | None]) -> dict[str, float | N
     out: dict[str, float | None] = {name: None for name in p_values}
     if not valid:
         return out
-    m = len(valid)
+    m = len(p_values)
     running = 1.0
-    for rank in range(m, 0, -1):
+    for rank in range(len(valid), 0, -1):
         name, value = valid[rank - 1]
         running = min(running, value * m / rank)
         out[name] = round(min(running, 1.0), 8)
@@ -985,13 +990,23 @@ def new_factor_gate(
     diagnostics: dict[str, dict],
     open_only: dict[str, dict],
     *,
+    incremental: dict[str, dict] | None = None,
     segment_ic_min: float | None = None,
+    label_coverage_min: float = 95.0,
+    incremental_ic_min: float = 0.01,
 ) -> dict:
     d_early = diagnostics["years_2023_2024"]
     d_recent = diagnostics["from_2025"]
     d_full = diagnostics["from_2023"]
-    o_early = open_only["years_2023_2024"]
-    o_recent = open_only["from_2025"]
+    # ``open_only`` is retained in the API and artifacts for historical
+    # compatibility.  It is currently built from the same strict next-open
+    # labels as ``diagnostics`` and therefore must not count as an independent
+    # gate.  A future sensitivity must use genuinely different source rows.
+    del open_only
+    incremental = incremental or {}
+    i_early = incremental.get("years_2023_2024", {})
+    i_recent = incremental.get("from_2025", {})
+    i_full = incremental.get("from_2023", {})
 
     def positive(value) -> bool:
         return value is not None and float(value) > 0.0
@@ -1002,6 +1017,13 @@ def new_factor_gate(
         if segment_ic_min is None:
             return float(value) > 0.0
         return float(value) >= float(segment_ic_min)
+
+    def at_least(value, threshold: float) -> bool:
+        return (
+            value is not None
+            and np.isfinite(float(value))
+            and float(value) >= float(threshold)
+        )
 
     checks = {
         "ic_2023_2024_segment_gate": segment_pass(d_early["rank_ic_mean"]),
@@ -1020,12 +1042,27 @@ def new_factor_gate(
             d_full["coverage_pct"] is not None
             and float(d_full["coverage_pct"]) >= 70.0
         ),
-        "open_only_ic_2023_2024_positive": positive(o_early["rank_ic_mean"]),
-        "open_only_ic_2025_plus_positive": positive(o_recent["rank_ic_mean"]),
+        "label_coverage_2023_2024": at_least(
+            d_early.get("label_coverage_pct"), label_coverage_min,
+        ),
+        "label_coverage_2025_plus": at_least(
+            d_recent.get("label_coverage_pct"), label_coverage_min,
+        ),
+        "incremental_ic_2023_2024_positive": positive(
+            i_early.get("rank_ic_mean"),
+        ),
+        "incremental_ic_2025_plus_positive": positive(
+            i_recent.get("rank_ic_mean"),
+        ),
+        "incremental_ic_2023_plus_at_least_001": at_least(
+            i_full.get("rank_ic_mean"), incremental_ic_min,
+        ),
     }
     return {
         "checks": checks,
         "segment_ic_min": segment_ic_min,
+        "label_coverage_min": float(label_coverage_min),
+        "incremental_ic_min": float(incremental_ic_min),
         "passed": all(checks.values()),
         "passed_count": int(sum(checks.values())),
         "total_count": int(len(checks)),
@@ -1178,6 +1215,7 @@ def run() -> dict:
             result["ic_gate"] = new_factor_gate(
                 diagnostics,
                 open_only,
+                incremental=result["incremental_ic_vs_double_low"],
                 segment_ic_min=(
                     0.02 if name in LIQUIDITY_RETURN_FACTOR_NAMES else None
                 ),

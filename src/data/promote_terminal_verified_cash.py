@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import functools
 import hashlib
 import json
 import os
@@ -20,6 +21,9 @@ import pandas as pd
 
 from src.config import DATA_DIR
 from src.data.audit_terminal_evidence import (
+    OUTPUT_JSON as TERMINAL_MANIFEST_JSON_PATH,
+    _identity_set_sha256,
+    _load_official_identity,
     _pdf_extract_paths,
     _review_queue_source_integrity,
 )
@@ -39,20 +43,31 @@ from src.data.corporate_actions import (
     VERIFIED_CASH_BASIS,
     VERIFIED_CASH_EVENT_PATH,
     VERIFIED_CASH_EVENT_PREFIX,
+    VERIFIED_CASH_EVENT_STAGES,
     VERIFIED_CASH_EVIDENCE_LEVEL,
     VERIFIED_CASH_MANIFEST_PATH,
+    VERIFIED_CASH_MATCH_METHOD,
     VERIFIED_CASH_SCHEMA_VERSION,
+    is_official_verified_cash_pdf_url,
     load_history,
 )
 from src.data.extract_corporate_action_pdf import (
+    PARSER_VERSION,
+    PDF_CACHE_DIR,
     PDF_EXTRACT_COLUMNS,
-    SUPPORTED_PARSER_VERSIONS,
+    pdf_cache_path,
 )
 from src.data.fetch_corporate_action_history import (
     EVENT_COLUMNS,
     EVENT_HISTORY_PATH,
     HISTORY_COVERAGE_PATH,
     RAW_HISTORY_PATH,
+)
+from src.data.file_lock import exclusive_artifact_lock
+from src.data.terminal_cash_date_resolutions import (
+    RESOLUTION_MANIFEST_PATH,
+    RESOLUTION_PATH,
+    load_resolutions,
 )
 
 TERMINAL_MANIFEST_PATH = (
@@ -94,10 +109,9 @@ def _format_number(value: float) -> str:
 
 
 def _effective_date(row: pd.Series) -> pd.Timestamp | None:
-    for column in ("payment_date", "delist_date"):
-        value = pd.to_datetime(row.get(column, ""), errors="coerce")
-        if pd.notna(value):
-            return pd.Timestamp(value).normalize()
+    payment = pd.to_datetime(row.get("payment_date", ""), errors="coerce")
+    if pd.notna(payment):
+        return pd.Timestamp(payment).normalize()
     return None
 
 
@@ -108,8 +122,12 @@ def _candidate_errors(row: pd.Series) -> list[str]:
     reviewed_fingerprint = _text(
         row.get("reviewed_candidate_fingerprint")
     ).lower()
-    amount = pd.to_numeric(
+    gross_amount = pd.to_numeric(
         pd.Series([row.get("formal_cash_per_bond_gross")]),
+        errors="coerce",
+    ).iloc[0]
+    personal_net_amount = pd.to_numeric(
+        pd.Series([row.get("formal_cash_per_bond_personal_net")]),
         errors="coerce",
     ).iloc[0]
     announced = pd.to_datetime(
@@ -125,14 +143,14 @@ def _candidate_errors(row: pd.Series) -> list[str]:
         errors.append("INVALID_BOND_CODE")
     if _text(row.get("event_type")) not in FORMAL_EXIT_TYPES:
         errors.append("INVALID_EVENT_TYPE")
-    if _text(row.get("event_stage")) not in {"IMPLEMENTATION", "RESULT"}:
+    if _text(row.get("event_stage")) not in VERIFIED_CASH_EVENT_STAGES:
         errors.append("INVALID_EVENT_STAGE")
     if _text(row.get("candidate_kind")) not in _FORMAL_KINDS:
         errors.append("INVALID_CANDIDATE_KIND")
     if _text(row.get("cash_basis")) != "PDF_BODY_GROSS":
         errors.append("INVALID_SOURCE_CASH_BASIS")
-    if _text(row.get("parser_version")) not in SUPPORTED_PARSER_VERSIONS:
-        errors.append("UNSUPPORTED_PARSER_VERSION")
+    if _text(row.get("parser_version")) != PARSER_VERSION:
+        errors.append("STALE_PARSER_VERSION")
     if _text(row.get("parse_status")) != "PARSED_NEEDS_REVIEW":
         errors.append("INVALID_PARSE_STATUS")
     if _text(row.get("review_status")) != "VERIFIED":
@@ -143,7 +161,7 @@ def _candidate_errors(row: pd.Series) -> list[str]:
         errors.append("MISSING_REVIEW_NOTES")
     if not _SHA256_RE.fullmatch(_text(row.get("pdf_sha256")).lower()):
         errors.append("INVALID_PDF_HASH")
-    if not _text(row.get("pdf_url")).lower().startswith(("http://", "https://")):
+    if not is_official_verified_cash_pdf_url(row.get("pdf_url")):
         errors.append("INVALID_PDF_URL")
     if not (
         _SHA256_RE.fullmatch(stored_fingerprint)
@@ -152,15 +170,27 @@ def _candidate_errors(row: pd.Series) -> list[str]:
     ):
         errors.append("CANDIDATE_FINGERPRINT_MISMATCH")
     if not (
-        pd.notna(amount)
-        and np.isfinite(amount)
-        and 80 <= float(amount) <= 200
+        pd.notna(gross_amount)
+        and np.isfinite(gross_amount)
+        and 80 <= float(gross_amount) <= 200
     ):
         errors.append("INVALID_GROSS_AMOUNT")
+    if not (
+        pd.notna(personal_net_amount)
+        and np.isfinite(personal_net_amount)
+        and 80 <= float(personal_net_amount) <= 200
+    ):
+        errors.append("MISSING_OR_INVALID_PERSONAL_NET_AMOUNT")
+    elif (
+        pd.notna(gross_amount)
+        and np.isfinite(gross_amount)
+        and float(personal_net_amount) > float(gross_amount) + 1e-9
+    ):
+        errors.append("PERSONAL_NET_EXCEEDS_GROSS")
     if pd.isna(announced):
         errors.append("INVALID_ANNOUNCEMENT_DATE")
     if effective is None:
-        errors.append("MISSING_EFFECTIVE_DATE")
+        errors.append("MISSING_PAYMENT_DATE")
     return errors
 
 
@@ -170,24 +200,21 @@ def _base_metadata(
 ) -> tuple[str, str]:
     if history.empty:
         return "", ""
-    code = _normalise_code(candidate.get("bond_code"))
-    matches = history[
-        history["bond_code"].astype(str).str.zfill(6).eq(code)
-    ].copy()
-    exact = matches[
-        matches["announcement_id"].astype(str).eq(
+    exact = history[
+        history["announcement_id"].astype(str).eq(
             _text(candidate.get("announcement_id"))
         )
+        & history["bond_code"].astype(str).str.zfill(6).eq(
+            _normalise_code(candidate.get("bond_code"))
+        )
     ]
-    source = exact.iloc[0] if not exact.empty else (
-        matches.iloc[-1] if not matches.empty else None
-    )
+    source = exact.iloc[0] if len(exact) == 1 else None
     if source is None:
         return "", ""
     return _text(source.get("bond_name")), _text(source.get("source_stock_code"))
 
 
-def build_verified_cash_events(
+def _build_verified_cash_events(
     review_queue: pd.DataFrame,
     consistency_audit: pd.DataFrame,
     history: pd.DataFrame | None = None,
@@ -213,6 +240,12 @@ def build_verified_cash_events(
     ].copy()
     if verified.empty:
         return pd.DataFrame(columns=EVENT_COLUMNS)
+    for field in ("announcement_id", "pdf_sha256"):
+        cross_bond = verified.groupby(field, dropna=False)["bond_code"].nunique()
+        if (cross_bond > 1).any():
+            raise ValueError(
+                f"verified terminal evidence reuses {field} across bonds"
+            )
 
     audit = consistency_audit.reindex(columns=AUDIT_COLUMNS).fillna("").copy()
     audit["bond_code"] = audit["bond_code"].map(_normalise_code)
@@ -254,7 +287,7 @@ def build_verified_cash_events(
             )
         ranked = group.copy()
         ranked["_stage_rank"] = ranked["event_stage"].map(
-            {"IMPLEMENTATION": 0, "RESULT": 1}
+            {"IMPLEMENTATION": 0, "REMINDER": 1, "RESULT": 2}
         ).fillna(9)
         ranked["_announced"] = pd.to_datetime(
             ranked["announcement_date"], errors="coerce"
@@ -268,12 +301,12 @@ def build_verified_cash_events(
         if effective is None:
             raise AssertionError("validated candidate lost effective date")
         announced = pd.Timestamp(chosen["_announced"]).normalize()
-        if announced > effective:
+        if announced >= effective:
             raise ValueError(
                 f"verified terminal bond {bond_code} has "
                 "NONCAUSAL_EFFECTIVE_DATE"
             )
-        amount = float(chosen["formal_cash_per_bond_gross"])
+        amount = float(chosen["formal_cash_per_bond_personal_net"])
         bond_name, stock_code = _base_metadata(history_rows, chosen)
         row = {column: "" for column in EVENT_COLUMNS}
         row.update({
@@ -298,7 +331,7 @@ def build_verified_cash_events(
             "announcement_title": _text(chosen["announcement_title"]),
             "announcement_url": _text(chosen["pdf_url"]),
             "match_state": "MATCHED",
-            "match_method": "HUMAN_VERIFIED_PDF_FINGERPRINT",
+            "match_method": VERIFIED_CASH_MATCH_METHOD,
             "evidence_level": VERIFIED_CASH_EVIDENCE_LEVEL,
             "status": "ACTIVE",
             "fetched_at": timestamp,
@@ -306,7 +339,12 @@ def build_verified_cash_events(
         output.append(row)
 
     events = pd.DataFrame(output, columns=EVENT_COLUMNS)
-    if events["event_id"].duplicated().any() or events["bond_code"].duplicated().any():
+    if (
+        events["event_id"].duplicated().any()
+        or events["bond_code"].duplicated().any()
+        or events["announcement_id"].duplicated().any()
+        or events["source_pdf_sha256"].duplicated().any()
+    ):
         raise ValueError("promoted terminal cash rows have duplicate identities")
     return events.sort_values("bond_code").reset_index(drop=True)
 
@@ -344,6 +382,94 @@ def _source(path: Path) -> dict[str, str]:
     return {"path": str(Path(path).resolve()), "sha256": _sha256(Path(path))}
 
 
+def _load_terminal_audit_contract(
+    manifest_path: Path,
+    manifest_json_path: Path,
+) -> tuple[pd.DataFrame, dict[str, object]]:
+    manifest_path = Path(manifest_path)
+    manifest_json_path = Path(manifest_json_path)
+    if not manifest_path.exists() or not manifest_json_path.exists():
+        raise FileNotFoundError(
+            "terminal evidence CSV/JSON pair is incomplete; rerun terminal audit"
+        )
+    try:
+        payload = json.loads(manifest_json_path.read_text(encoding="utf-8"))
+    except (OSError, TypeError, ValueError) as exc:
+        raise ValueError("terminal evidence audit JSON is invalid") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("terminal evidence audit JSON must be an object")
+    csv_hash = _sha256(manifest_path)
+    if _text(payload.get("manifest_csv_sha256")).lower() != csv_hash:
+        raise ValueError("terminal evidence CSV hash does not match audit JSON")
+    recorded_path = _text(payload.get("manifest_csv"))
+    if not recorded_path or Path(recorded_path).resolve() != manifest_path.resolve():
+        raise ValueError("terminal evidence audit JSON points to another CSV")
+    manifest = pd.read_csv(
+        manifest_path, dtype=str, keep_default_na=False
+    )
+    missing = set(MANIFEST_REQUIRED_COLUMNS) - set(manifest.columns)
+    if missing:
+        raise ValueError(
+            f"terminal evidence manifest missing columns: {sorted(missing)}"
+        )
+    expected_semantic = _text(payload.get("manifest_semantic_sha256")).lower()
+    if not _SHA256_RE.fullmatch(expected_semantic):
+        raise ValueError("terminal evidence semantic hash is invalid")
+    if payload.get("official_universe_binding_status") != "BOUND":
+        raise ValueError("terminal evidence audit is not bound to official identity")
+    if int(payload.get("coverage_blocker_count", -1)) != 0:
+        raise ValueError("terminal evidence audit has official-universe blockers")
+    cutoff = pd.to_datetime(payload.get("market_cutoff"), errors="coerce")
+    if pd.isna(cutoff):
+        raise ValueError("terminal evidence audit has invalid market cutoff")
+    inputs = payload.get("inputs")
+    official = (
+        inputs.get("official_listing_identity")
+        if isinstance(inputs, dict)
+        else None
+    )
+    if not isinstance(official, dict):
+        raise ValueError("terminal evidence audit has no official identity contract")
+    identity_path = Path(_text(official.get("path")))
+    identity_manifest_path = Path(_text(official.get("manifest_path")))
+    identity, identity_source = _load_official_identity(
+        identity_path,
+        identity_manifest_path,
+        through=pd.Timestamp(cutoff).normalize(),
+    )
+    expected_count = int(payload.get("official_identity_count", -1))
+    if expected_count != len(identity) or expected_count != int(
+        official.get("row_count", -1)
+    ):
+        raise ValueError("terminal evidence official identity count mismatch")
+    identity_hash = _identity_set_sha256(set(identity["bond_code"].astype(str)))
+    if identity_hash != _text(payload.get("official_identity_set_sha256")).lower():
+        raise ValueError("terminal evidence official identity set mismatch")
+    if identity_hash != _text(official.get("identity_set_sha256")).lower():
+        raise ValueError("terminal evidence input identity set mismatch")
+    if identity_source["sha256"] != _text(official.get("sha256")).lower():
+        raise ValueError("terminal evidence official identity CSV changed")
+    return manifest, payload
+
+
+def _official_pdf_sources(
+    events: pd.DataFrame,
+    pdf_cache_dir: Path,
+) -> list[dict[str, str]]:
+    sources: list[dict[str, str]] = []
+    digests = sorted(set(events["source_pdf_sha256"].astype(str).str.lower()))
+    for digest in digests:
+        if not _SHA256_RE.fullmatch(digest):
+            raise RuntimeError("promoted cash event has an invalid PDF hash")
+        path = pdf_cache_path(digest, Path(pdf_cache_dir))
+        if not path.is_file() or _sha256(path) != digest:
+            raise RuntimeError(
+                f"verified official PDF cache is missing or corrupt: {digest}"
+            )
+        sources.append(_source(path))
+    return sources
+
+
 def _read_pdf_sources(paths: list[Path]) -> pd.DataFrame:
     pieces = [
         pd.read_csv(path, dtype=str, keep_default_na=False)
@@ -355,16 +481,33 @@ def _read_pdf_sources(paths: list[Path]) -> pd.DataFrame:
     return _deduplicate_pdf_sources(combined)
 
 
+def _with_promotion_lock(function):
+    @functools.wraps(function)
+    def wrapped(*args, **kwargs):
+        output_path = Path(
+            kwargs.get("output_path", VERIFIED_CASH_EVENT_PATH)
+        )
+        with exclusive_artifact_lock(output_path):
+            return function(*args, **kwargs)
+
+    return wrapped
+
+
+@_with_promotion_lock
 def run(
     *,
     review_queue_path: Path = REVIEW_QUEUE_PATH,
     terminal_manifest_path: Path = TERMINAL_MANIFEST_PATH,
+    terminal_manifest_json_path: Path = TERMINAL_MANIFEST_JSON_PATH,
     history_path: Path = EVENT_HISTORY_PATH,
     history_coverage_path: Path = HISTORY_COVERAGE_PATH,
     raw_history_path: Path = RAW_HISTORY_PATH,
     pdf_extract_paths: list[Path] | None = None,
     output_path: Path = VERIFIED_CASH_EVENT_PATH,
     output_manifest_path: Path = VERIFIED_CASH_MANIFEST_PATH,
+    resolution_path: Path = RESOLUTION_PATH,
+    resolution_manifest_path: Path = RESOLUTION_MANIFEST_PATH,
+    pdf_cache_dir: Path = PDF_CACHE_DIR,
     generated_at: str | None = None,
 ) -> dict[str, object]:
     paths = [Path(path) for path in (pdf_extract_paths or _pdf_extract_paths())]
@@ -373,14 +516,10 @@ def run(
     queue = pd.read_csv(
         review_queue_path, dtype=str, keep_default_na=False
     ).reindex(columns=QUEUE_COLUMNS).fillna("")
-    manifest = pd.read_csv(
-        terminal_manifest_path, dtype=str, keep_default_na=False
+    manifest, terminal_audit = _load_terminal_audit_contract(
+        terminal_manifest_path,
+        terminal_manifest_json_path,
     )
-    missing_manifest = set(MANIFEST_REQUIRED_COLUMNS) - set(manifest.columns)
-    if missing_manifest:
-        raise ValueError(
-            f"terminal evidence manifest missing columns: {sorted(missing_manifest)}"
-        )
     pdf_extracts = _read_pdf_sources(paths)
     source_integrity = _review_queue_source_integrity(
         manifest,
@@ -398,14 +537,20 @@ def run(
         raw_path=raw_history_path,
         include_verified_cash=False,
     )
-    consistency = audit_pdf_consistency(queue)
+    resolutions = load_resolutions(
+        resolution_path,
+        resolution_manifest_path,
+        required=False,
+    )
+    consistency = audit_pdf_consistency(queue, resolutions)
     timestamp = generated_at or dt.datetime.now().isoformat(timespec="seconds")
-    events = build_verified_cash_events(
+    events = _build_verified_cash_events(
         queue,
         consistency,
         history,
         generated_at=timestamp,
     )
+    official_pdf_files = _official_pdf_sources(events, Path(pdf_cache_dir))
     output_path = Path(output_path)
     output_manifest_path = Path(output_manifest_path)
     _atomic_csv(events, output_path)
@@ -422,7 +567,12 @@ def run(
             "raw_corporate_action_history": _source(raw_history_path),
             "review_queue": _source(review_queue_path),
             "terminal_manifest": _source(terminal_manifest_path),
+            "terminal_manifest_json": _source(terminal_manifest_json_path),
+            "official_listing_identity": terminal_audit["inputs"][
+                "official_listing_identity"
+            ],
             "pdf_extract_files": [_source(path) for path in paths],
+            "official_pdf_files": official_pdf_files,
         },
         "review_queue_source_integrity": source_integrity,
         "boundary": (
@@ -431,6 +581,13 @@ def run(
             "putback rows remain non-executable."
         ),
     }
+    if not resolutions.empty:
+        payload["inputs"].update({
+            "terminal_cash_date_resolutions": _source(resolution_path),
+            "terminal_cash_date_resolution_manifest": _source(
+                resolution_manifest_path
+            ),
+        })
     _atomic_json(payload, output_manifest_path)
     print(f"[terminal-cash-promotion] wrote {output_path}")
     print(f"[terminal-cash-promotion] wrote {output_manifest_path}")
@@ -444,6 +601,11 @@ def main() -> int:
     parser.add_argument(
         "--terminal-manifest", type=Path, default=TERMINAL_MANIFEST_PATH
     )
+    parser.add_argument(
+        "--terminal-manifest-json",
+        type=Path,
+        default=TERMINAL_MANIFEST_JSON_PATH,
+    )
     parser.add_argument("--history", type=Path, default=EVENT_HISTORY_PATH)
     parser.add_argument(
         "--history-coverage", type=Path, default=HISTORY_COVERAGE_PATH
@@ -453,15 +615,30 @@ def main() -> int:
     parser.add_argument(
         "--output-manifest", type=Path, default=VERIFIED_CASH_MANIFEST_PATH
     )
+    parser.add_argument("--resolutions", type=Path, default=RESOLUTION_PATH)
+    parser.add_argument(
+        "--resolution-manifest",
+        type=Path,
+        default=RESOLUTION_MANIFEST_PATH,
+    )
+    parser.add_argument(
+        "--pdf-cache-dir",
+        type=Path,
+        default=PDF_CACHE_DIR,
+    )
     args = parser.parse_args()
     run(
         review_queue_path=args.review_queue,
         terminal_manifest_path=args.terminal_manifest,
+        terminal_manifest_json_path=args.terminal_manifest_json,
         history_path=args.history,
         history_coverage_path=args.history_coverage,
         raw_history_path=args.raw_history,
         output_path=args.output,
         output_manifest_path=args.output_manifest,
+        resolution_path=args.resolutions,
+        resolution_manifest_path=args.resolution_manifest,
+        pdf_cache_dir=args.pdf_cache_dir,
     )
     return 0
 

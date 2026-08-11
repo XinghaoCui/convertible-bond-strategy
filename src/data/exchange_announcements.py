@@ -19,7 +19,7 @@ SZSE_QUERY_URL = "https://www.szse.cn/api/disc/announcement/annList"
 SZSE_ATTACHMENT_BASE = "https://disc.static.szse.cn/download"
 
 SSE_QUERY_VERSION = "sse_kzz_v1"
-SZSE_QUERY_VERSION = "szse_listed_cb_v3"
+SZSE_QUERY_VERSION = "szse_listed_cb_v4"
 SSE_PAGE_SIZE = 100
 SZSE_PAGE_SIZE = 50
 MAX_DATE_SPAN_DAYS = 89
@@ -180,6 +180,57 @@ def _as_list(value: object) -> list[object]:
     return [value]
 
 
+def _required_page_total(
+    container: Mapping[str, object], field: str, exchange: str,
+) -> int:
+    """Return a declared page total without accepting inferred or coerced values."""
+    if field not in container:
+        raise RuntimeError(f"{exchange} announcement response is missing {field}")
+    total = container[field]
+    if isinstance(total, bool) or not isinstance(total, int) or total < 0:
+        raise RuntimeError(f"{exchange} announcement response has an invalid {field}")
+    return total
+
+
+def _raise_on_business_error(
+    payload: Mapping[str, object], exchange: str,
+) -> None:
+    """Reject explicit API-level failures before trusting empty result sets."""
+    success_values = {1, "1", "true", "success", "ok"}
+    status_values = {0, 1, 200, "0", "1", "200", "true", "success", "ok"}
+
+    def is_accepted(value: object, accepted: set[object]) -> bool:
+        if isinstance(value, bool):
+            return value is True
+        normalised = value.strip().lower() if isinstance(value, str) else value
+        return normalised in accepted
+
+    if "success" in payload:
+        value = payload["success"]
+        if not is_accepted(value, success_values):
+            raise RuntimeError(
+                f"{exchange} announcement API reported a business error"
+            )
+
+    for field in ("status", "code", "errorCode", "error_code", "errCode"):
+        if field not in payload:
+            continue
+        value = payload[field]
+        if not is_accepted(value, status_values):
+            raise RuntimeError(
+                f"{exchange} announcement API reported a business error in {field}"
+            )
+
+
+def _szse_source_identity(row: Mapping[str, object]) -> str:
+    """Keep every attachment while retaining the parent announcement id."""
+    announcement_id = str(row.get("annId") or row.get("id") or "").strip()
+    attachment_path = str(row.get("attachPath") or "").strip()
+    if announcement_id and attachment_path:
+        return f"{announcement_id}:{attachment_path}"
+    return announcement_id or attachment_path
+
+
 def _dedupe_raw(records: list[dict[str, object]]) -> pd.DataFrame:
     if not records:
         return pd.DataFrame(columns=RAW_COLUMNS)
@@ -190,7 +241,22 @@ def _dedupe_raw(records: list[dict[str, object]]) -> pd.DataFrame:
         + frame["公告标题"].astype(str) + "|" + frame["公告链接"].astype(str)
     )
     frame["_identity"] = identity.where(identity.ne(""), fallback)
-    return frame.drop_duplicates(["source", "代码", "_identity"], keep="last").drop(
+    identity_columns = ["source", "代码", "_identity"]
+    content_columns = [
+        "简称",
+        "公告标题",
+        "公告时间",
+        "公告链接",
+        "source_announcement_id",
+    ]
+    conflicts = frame.groupby(identity_columns, dropna=False)[
+        content_columns
+    ].nunique(dropna=False)
+    if conflicts.gt(1).any(axis=None):
+        raise RuntimeError(
+            "official announcement identity has conflicting content"
+        )
+    return frame.drop_duplicates(identity_columns, keep="first").drop(
         columns="_identity"
     )
 
@@ -206,6 +272,7 @@ def fetch_sse_announcements(start_date: dt.date, end_date: dt.date,
     for chunk_start, chunk_end in _date_chunks(start_date, end_date):
         page = 1
         seen_page_ids: set[str] = set()
+        expected_total: int | None = None
         while True:
             params: dict[str, object] = {
                 "isPagination": "true",
@@ -221,6 +288,7 @@ def fetch_sse_announcements(start_date: dt.date, end_date: dt.date,
             }
             payload = request_json("GET", SSE_QUERY_URL, params)
             request_count += 1
+            _raise_on_business_error(payload, "SSE")
             page_help = payload.get("pageHelp", {})
             if not isinstance(page_help, Mapping):
                 raise RuntimeError("上交所公告接口缺少 pageHelp")
@@ -229,10 +297,11 @@ def fetch_sse_announcements(start_date: dt.date, end_date: dt.date,
                 rows = page_help.get("data")
             if not isinstance(rows, list):
                 raise RuntimeError("上交所公告接口缺少结果列表")
-            try:
-                total = int(page_help.get("total", len(rows)))
-            except (TypeError, ValueError) as exc:
-                raise RuntimeError("上交所公告接口总条数字段无效") from exc
+            total = _required_page_total(page_help, "total", "SSE")
+            if expected_total is None:
+                expected_total = total
+            elif total != expected_total:
+                raise RuntimeError("SSE announcement page total changed during pagination")
             if total > 0 and not rows:
                 raise RuntimeError("上交所公告分页在总条数非零时返回空页")
 
@@ -254,12 +323,12 @@ def fetch_sse_announcements(start_date: dt.date, end_date: dt.date,
                     "source": "SSE",
                     "source_announcement_id": source_id,
                 })
-            if page > 1 and current_ids and current_ids.issubset(seen_page_ids):
-                raise RuntimeError("上交所公告分页重复，无法证明已完整取数")
+            if len(current_ids) != len(rows) or current_ids.intersection(seen_page_ids):
+                raise RuntimeError("SSE announcement pagination contains duplicate records")
             seen_page_ids.update(current_ids)
             if page * SSE_PAGE_SIZE >= total:
-                if len(seen_page_ids) < total:
-                    raise RuntimeError("上交所公告实取条数少于接口总条数")
+                if len(seen_page_ids) != total:
+                    raise RuntimeError("SSE announcement count does not match declared total")
                 break
             page += 1
             if page > 500:
@@ -301,6 +370,7 @@ def fetch_szse_announcements(start_date: dt.date, end_date: dt.date,
             for search_term in SZSE_SEARCH_TERMS:
                 page = 1
                 seen_page_ids: set[str] = set()
+                expected_total: int | None = None
                 while True:
                     body: dict[str, object] = {
                         "seDate": [chunk_start.isoformat(), chunk_end.isoformat()],
@@ -312,13 +382,15 @@ def fetch_szse_announcements(start_date: dt.date, end_date: dt.date,
                     }
                     payload = request_json("POST", SZSE_QUERY_URL, body)
                     request_count += 1
+                    _raise_on_business_error(payload, "SZSE")
                     rows = payload.get("data")
                     if not isinstance(rows, list):
                         raise RuntimeError("深交所公告接口缺少 data 结果列表")
-                    try:
-                        total = int(payload.get("announceCount", len(rows)))
-                    except (TypeError, ValueError) as exc:
-                        raise RuntimeError("深交所公告接口总条数字段无效") from exc
+                    total = _required_page_total(payload, "announceCount", "SZSE")
+                    if expected_total is None:
+                        expected_total = total
+                    elif total != expected_total:
+                        raise RuntimeError("SZSE announcement page total changed during pagination")
                     if total > 0 and not rows:
                         raise RuntimeError("深交所公告分页在总条数非零时返回空页")
 
@@ -326,9 +398,14 @@ def fetch_szse_announcements(start_date: dt.date, end_date: dt.date,
                     for row in rows:
                         if not isinstance(row, Mapping):
                             raise RuntimeError("深交所公告结果包含非对象记录")
-                        source_id = str(row.get("annId") or row.get("id") or "").strip()
+                        source_id = _szse_source_identity(row)
                         attach_path = row.get("attachPath", "")
-                        current_ids.add(source_id or str(attach_path))
+                        current_ids.add(
+                            source_id
+                            or json.dumps(
+                                dict(row), ensure_ascii=False, sort_keys=True
+                            )
+                        )
                         codes = _as_list(row.get("secCode")) or [""]
                         names = _as_list(row.get("secName"))
                         for index, code in enumerate(codes):
@@ -344,12 +421,12 @@ def fetch_szse_announcements(start_date: dt.date, end_date: dt.date,
                                 "source": "SZSE",
                                 "source_announcement_id": source_id,
                             })
-                    if page > 1 and current_ids and current_ids.issubset(seen_page_ids):
-                        raise RuntimeError("深交所公告分页重复，无法证明已完整取数")
+                    if len(current_ids) != len(rows) or current_ids.intersection(seen_page_ids):
+                        raise RuntimeError("SZSE announcement pagination contains duplicate records")
                     seen_page_ids.update(current_ids)
                     if page * SZSE_PAGE_SIZE >= total:
-                        if len(seen_page_ids) < total:
-                            raise RuntimeError("深交所公告实取条数少于接口总条数")
+                        if len(seen_page_ids) != total:
+                            raise RuntimeError("SZSE announcement count does not match declared total")
                         break
                     page += 1
                     if page > 500:

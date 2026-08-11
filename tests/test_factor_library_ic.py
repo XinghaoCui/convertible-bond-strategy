@@ -126,6 +126,7 @@ class FactorLibraryICTest(unittest.TestCase):
             "rank_ic_mean": 0.03,
             "q1_minus_q5_weekly_pct": 0.1,
             "coverage_pct": 90.0,
+            "label_coverage_pct": 99.0,
         }
         diagnostics = {
             "years_2023_2024": good.copy(),
@@ -136,15 +137,28 @@ class FactorLibraryICTest(unittest.TestCase):
             "years_2023_2024": good.copy(),
             "from_2025": good.copy(),
         }
-        self.assertTrue(new_factor_gate(diagnostics, open_only)["passed"])
+        incremental = {
+            key: {"rank_ic_mean": 0.02}
+            for key in ("years_2023_2024", "from_2023", "from_2025")
+        }
+        self.assertTrue(
+            new_factor_gate(
+                diagnostics, open_only, incremental=incremental,
+            )["passed"],
+        )
         diagnostics["from_2025"]["rank_ic_mean"] = -0.01
-        self.assertFalse(new_factor_gate(diagnostics, open_only)["passed"])
+        self.assertFalse(
+            new_factor_gate(
+                diagnostics, open_only, incremental=incremental,
+            )["passed"],
+        )
 
     def test_second_batch_gate_enforces_segment_ic_floor(self):
         good = {
             "rank_ic_mean": 0.03,
             "q1_minus_q5_weekly_pct": 0.1,
             "coverage_pct": 90.0,
+            "label_coverage_pct": 99.0,
         }
         diagnostics = {
             "years_2023_2024": good.copy(),
@@ -160,6 +174,12 @@ class FactorLibraryICTest(unittest.TestCase):
             new_factor_gate(
                 diagnostics,
                 open_only,
+                incremental={
+                    key: {"rank_ic_mean": 0.02}
+                    for key in (
+                        "years_2023_2024", "from_2023", "from_2025",
+                    )
+                },
                 segment_ic_min=0.02,
             )["passed"],
         )
@@ -176,6 +196,50 @@ class FactorLibraryICTest(unittest.TestCase):
         self.assertLessEqual(q["a"], q["c"])
         self.assertLessEqual(q["c"], q["b"])
         self.assertTrue(all(0 <= value <= 1 for value in q.values() if value is not None))
+
+    def test_benjamini_hochberg_keeps_frozen_family_denominator(self):
+        q = benjamini_hochberg({
+            "a": 0.04,
+            "b": None,
+            "c": None,
+            "d": None,
+            "e": None,
+        })
+        self.assertEqual(q["a"], 0.20)
+
+    def test_gate_rejects_missing_labels_and_no_incremental_information(self):
+        good = {
+            "rank_ic_mean": 0.03,
+            "q1_minus_q5_weekly_pct": 0.1,
+            "coverage_pct": 90.0,
+            "label_coverage_pct": 99.0,
+        }
+        diagnostics = {
+            "years_2023_2024": good.copy(),
+            "from_2025": good.copy(),
+            "from_2023": good.copy(),
+        }
+        open_only = {
+            "years_2023_2024": good.copy(),
+            "from_2025": good.copy(),
+        }
+        incremental = {
+            key: {"rank_ic_mean": 0.02}
+            for key in ("years_2023_2024", "from_2023", "from_2025")
+        }
+        diagnostics["from_2025"]["label_coverage_pct"] = 94.99
+        self.assertFalse(
+            new_factor_gate(
+                diagnostics, open_only, incremental=incremental,
+            )["passed"],
+        )
+        diagnostics["from_2025"]["label_coverage_pct"] = 99.0
+        incremental["from_2023"]["rank_ic_mean"] = None
+        self.assertFalse(
+            new_factor_gate(
+                diagnostics, open_only, incremental=incremental,
+            )["passed"],
+        )
 
     def test_statistical_support_is_a_one_way_veto(self):
         result = {

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,11 +9,15 @@ from unittest import mock
 
 import pandas as pd
 
+from src.data import corporate_actions
 from src.data.audit_terminal_evidence import (
     ACCOUNT_DEPENDENT_GAP,
     STAGED_RECOVERY_GAP,
-    VERIFIED_CASH_BASIS,
     VERIFIED_CASH_EVIDENCE_LEVEL,
+    _file_sha256,
+    _identity_set_sha256,
+    _load_official_identity,
+    _publish_terminal_outputs,
     _read_pdf_extracts,
     _read_review_events,
     build_terminal_manifest,
@@ -28,7 +34,10 @@ from src.data.build_terminal_staged_recovery import (
     SOURCE_COLUMNS as STAGED_SOURCE_COLUMNS,
     build_staged_recovery,
 )
-from src.data.corporate_actions import VERIFIED_CASH_EVENT_PREFIX
+from src.data.corporate_actions import (
+    VERIFIED_CASH_EVENT_PREFIX,
+    VERIFIED_CASH_MATCH_METHOD,
+)
 from src.data.build_terminal_review_queue import (
     QUEUE_COLUMNS,
     candidate_fingerprint,
@@ -38,6 +47,11 @@ from src.data.extract_corporate_action_pdf import (
     PDF_EXTRACT_COLUMNS,
 )
 from src.data.fetch_corporate_action_history import EVENT_COLUMNS
+from src.data.file_lock import exclusive_artifact_lock
+from src.data.terminal_cash_date_resolutions import (
+    RESOLUTION_COLUMNS,
+    SPECS,
+)
 
 
 def _daily() -> pd.DataFrame:
@@ -48,6 +62,65 @@ def _daily() -> pd.DataFrame:
     for day in dates:
         rows.append({"date": day, "bond_code": "110002", "close": 100.0})
     return pd.DataFrame(rows)
+
+
+def _official_identity(*codes: str) -> pd.DataFrame:
+    rows = []
+    for index, code in enumerate(codes, start=1):
+        rows.append({
+            "exchange": "SSE" if code.startswith("11") else "SZSE",
+            "bond_code": code,
+            "announcement_id": f"official-{index}",
+            "parsed_list_date": "2023-01-03",
+            "pdf_sha256": f"{index:x}" * 64,
+            "verification_state": "VERIFIED_LISTING_IDENTITY",
+        })
+    return pd.DataFrame(rows)
+
+
+def _research_panel(*codes: str) -> pd.DataFrame:
+    return pd.DataFrame([
+        {"date": "2024-01-03", "bond_code": code, "double_low": 120.0}
+        for code in codes
+    ])
+
+
+def _write_identity_pair(
+    directory: Path,
+    identity: pd.DataFrame,
+    *,
+    complete_through: str = "2024-01-31",
+    parser_version: str = "official_cb_listing_identity_v2",
+) -> tuple[Path, Path]:
+    csv_path = directory / "official_identity.csv"
+    json_path = directory / "official_identity.json"
+    identity.to_csv(csv_path, index=False)
+    csv_hash = hashlib.sha256(csv_path.read_bytes()).hexdigest()
+    manifest = {
+        "status": "PASSED",
+        "source_family": "SSE_SZSE_OFFICIAL",
+        "parser_version": parser_version,
+        "exclusive_run_lock": True,
+        "strict_pagination_and_count_checks": True,
+        "complete_through": complete_through,
+        "failed_window_count": 0,
+        "malformed_announcement_count": 0,
+        "parse_failure_count": 0,
+        "listing_date_conflict_count": 0,
+        "missing_official_codes": [],
+        "official_codes_missing_target": [],
+        "unresolved_duplicate_identity_codes": [],
+        "unresolved_listing_date_resolution_codes": [],
+        "verified_row_count": len(identity),
+        "target_identity_count": len(identity),
+        "official_identity_count": len(identity),
+        "identity_set_sha256": _identity_set_sha256(
+            set(identity["bond_code"].astype(str))
+        ),
+        "csv_sha256": csv_hash,
+    }
+    json_path.write_text(json.dumps(manifest), encoding="utf-8")
+    return csv_path, json_path
 
 
 def _event(**overrides) -> pd.DataFrame:
@@ -78,9 +151,10 @@ def _verified_queue(**overrides) -> pd.DataFrame:
         "candidate_kind": "FORMAL_REDEMPTION",
         "announcement_date": "2024-01-05",
         "pdf_sha256": "a" * 64,
-        "pdf_url": "https://example.test/official.pdf",
+        "pdf_url": "https://static.sse.com.cn/official.pdf",
         "payment_date": "2024-01-20",
         "formal_cash_per_bond_gross": "108.0",
+        "formal_cash_per_bond_personal_net": "107.8",
         "cash_basis": "PDF_BODY_GROSS",
         "parser_version": PARSER_VERSION,
         "parse_status": "PARSED_NEEDS_REVIEW",
@@ -171,13 +245,14 @@ def _verified_event(
     values = {
         "action": "CASH_SETTLE",
         "effective_date": "2024-01-20",
-        "cash_per_bond": "108.0",
-        "cash_basis": VERIFIED_CASH_BASIS,
+        "cash_per_bond": "107.8",
+        "cash_basis": corporate_actions.VERIFIED_CASH_BASIS,
+        "match_method": VERIFIED_CASH_MATCH_METHOD,
         "source_pdf_sha256": "a" * 64,
         "review_fingerprint": row["reviewed_candidate_fingerprint"],
         "reviewer": "reviewer-a",
         "reviewed_at": "2026-07-31T12:00:00",
-        "announcement_url": "https://example.test/official.pdf",
+        "announcement_url": "https://static.sse.com.cn/official.pdf",
         "evidence_level": VERIFIED_CASH_EVIDENCE_LEVEL,
     }
     values.update(overrides)
@@ -316,6 +391,106 @@ class TerminalEvidenceAuditTest(unittest.TestCase):
         self.assertEqual(summary["all_stale_price_candidate_count"], 2)
         self.assertEqual(summary["pre_research_terminal_excluded_count"], 1)
         self.assertEqual(summary["stale_price_candidate_count"], 1)
+
+    def test_official_bond_missing_whole_daily_file_is_a_blocking_row(self) -> None:
+        manifest, summary = build_terminal_manifest(
+            _daily(),
+            pd.DataFrame(columns=EVENT_COLUMNS),
+            stale_sessions=10,
+            official_identity=_official_identity("110001", "110002", "110003"),
+            research_panel=_research_panel("110001", "110002"),
+        )
+
+        missing = manifest.set_index("bond_code").loc["110003"]
+        self.assertEqual(missing["gap_class"], "LOCAL_DAILY_HISTORY_MISSING")
+        self.assertEqual(missing["market_end_state"], "DATA_COVERAGE_UNRESOLVED")
+        self.assertFalse(missing["executable_cash_evidence"])
+        self.assertEqual(summary["official_identity_count"], 3)
+        self.assertEqual(summary["terminal_bond_count"], 1)
+        self.assertEqual(summary["manifest_row_count"], 2)
+        self.assertEqual(summary["coverage_blocker_count"], 1)
+        self.assertEqual(
+            summary["coverage_gap_counts"]["LOCAL_DAILY_HISTORY_MISSING"],
+            1,
+        )
+        self.assertEqual(summary["gate_status"], "BLOCKED_TERMINAL_DATA")
+
+    def test_official_bond_missing_whole_double_low_history_is_blocked(self) -> None:
+        manifest, summary = build_terminal_manifest(
+            _daily(),
+            pd.DataFrame(columns=EVENT_COLUMNS),
+            stale_sessions=10,
+            official_identity=_official_identity("110001", "110002"),
+            research_panel=_research_panel("110002"),
+        )
+
+        row = manifest.set_index("bond_code").loc["110001"]
+        self.assertEqual(row["gap_class"], "DOUBLE_LOW_HISTORY_MISSING")
+        self.assertEqual(row["double_low_row_count"], 0)
+        self.assertEqual(summary["terminal_bond_count"], 0)
+        self.assertEqual(summary["coverage_blocker_count"], 1)
+        self.assertEqual(summary["gate_status"], "BLOCKED_TERMINAL_DATA")
+
+    def test_local_bond_absent_from_official_identity_fails_closed(self) -> None:
+        manifest, summary = build_terminal_manifest(
+            _daily(),
+            pd.DataFrame(columns=EVENT_COLUMNS),
+            stale_sessions=10,
+            official_identity=_official_identity("110001"),
+            research_panel=_research_panel("110001", "110002"),
+        )
+
+        row = manifest.set_index("bond_code").loc["110002"]
+        self.assertEqual(
+            row["gap_class"],
+            "OFFICIAL_IDENTITY_MISSING_FOR_LOCAL_HISTORY",
+        )
+        self.assertFalse(row["official_identity_present"])
+        self.assertEqual(summary["coverage_blocker_count"], 1)
+        self.assertEqual(summary["gate_status"], "BLOCKED_TERMINAL_DATA")
+
+    def test_non_cb_daily_contamination_without_finite_score_is_not_identity_gap(
+        self,
+    ) -> None:
+        panel = _research_panel("110001", "110002")
+        panel = pd.concat(
+            [
+                panel,
+                pd.DataFrame([{
+                    "date": "2024-01-03",
+                    "bond_code": "115003",
+                    "double_low": float("nan"),
+                }]),
+            ],
+            ignore_index=True,
+        )
+        daily = pd.concat(
+            [
+                _daily(),
+                pd.DataFrame([{
+                    "date": "2024-01-03",
+                    "bond_code": "115003",
+                    "close": 100.0,
+                }]),
+            ],
+            ignore_index=True,
+        )
+
+        manifest, summary = build_terminal_manifest(
+            daily,
+            pd.DataFrame(columns=EVENT_COLUMNS),
+            stale_sessions=10,
+            official_identity=_official_identity("110001", "110002"),
+            research_panel=panel,
+        )
+
+        self.assertNotIn("115003", set(manifest["bond_code"]))
+        row = {
+            item["bond_code"]: item
+            for item in summary["official_universe_coverage"]
+        }["115003"]
+        self.assertEqual(row["coverage_status"], "LOCAL_NON_RESEARCH_INSTRUMENT")
+        self.assertEqual(summary["coverage_blocker_count"], 0)
 
     def test_bond_outside_research_universe_is_counted_but_excluded(self) -> None:
         manifest, summary = build_terminal_manifest(
@@ -515,7 +690,163 @@ class TerminalEvidenceAuditTest(unittest.TestCase):
             row["gap_class"],
             "EXECUTABLE_CASH_EVIDENCE_PRESENT",
         )
+        self.assertEqual(summary["gate_status"], "BLOCKED_TERMINAL_DATA")
+
+    def test_bound_complete_denominator_can_be_ready(self) -> None:
+        queue = _verified_queue()
+        confirmed = _verified_event(queue)
+        manifest, summary = build_terminal_manifest(
+            _daily(),
+            confirmed,
+            _pdf_from_queue(queue),
+            review_queue=queue,
+            stale_sessions=10,
+            official_identity=_official_identity("110001", "110002"),
+            research_panel=_research_panel("110001", "110002"),
+        )
+
+        self.assertEqual(manifest["bond_code"].tolist(), ["110001"])
+        self.assertEqual(summary["official_universe_binding_status"], "BOUND")
+        self.assertEqual(summary["coverage_blocker_count"], 0)
         self.assertEqual(summary["gate_status"], "READY")
+
+    def test_gross_amount_cannot_substitute_for_personal_net_cash(self) -> None:
+        queue = _verified_queue()
+        gross_event = _verified_event(queue, cash_per_bond="108.0")
+        manifest, summary = build_terminal_manifest(
+            _daily(),
+            gross_event,
+            _pdf_from_queue(queue),
+            review_queue=queue,
+            stale_sessions=10,
+            official_identity=_official_identity("110001", "110002"),
+            research_panel=_research_panel("110001", "110002"),
+        )
+
+        self.assertFalse(manifest.iloc[0]["executable_cash_evidence"])
+        self.assertEqual(summary["gate_status"], "BLOCKED_TERMINAL_DATA")
+
+    def test_same_day_announcement_and_payment_is_noncausal(self) -> None:
+        queue = _verified_queue(announcement_date="2024-01-20")
+        event = _verified_event(queue, known_at="2024-01-20")
+        manifest, summary = build_terminal_manifest(
+            _daily(),
+            event,
+            _pdf_from_queue(queue),
+            review_queue=queue,
+            stale_sessions=10,
+            official_identity=_official_identity("110001", "110002"),
+            research_panel=_research_panel("110001", "110002"),
+        )
+
+        self.assertFalse(manifest.iloc[0]["executable_cash_evidence"])
+        self.assertEqual(summary["gate_status"], "BLOCKED_TERMINAL_DATA")
+
+    def test_hash_bound_date_resolution_reaches_the_terminal_gate(self) -> None:
+        spec = SPECS[0]
+        accepted = _verified_queue(
+            event_id=spec.accepted_event_id,
+            announcement_id="accepted-a",
+            bond_code=spec.bond_code,
+            gap_class="IDENTITY_REVIEW_REQUIRED",
+            candidate_kind="IDENTITY_FORMAL_REDEMPTION",
+            event_type="OFFICIAL_REDEEM",
+            announcement_date="2020-11-26",
+            payment_date=spec.accepted_observed_value,
+            formal_cash_per_bond_gross="100.022",
+            formal_cash_per_bond_personal_net="100.022",
+            pdf_url=spec.accepted_pdf_url,
+            pdf_sha256=spec.accepted_pdf_sha256,
+        )
+        conflicting = _verified_queue(
+            event_id=spec.conflicting_event_id,
+            announcement_id="conflicting-a",
+            bond_code=spec.bond_code,
+            gap_class="IDENTITY_REVIEW_REQUIRED",
+            candidate_kind="IDENTITY_FORMAL_REDEMPTION",
+            event_type="OFFICIAL_REDEEM",
+            event_stage="RESULT",
+            announcement_date="2020-11-28",
+            payment_date=spec.conflicting_observed_value,
+            delist_date=spec.conflicting_observed_value,
+            formal_cash_per_bond_gross="100.022",
+            formal_cash_per_bond_personal_net="100.022",
+            pdf_url=spec.conflicting_pdf_url,
+            pdf_sha256=spec.conflicting_pdf_sha256,
+        )
+        queue = pd.concat([accepted, conflicting], ignore_index=True)
+        pdf_extracts = pd.concat(
+            [_pdf_from_queue(accepted), _pdf_from_queue(conflicting)],
+            ignore_index=True,
+        )
+        cash_event = _verified_event(
+            accepted,
+            event_id=VERIFIED_CASH_EVENT_PREFIX + spec.accepted_event_id,
+            announcement_id="accepted-a",
+            bond_code=spec.bond_code,
+            event_type="OFFICIAL_REDEEM",
+            event_stage="IMPLEMENTATION",
+            known_at="2020-11-26",
+            effective_date=spec.resolved_value,
+            cash_per_bond="100.022",
+            source_pdf_sha256=spec.accepted_pdf_sha256,
+            announcement_url=spec.accepted_pdf_url,
+        )
+        review_event = _event(
+            event_id="identity-review-source",
+            announcement_id="identity-review-source",
+            bond_code=spec.bond_code,
+            event_type="OFFICIAL_REDEEM",
+            event_stage="RESULT",
+            known_at="2020-11-28",
+            match_state="AMBIGUOUS",
+            status="REVIEW_ONLY",
+        )
+        events = pd.concat([review_event, cash_event], ignore_index=True)
+        resolution = {column: "" for column in RESOLUTION_COLUMNS}
+        resolution.update({
+            "resolution_id": spec.resolution_id,
+            "bond_code": spec.bond_code,
+            "resolution_field": "payment_date",
+            "resolved_value": spec.resolved_value,
+            "accepted_event_id": spec.accepted_event_id,
+            "accepted_pdf_url": spec.accepted_pdf_url,
+            "accepted_pdf_sha256": spec.accepted_pdf_sha256,
+            "accepted_observed_value": spec.accepted_observed_value,
+            "accepted_text_sha256": spec.accepted_text_sha256,
+            "conflicting_event_id": spec.conflicting_event_id,
+            "conflicting_pdf_url": spec.conflicting_pdf_url,
+            "conflicting_pdf_sha256": spec.conflicting_pdf_sha256,
+            "conflicting_observed_value": spec.conflicting_observed_value,
+            "conflicting_text_sha256": spec.conflicting_text_sha256,
+            "resolution_reason": spec.resolution_reason,
+            "parser_version": "terminal_cash_date_resolution_v1",
+            "verification_state": "VERIFIED_TERMINAL_PAYMENT_DATE_RESOLUTION",
+        })
+        daily = _daily().replace({"110001": spec.bond_code})
+
+        blocked, _ = build_terminal_manifest(
+            daily,
+            events,
+            pdf_extracts,
+            review_queue=queue,
+            stale_sessions=10,
+        )
+        self.assertFalse(blocked.iloc[0]["executable_cash_evidence"])
+
+        resolved, _ = build_terminal_manifest(
+            daily,
+            events,
+            pdf_extracts,
+            review_queue=queue,
+            resolutions=pd.DataFrame([resolution], columns=RESOLUTION_COLUMNS),
+            stale_sessions=10,
+        )
+        self.assertTrue(resolved.iloc[0]["executable_cash_evidence"])
+        self.assertEqual(
+            resolved.iloc[0]["gap_class"],
+            "EXECUTABLE_CASH_EVIDENCE_PRESENT",
+        )
 
     def test_promoted_cash_does_not_change_queue_candidate_identity(self) -> None:
         queue = _verified_queue(
@@ -549,23 +880,30 @@ class TerminalEvidenceAuditTest(unittest.TestCase):
         base = {
             "action": "CASH_SETTLE",
             "effective_date": "2024-01-20",
-            "cash_per_bond": "108.0",
-            "cash_basis": VERIFIED_CASH_BASIS,
+            "cash_per_bond": "107.8",
+            "cash_basis": corporate_actions.VERIFIED_CASH_BASIS,
+            "match_method": VERIFIED_CASH_MATCH_METHOD,
             "source_pdf_sha256": "a" * 64,
             "review_fingerprint": queue.iloc[0][
                 "reviewed_candidate_fingerprint"
             ],
             "reviewer": "reviewer-a",
             "reviewed_at": "2026-07-31T12:00:00",
-            "announcement_url": "https://example.test/official.pdf",
+            "announcement_url": "https://static.sse.com.cn/official.pdf",
             "evidence_level": VERIFIED_CASH_EVIDENCE_LEVEL,
         }
         variants = {
             "unverified evidence": {"evidence_level": "TITLE_MATCHED"},
             "missing cash basis": {"cash_basis": ""},
+            "wrong effective date method": {
+                "match_method": "HUMAN_VERIFIED_PDF_FINGERPRINT_DELIST_DATE"
+            },
             "zero cash": {"cash_per_bond": "0"},
             "missing PDF hash": {"source_pdf_sha256": ""},
             "missing review fingerprint": {"review_fingerprint": ""},
+            "untrusted PDF host": {
+                "announcement_url": "https://example.test/official.pdf"
+            },
             "late knowledge": {
                 "known_at": "2024-01-21",
                 "effective_date": "2024-01-20",
@@ -596,13 +934,14 @@ class TerminalEvidenceAuditTest(unittest.TestCase):
         event = _event(
             action="CASH_SETTLE",
             effective_date="2024-01-20",
-            cash_per_bond="108.0",
-            cash_basis=VERIFIED_CASH_BASIS,
+            cash_per_bond="107.8",
+            cash_basis=corporate_actions.VERIFIED_CASH_BASIS,
+            match_method=VERIFIED_CASH_MATCH_METHOD,
             source_pdf_sha256="a" * 64,
             review_fingerprint="b" * 64,
             reviewer="reviewer-a",
             reviewed_at="2026-07-31T12:00:00",
-            announcement_url="https://example.test/official.pdf",
+            announcement_url="https://static.sse.com.cn/official.pdf",
             evidence_level=VERIFIED_CASH_EVIDENCE_LEVEL,
         )
 
@@ -618,7 +957,7 @@ class TerminalEvidenceAuditTest(unittest.TestCase):
     def test_tampered_verified_queue_fields_stay_blocked(self) -> None:
         queue = _verified_queue()
         event = _verified_event(queue)
-        queue.loc[0, "formal_cash_per_bond_gross"] = "150.0"
+        queue.loc[0, "formal_cash_per_bond_personal_net"] = "150.0"
 
         manifest, summary = build_terminal_manifest(
             _daily(),
@@ -634,6 +973,7 @@ class TerminalEvidenceAuditTest(unittest.TestCase):
     def test_consistency_block_prevents_executable_cash(self) -> None:
         queue = _verified_queue(
             formal_cash_per_bond_gross="1.22",
+            formal_cash_per_bond_personal_net="1.22",
         )
         event = _verified_event(
             queue,
@@ -849,6 +1189,114 @@ class TerminalEvidenceAuditTest(unittest.TestCase):
             manifest.iloc[0]["gap_class"],
             "IDENTITY_REVIEW_REQUIRED",
         )
+
+
+    def test_official_identity_pair_is_hash_bound_and_complete_through_cutoff(
+        self,
+    ) -> None:
+        identity = _official_identity("110001", "110002")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            csv_path, json_path = _write_identity_pair(root, identity)
+            loaded, audit = _load_official_identity(
+                csv_path,
+                json_path,
+                through="2024-01-26",
+            )
+            self.assertEqual(len(loaded), 2)
+            self.assertEqual(audit["source_status"], "PASSED")
+            self.assertEqual(
+                audit["identity_set_sha256"],
+                _identity_set_sha256({"110001", "110002"}),
+            )
+
+            csv_path.write_text("tampered", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "CSV hash mismatch"):
+                _load_official_identity(
+                    csv_path,
+                    json_path,
+                    through="2024-01-26",
+                )
+
+    def test_official_identity_manifest_cannot_lag_market_cutoff(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            csv_path, json_path = _write_identity_pair(
+                Path(temporary),
+                _official_identity("110001"),
+                complete_through="2024-01-25",
+            )
+            with self.assertRaisesRegex(ValueError, "market cutoff"):
+                _load_official_identity(
+                    csv_path,
+                    json_path,
+                    through="2024-01-26",
+                )
+
+    def test_official_identity_rejects_old_and_unknown_parser_versions(self) -> None:
+        for parser_version in (
+            "official_cb_listing_identity_v1",
+            "official_cb_listing_identity_v999",
+        ):
+            with self.subTest(parser_version=parser_version):
+                with tempfile.TemporaryDirectory() as temporary:
+                    csv_path, json_path = _write_identity_pair(
+                        Path(temporary),
+                        _official_identity("110001"),
+                        parser_version=parser_version,
+                    )
+                    with self.assertRaisesRegex(ValueError, "accepted v2"):
+                        _load_official_identity(
+                            csv_path,
+                            json_path,
+                            through="2024-01-26",
+                        )
+
+    def test_output_pair_uses_one_exclusive_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output_csv = root / "manifest.csv"
+            output_json = root / "manifest.json"
+            with exclusive_artifact_lock(output_csv):
+                with self.assertRaisesRegex(RuntimeError, "already being updated"):
+                    _publish_terminal_outputs(
+                        pd.DataFrame([{"bond_code": "110001"}]),
+                        {"gate_status": "BLOCKED_TERMINAL_DATA"},
+                        output_csv,
+                        output_json,
+                    )
+            self.assertFalse(output_csv.exists())
+            self.assertFalse(output_json.exists())
+
+    def test_output_pair_uses_unique_temporary_files_and_fingerprints_csv(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output_csv = root / "manifest.csv"
+            output_json = root / "manifest.json"
+            legacy_tmp = output_csv.with_suffix(".csv.tmp")
+            legacy_tmp.write_text("do not touch", encoding="utf-8")
+            payload = _publish_terminal_outputs(
+                pd.DataFrame([{"bond_code": "110001", "gap_class": "BLOCKED"}]),
+                {"gate_status": "BLOCKED_TERMINAL_DATA"},
+                output_csv,
+                output_json,
+            )
+
+            self.assertEqual(legacy_tmp.read_text(encoding="utf-8"), "do not touch")
+            self.assertTrue(output_csv.is_file())
+            self.assertTrue(output_json.is_file())
+            self.assertEqual(payload["manifest_csv_sha256"], _file_sha256(output_csv))
+            self.assertEqual(
+                json.loads(output_json.read_text(encoding="utf-8"))[
+                    "manifest_csv_sha256"
+                ],
+                _file_sha256(output_csv),
+            )
+            self.assertEqual(
+                list(root.glob(f".{output_csv.name}.*.tmp")),
+                [],
+            )
 
 
 if __name__ == "__main__":

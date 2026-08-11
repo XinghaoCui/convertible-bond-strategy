@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import datetime as dt
+import functools
 import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
@@ -29,6 +30,7 @@ from src.data.fetch_redemption_announcements import (
     _normalise_code,
     _normalise_market_official,
 )
+from src.data.file_lock import exclusive_artifact_lock
 
 
 REDEMPTION_DIR = DATA_DIR / "redemption"
@@ -237,6 +239,28 @@ def _read_manifest(path: Path, gap_classes: Sequence[str]) -> pd.DataFrame:
             )
         selected = selected.drop_duplicates()
     return selected.reset_index(drop=True)
+
+
+def _select_bond_codes(
+    manifest: pd.DataFrame,
+    bond_codes: Sequence[str] | None,
+) -> pd.DataFrame:
+    if bond_codes is None:
+        return manifest.copy()
+    requested = tuple(dict.fromkeys(_normalise_code(value) for value in bond_codes))
+    if not requested or any(not value for value in requested):
+        raise ValueError("bond_codes must contain at least one valid six-digit code")
+    available = set(manifest["bond_code"].astype(str))
+    missing = sorted(set(requested) - available)
+    if missing:
+        raise RuntimeError(
+            f"requested bonds are absent from the selected terminal gaps: {missing}"
+        )
+    return (
+        manifest[manifest["bond_code"].isin(requested)]
+        .sort_values("bond_code", kind="stable")
+        .reset_index(drop=True)
+    )
 
 
 def _market_from_stock_code(stock_code: str) -> str:
@@ -679,6 +703,7 @@ def _checkpoint_fingerprint(
     output_json: Path,
     source_target_counts: Mapping[str, int],
     source_issuer_counts: Mapping[str, int],
+    target_bond_codes: Sequence[str],
 ) -> dict[str, object]:
     return {
         "integrity_version": INTEGRITY_VERSION,
@@ -691,6 +716,7 @@ def _checkpoint_fingerprint(
         "target_universe_sha256": target_universe_sha256,
         "selected_gap_classes": list(gap_classes),
         "target_bond_count": int(target_count),
+        "target_bond_codes": list(target_bond_codes),
         "coverage_start": start_date.isoformat(),
         "coverage_end": end_date.isoformat(),
         "required_sources": list(REQUIRED_SOURCES),
@@ -967,6 +993,22 @@ def _validate_checkpoint(
     return frame
 
 
+def _with_review_lock(function):
+    @functools.wraps(function)
+    def wrapped(*args, **kwargs):
+        output_csv = Path(
+            kwargs.get(
+                "output_csv",
+                args[2] if len(args) >= 3 else OUTPUT_CSV,
+            )
+        )
+        with exclusive_artifact_lock(output_csv):
+            return function(*args, **kwargs)
+
+    return wrapped
+
+
+@_with_review_lock
 def run(
     manifest_path: Path = MANIFEST_PATH,
     universe_path: Path = UNIVERSE_PATH,
@@ -974,6 +1016,7 @@ def run(
     output_json: Path = OUTPUT_JSON,
     *,
     gap_classes: Sequence[str] = DEFAULT_GAP_CLASSES,
+    bond_codes: Sequence[str] | None = None,
     start_date: dt.date | str | None = None,
     end_date: dt.date | str | None = None,
     source_fetchers: Mapping[str, SourceFetcher] | None = None,
@@ -987,7 +1030,10 @@ def run(
     output_json = Path(output_json)
     selected_classes = tuple(dict.fromkeys(_text(item) for item in gap_classes))
 
-    manifest = _read_manifest(manifest_path, selected_classes)
+    manifest = _select_bond_codes(
+        _read_manifest(manifest_path, selected_classes),
+        bond_codes,
+    )
     targets = _target_universe(manifest, universe_path)
     coverage_start, coverage_end = _resolve_window(targets, start_date, end_date)
     manifest_sha256 = _file_sha256(manifest_path)
@@ -1020,6 +1066,7 @@ def run(
             )
             for source in REQUIRED_SOURCES
         },
+        target_bond_codes=sorted(targets["bond_code"].astype(str).tolist()),
     )
 
     if output_csv.resolve() == output_json.resolve():
@@ -1159,6 +1206,7 @@ def main() -> int:
     parser.add_argument("--output-csv", type=Path, default=OUTPUT_CSV)
     parser.add_argument("--output-json", type=Path, default=OUTPUT_JSON)
     parser.add_argument("--gap-class", action="append", dest="gap_classes")
+    parser.add_argument("--bond-code", action="append", dest="bond_codes")
     parser.add_argument("--start-date")
     parser.add_argument("--end-date")
     parser.add_argument("--force", action="store_true")
@@ -1170,6 +1218,7 @@ def main() -> int:
         output_csv=args.output_csv,
         output_json=args.output_json,
         gap_classes=args.gap_classes or DEFAULT_GAP_CLASSES,
+        bond_codes=args.bond_codes,
         start_date=args.start_date,
         end_date=args.end_date,
         force=args.force,

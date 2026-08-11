@@ -26,13 +26,23 @@ import plotly.graph_objects as go
 import plotly.io as pio
 
 from src.config import DATA_DIR, REPORTS_DIR, ensure_dirs
+from src.backtest.formal_contract import (
+    FORMAL_ACCOUNT_CAPITAL_CNY,
+    FORMAL_BUFFER_MULT,
+    FORMAL_N_HOLD,
+    formal_backtest_kwargs,
+    load_account_dependent_recovery as load_formal_account_recovery,
+    load_complete_corporate_actions as load_formal_corporate_actions,
+    load_verified_last_trade_dates as load_formal_last_trade_dates,
+    strategy_backtest_error,
+)
 
 _PLACEHOLDER = '<div class="placeholder">暂无数据：{reason}</div>'
 _PAPER_STRATEGIES = ("baseline_buffer", "rp_three", "dl_dv_blend")
-_TERMINAL_ACCOUNT_CAPITAL_CNY = 100_000.0
+_TERMINAL_ACCOUNT_CAPITAL_CNY = FORMAL_ACCOUNT_CAPITAL_CNY
 _STRATEGY_LABELS = {
     "baseline_buffer": "双低主策略",
-    "rp_three": "三腿逆波动组合",
+    "rp_three": "三腿固定逆波动率组合",
     "dl_dv_blend": "双低深度价值组合",
 }
 _STRATEGY_COLORS = {
@@ -42,6 +52,12 @@ _STRATEGY_COLORS = {
 }
 _ANNOUNCEMENT_SOURCE_LABELS = {"SSE": "上交所", "SZSE": "深交所", "CNINFO": "巨潮"}
 _ACTION_LABELS = {"BUY": "买入", "SELL": "卖出", "HOLD": "持有"}
+_ACCOUNT_STATUS_LABELS = {
+    "OK": "正常",
+    "INSUFFICIENT_HISTORY": "历史不足",
+    "DEGRADED": "账本降级",
+    "BLOCKED_LEDGER": "账本阻断",
+}
 _ORDER_KIND_LABELS = {
     "": "常规调仓",
     "REBALANCE": "常规调仓",
@@ -73,54 +89,44 @@ def _code_label(value, labels: dict[str, str]) -> str:
     return labels.get(text, "其他")
 
 
+def _account_warning_cn(value: object) -> str:
+    text = str(value or "")
+    prefix = "applied corporate actions lack accounting-date/share/cash evidence:"
+    if text.startswith(prefix):
+        return "已入账公司行为缺少会计日期、张数或现金证据：" + text[len(prefix):].strip()
+    if "cash residual" in text:
+        return (
+            text.replace("cash residual", "现金残差")
+            .replace(
+                "; corporate action or ledger gap needs evidence",
+                "；需要补充公司行为或账本缺口证据",
+            )
+        )
+    return text
+
+
 # ---------------------------------------------------------------------------
 # 采集层：三类数据分而治之
 # ---------------------------------------------------------------------------
 
 def _load_complete_corporate_actions(index: pd.DatetimeIndex) -> pd.DataFrame:
     """主曲线只接受覆盖完整的公司行为历史；缺口由 collect_backtest 降级占位。"""
-    from src.data.corporate_actions import load_history
-
-    return load_history(
-        require_complete=True,
-        start=pd.Timestamp(index.min()),
-        through=pd.Timestamp(index.max()),
-    )
+    return load_formal_corporate_actions(index)
 
 
 def _load_verified_last_trade_dates() -> dict[str, pd.Timestamp]:
     """只接受官方核验过的最后交易日；快照缺失时拒绝生成正式主曲线。"""
-    from src.data.corporate_actions import load_verified_last_trade_dates
-
-    return load_verified_last_trade_dates(
-        DATA_DIR / "redemption" / "redemption_guard_latest.csv"
-    )
+    return load_formal_last_trade_dates(DATA_DIR)
 
 
 def _load_account_dependent_recovery() -> pd.DataFrame:
     """Load hashed cash-tier evidence; account claims are checked in the engine."""
-    from src.data.corporate_actions import load_account_dependent_recovery
-
-    return load_account_dependent_recovery()
+    return load_formal_account_recovery()
 
 
 def _strategy_backtest_error(exc: Exception) -> str:
     """Turn a strict terminal-data failure into a short dashboard disclosure."""
-    message = str(exc)
-    marker = "拒绝输出历史净值："
-    if marker in message:
-        reasons = [item.strip() for item in message.split(marker, 1)[1].split(",")]
-        codes = sorted({item.split(":", 1)[0] for item in reasons if item})
-        sample = "、".join(codes[:6])
-        suffix = "等" if len(codes) > 6 else ""
-        return (
-            f"严格终值证据尚未覆盖{len(codes)}只历史持仓券"
-            f"（{sample}{suffix}），为避免制造退出价格，历史曲线暂不展示"
-        )
-    compact = " ".join(message.split())
-    if len(compact) > 180:
-        compact = compact[:177] + "..."
-    return f"回测生成失败：{compact or type(exc).__name__}"
+    return strategy_backtest_error(exc)
 
 
 def collect_backtest() -> dict | None:
@@ -147,16 +153,19 @@ def collect_backtest() -> dict | None:
         account_recovery = _load_account_dependent_recovery()
         last_trade_dates = _load_verified_last_trade_dates()
         target_builder = topn_target_builder(
-            raw, eligible, n=20, buffer_mult=2.0, coverage_floor=0,
+            raw, eligible, n=FORMAL_N_HOLD,
+            buffer_mult=FORMAL_BUFFER_MULT, coverage_floor=0,
         )
-        result = run_cb_backtest(raw, open_w, close_w, n_hold=20, freq="W",
-                                 cost_bps=10.0, eligible_wide=eligible, buffer_mult=2.0,
-                                 target_weight_builder=target_builder, freeze_targets=True,
-                                 corporate_actions=corporate_actions,
-                                 account_dependent_recovery=account_recovery,
-                                 terminal_account_capital_cny=_TERMINAL_ACCOUNT_CAPITAL_CNY,
-                                 last_trade_date=last_trade_dates,
-                                 terminal_evidence_mode="strict")
+        result = run_cb_backtest(
+            raw, open_w, close_w,
+            **formal_backtest_kwargs(
+                eligible_wide=eligible,
+                target_weight_builder=target_builder,
+                corporate_actions=corporate_actions,
+                account_dependent_recovery=account_recovery,
+                last_trade_date=last_trade_dates,
+            ),
+        )
         bench = load_cbond_index()
         metrics = compute_metrics(result.nav, result.turnover, bench)
     except Exception as exc:  # noqa: BLE001 - 回测区块失败降级为占位，不拖垮整页
@@ -229,17 +238,19 @@ def _collect_rp_three(score, open_w, close_w,
             legs, eligible, coeffs=list(RP_THREE_DEFAULT_COEFFS),
             n_hold=20, buffer_mult=2.0,
         )
-        result = run_cb_backtest(raw, open_w, close_w, n_hold=20, freq="W",
-                                 cost_bps=10.0, eligible_wide=eligible,
-                                 target_weight_builder=builder, freeze_targets=True,
-                                 corporate_actions=corporate_actions,
-                                 account_dependent_recovery=account_recovery,
-                                 terminal_account_capital_cny=_TERMINAL_ACCOUNT_CAPITAL_CNY,
-                                 last_trade_date=last_trade_dates,
-                                 terminal_evidence_mode="strict")
+        result = run_cb_backtest(
+            raw, open_w, close_w,
+            **formal_backtest_kwargs(
+                eligible_wide=eligible,
+                target_weight_builder=builder,
+                corporate_actions=corporate_actions,
+                account_dependent_recovery=account_recovery,
+                last_trade_date=last_trade_dates,
+            ),
+        )
         return {"nav": result.nav, "metrics": compute_metrics(result.nav, result.turnover)}
     except Exception as exc:  # noqa: BLE001 - 组合候选失败不应拖垮整个仪表盘
-        print(f"[dashboard] 三腿逆波动组合生成失败，独立曲线降级：{exc!r}")
+        print(f"[dashboard] 三腿固定逆波动率组合生成失败，独立曲线降级：{exc!r}")
         return {"error": _strategy_backtest_error(exc)}
 
 
@@ -264,13 +275,14 @@ def _collect_dl_dv_blend(score, open_w, close_w,
             raw, deep_value, eligible, dl_weight=0.5, n_hold=20, buffer_mult=2.0,
         )
         result = run_cb_backtest(
-            raw, open_w, close_w, n_hold=20, freq="W", cost_bps=10.0,
-            eligible_wide=eligible, target_weight_builder=builder,
-            freeze_targets=True, corporate_actions=corporate_actions,
-            account_dependent_recovery=account_recovery,
-            terminal_account_capital_cny=_TERMINAL_ACCOUNT_CAPITAL_CNY,
-            last_trade_date=last_trade_dates,
-            terminal_evidence_mode="strict",
+            raw, open_w, close_w,
+            **formal_backtest_kwargs(
+                eligible_wide=eligible,
+                target_weight_builder=builder,
+                corporate_actions=corporate_actions,
+                account_dependent_recovery=account_recovery,
+                last_trade_date=last_trade_dates,
+            ),
         )
         return {"nav": result.nav, "metrics": compute_metrics(result.nav, result.turnover)}
     except Exception as exc:  # noqa: BLE001 - 防御组合失败不应拖垮主策略展示
@@ -288,7 +300,7 @@ def _collect_stoploss_comparison(raw, open_w, close_w, eligible_wide,
         from src.backtest.metrics import compute_metrics
         from src.backtest.portfolio import topn_target_builder
         from src.backtest.realistic import execution_wides
-        from src.backtest.run_stoploss import BASE, STOP_LEVELS, STOPLOSS_RULES
+        from src.backtest.run_stoploss import STOP_LEVELS, STOPLOSS_RULES
         from src.backtest.runner import run_cb_backtest
 
         _, limit_up, limit_down = execution_wides(open_w, close_w)
@@ -300,20 +312,21 @@ def _collect_stoploss_comparison(raw, open_w, close_w, eligible_wide,
         variants = []
         for key, label, stop_pct in specs:
             target_builder = topn_target_builder(
-                raw, eligible_wide, n=BASE["n_hold"],
-                buffer_mult=BASE["buffer_mult"], coverage_floor=0,
+                raw, eligible_wide, n=FORMAL_N_HOLD,
+                buffer_mult=FORMAL_BUFFER_MULT, coverage_floor=0,
             )
-            result = run_cb_backtest(
-                raw, open_w, close_w, eligible_wide=eligible_wide,
-                stop_loss_pct=stop_pct, rules=STOPLOSS_RULES,
-                limit_up_wide=limit_up, limit_down_wide=limit_down,
-                target_weight_builder=target_builder, freeze_targets=True,
+            common = formal_backtest_kwargs(
+                eligible_wide=eligible_wide,
+                target_weight_builder=target_builder,
                 corporate_actions=corporate_actions,
                 account_dependent_recovery=account_recovery,
-                terminal_account_capital_cny=_TERMINAL_ACCOUNT_CAPITAL_CNY,
                 last_trade_date=last_trade_dates,
-                terminal_evidence_mode="strict",
-                **BASE,
+            )
+            result = run_cb_backtest(
+                raw, open_w, close_w,
+                stop_loss_pct=stop_pct, rules=STOPLOSS_RULES,
+                limit_up_wide=limit_up, limit_down_wide=limit_down,
+                **common,
             )
             events = result.risk_log
             variants.append({
@@ -427,6 +440,7 @@ def collect_paper() -> dict:
     out: dict = {"signal_date": signal_date, "holdings": {}, "periods": {},
                  "reconstructed_nav": {},
                  "actual_accounts": {}, "actual_holdings": {}, "actual_nav": {},
+                 "actual_account_audit": {},
                  "actual_pending": pd.DataFrame(), "redemption_alerts": pd.DataFrame()}
     try:
         from src.paper_trading import pnl
@@ -447,10 +461,6 @@ def collect_paper() -> dict:
                     held = held.sort_values("target_weight", ascending=False)
                     keep = [c for c in ["bond_code", "bond_name", "target_weight"] if c in held.columns]
                     out["holdings"][strat] = held[keep]
-        if pnl is not None:
-            periods = pnl.holding_period_pnl(strat)
-            if periods:
-                out["periods"][strat] = periods
     if pnl is not None:
         try:
             out["reconstructed_nav"] = pnl.executable_nav_history(_PAPER_STRATEGIES)
@@ -463,6 +473,35 @@ def collect_paper() -> dict:
         out["actual_accounts"] = actual.get("accounts", {})
         out["actual_holdings"] = actual.get("holdings", {})
         out["actual_nav"] = actual.get("nav", {})
+        from src.paper_trading.weekly_account_nav import load_weekly_account_nav
+
+        for strategy in _PAPER_STRATEGIES:
+            try:
+                weekly = load_weekly_account_nav(strategy)
+                audit = {
+                    "status": weekly.status,
+                    "warnings": list(weekly.warnings),
+                    "pending_summary": dict(weekly.pending_summary),
+                }
+                out["actual_account_audit"][strategy] = audit
+                if weekly.status == "DEGRADED":
+                    out["actual_accounts"].pop(strategy, None)
+                    out["actual_nav"].pop(strategy, None)
+                    out["reconstructed_nav"].pop(strategy, None)
+                    out["periods"].pop(strategy, None)
+                    continue
+                out["actual_nav"][strategy] = weekly.nav_series(normalized=False)
+                out["periods"][strategy] = weekly.period_records()
+            except Exception as exc:  # noqa: BLE001 - fail closed per account
+                out["actual_account_audit"][strategy] = {
+                    "status": "BLOCKED_LEDGER",
+                    "warnings": [f"{type(exc).__name__}:{exc}"],
+                    "pending_summary": {},
+                }
+                out["actual_accounts"].pop(strategy, None)
+                out["actual_nav"].pop(strategy, None)
+                out["reconstructed_nav"].pop(strategy, None)
+                out["periods"].pop(strategy, None)
         pending_path = realistic_account.PENDING_PATH
         if pending_path.exists():
             pending = pd.read_csv(pending_path, dtype=str).fillna("")
@@ -502,7 +541,7 @@ def _dashboard_paper_only(paper: dict | None) -> dict:
     allowed = set(_PAPER_STRATEGIES)
     out = dict(paper)
     for key in ("holdings", "nav", "periods", "reconstructed_nav", "actual_accounts",
-                "actual_holdings", "actual_nav"):
+                "actual_holdings", "actual_nav", "actual_account_audit"):
         values = out.get(key) or {}
         out[key] = {name: value for name, value in values.items() if name in allowed}
     for key in ("actual_pending", "redemption_alerts"):
@@ -525,7 +564,7 @@ def _nav_figure(nav: pd.Series, benchmark: pd.Series | None,
                              name="双低主策略（研究回测）", mode="lines"))
     if rp_nav is not None and len(rp_nav):
         r = rp_nav / rp_nav.iloc[0]
-        fig.add_trace(go.Scatter(x=r.index, y=r.values, name="三腿逆波动组合", mode="lines"))
+        fig.add_trace(go.Scatter(x=r.index, y=r.values, name="三腿固定逆波动率组合", mode="lines"))
     if dldv_nav is not None and len(dldv_nav):
         d = dldv_nav / dldv_nav.iloc[0]
         fig.add_trace(go.Scatter(x=d.index, y=d.values,
@@ -548,7 +587,7 @@ def _drawdown_figure(nav: pd.Series, rp_nav: pd.Series | None = None,
     if rp_nav is not None and len(rp_nav):
         r = rp_nav / rp_nav.iloc[0]
         rdd = (r / r.cummax() - 1.0) * 100
-        fig.add_trace(go.Scatter(x=rdd.index, y=rdd.values, name="三腿逆波动组合",
+        fig.add_trace(go.Scatter(x=rdd.index, y=rdd.values, name="三腿固定逆波动率组合",
                                  line=dict(color="#2563eb")))
     if dldv_nav is not None and len(dldv_nav):
         d = dldv_nav / dldv_nav.iloc[0]
@@ -567,7 +606,7 @@ def _year_figure(by_year_pct: dict, rp_by_year: dict | None = None,
     fig = go.Figure(go.Bar(x=years, y=vals, name="双低主策略", marker_color="#2563eb"))
     if rp_by_year:
         rp_vals = [float(rp_by_year.get(y, 0.0)) for y in years]
-        fig.add_trace(go.Bar(x=years, y=rp_vals, name="三腿逆波动组合",
+        fig.add_trace(go.Bar(x=years, y=rp_vals, name="三腿固定逆波动率组合",
                              marker_color="#dc2626"))
     if dldv_by_year:
         dldv_vals = [float(dldv_by_year.get(y, 0.0)) for y in years]
@@ -821,13 +860,13 @@ def _backtest_section_html(backtest: dict | None) -> str:
     rp_nav = backtest.get("rp_three_nav")
     rpm = backtest.get("rp_three_metrics")
     if rpm is not None:
-        cards += (f'<div class="cards">三腿逆波动组合：年化收益率 {rpm.get("cagr_pct")}% ｜ '
+        cards += (f'<div class="cards">三腿固定逆波动率组合：年化收益率 {rpm.get("cagr_pct")}% ｜ '
                   f'最大回撤 {rpm.get("max_drawdown_pct")}% ｜ 夏普 {rpm.get("sharpe")} ｜ '
                   f'年化换手率 {rpm.get("annual_turnover_pct")}% '
                   f'（与双低主策略并行跟踪）</div>')
     elif backtest.get("rp_three_error"):
         cards += (
-            '<div class="cards"><strong>三腿逆波动组合历史曲线暂不可用</strong>：'
+            '<div class="cards"><strong>三腿固定逆波动率组合历史曲线暂不可用</strong>：'
             f'{html.escape(str(backtest["rp_three_error"]))}。'
             '纸面账户仍按实际张数和现金独立记录。</div>'
         )
@@ -910,6 +949,32 @@ def _paper_section_html(paper: dict | None) -> str:
     parts = [f'<div class="cards">最新信号日：{paper.get("signal_date", "?")} ｜ '
              '优先展示可执行账户；底层每日盯市记账，净值图和持仓区间只按周度展示；'
              '6月15日至7月8日按当时冻结名单和现实成交规则重建，7月9日起使用实际账本</div>']
+
+    account_audit = paper.get("actual_account_audit", {})
+    unsafe_accounts = {
+        strategy: audit for strategy, audit in account_audit.items()
+        if audit.get("status") in {"DEGRADED", "BLOCKED_LEDGER"}
+    }
+    if unsafe_accounts:
+        rows = []
+        for strategy, audit in unsafe_accounts.items():
+            warnings = "；".join(
+                _account_warning_cn(item) for item in audit.get("warnings", [])
+            )
+            status = str(audit.get("status", ""))
+            rows.append(
+                "<tr>"
+                f"<td>{html.escape(_strategy_label(strategy))}</td>"
+                f"<td>{html.escape(_ACCOUNT_STATUS_LABELS.get(status, status))}</td>"
+                f"<td>{html.escape(warnings)}</td>"
+                "</tr>"
+            )
+        parts.append(
+            '<div class="risk-alert"><strong>账户账本失败关闭：</strong>'
+            '下列账户的净值、资产卡和周度区间已停止展示；实际张数持仓仅供继续处置。'
+            '<table><thead><tr><th>策略</th><th>状态</th><th>原因</th></tr></thead><tbody>'
+            + "".join(rows) + "</tbody></table></div>"
+        )
 
     alerts = paper.get("redemption_alerts")
     if isinstance(alerts, pd.DataFrame) and not alerts.empty:
@@ -997,6 +1062,11 @@ def _paper_section_html(paper: dict | None) -> str:
 
     periods_by_strat = paper.get("periods", {})
     if periods_by_strat:
+        parts.append(
+            '<div class="meta"><strong>周度持仓区间口径：</strong>'
+            '仅使用实际账户的净值、现金、张数、费用、成交与公司行为账本；'
+            '不读取旧目标权重估算。历史开盘重建参与现金核对，但不作为实时成交证据。</div>'
+        )
         parts.append(_fig_div(_period_pnl_figure(periods_by_strat)))
     if not paper.get("actual_holdings"):
         for strat, held in paper.get("holdings", {}).items():

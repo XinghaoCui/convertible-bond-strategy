@@ -96,6 +96,34 @@ class TerminalReviewQueueTest(unittest.TestCase):
                 pd.concat([first, second], ignore_index=True)
             )
 
+    def test_current_parser_supersedes_legacy_fields_for_same_pdf(self) -> None:
+        current = _pdf(
+            event_id="same-event",
+            payment_date="2024-01-30",
+        )
+        legacy = current.copy()
+        legacy.loc[0, "parser_version"] = "official_pdf_v6"
+        legacy.loc[0, "payment_date"] = "2024-01-31"
+
+        result = _deduplicate_pdf_sources(
+            pd.concat([legacy, current], ignore_index=True)
+        )
+
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result.iloc[0]["parser_version"], PARSER_VERSION)
+        self.assertEqual(result.iloc[0]["payment_date"], "2024-01-30")
+
+    def test_current_parser_cannot_supersede_different_pdf_bytes(self) -> None:
+        current = _pdf(event_id="same-event", pdf_sha256=SHA_A)
+        legacy = current.copy()
+        legacy.loc[0, "parser_version"] = "official_pdf_v6"
+        legacy.loc[0, "pdf_sha256"] = SHA_B
+
+        with self.assertRaisesRegex(ValueError, "conflicting event identities"):
+            _deduplicate_pdf_sources(
+                pd.concat([legacy, current], ignore_index=True)
+            )
+
     def test_source_gap_survives_final_executable_status(self) -> None:
         manifest = _manifest("EXECUTABLE_CASH_EVIDENCE_PRESENT")
         manifest["source_gap_class"] = "IDENTITY_REVIEW_REQUIRED"
@@ -315,6 +343,57 @@ class TerminalReviewQueueTest(unittest.TestCase):
             row["reviewed_candidate_fingerprint"],
             row["candidate_fingerprint"],
         )
+
+    def test_duplicate_existing_identity_fails_closed_for_same_status(self) -> None:
+        existing = build_review_queue(
+            _manifest("DEFAULT_RECOVERY_MANUAL"),
+            _pdf(),
+            now=NOW_1,
+        )
+        duplicated = pd.concat([existing, existing], ignore_index=True)
+
+        with self.assertRaisesRegex(
+            ValueError,
+            r"duplicate \(event_id, pdf_sha256\) identities",
+        ):
+            build_review_queue(
+                _manifest("DEFAULT_RECOVERY_MANUAL"),
+                _pdf(),
+                duplicated,
+                now=NOW_2,
+            )
+
+    def test_duplicate_existing_identity_conflict_fails_in_both_orders(self) -> None:
+        existing = build_review_queue(
+            _manifest("DEFAULT_RECOVERY_MANUAL"),
+            _pdf(),
+            now=NOW_1,
+        )
+        verified = record_review(
+            existing,
+            event_id="event-1",
+            pdf_sha256=SHA_A,
+            status="VERIFIED",
+            reviewer="reviewer-a",
+            notes="Checked against official body.",
+            reviewed_at="2026-07-31T12:30:00",
+        )
+        rejected = verified.copy()
+        rejected.loc[0, "review_status"] = "REJECTED"
+
+        for rows in ([verified, rejected], [rejected, verified]):
+            with self.subTest(first_status=rows[0].iloc[0]["review_status"]):
+                duplicated = pd.concat(rows, ignore_index=True)
+                with self.assertRaisesRegex(
+                    ValueError,
+                    r"duplicate \(event_id, pdf_sha256\) identities",
+                ):
+                    build_review_queue(
+                        _manifest("DEFAULT_RECOVERY_MANUAL"),
+                        _pdf(),
+                        duplicated,
+                        now=NOW_2,
+                    )
 
     def test_same_pdf_with_changed_reviewed_fields_resets_to_pending(self) -> None:
         first = build_review_queue(

@@ -110,6 +110,53 @@ class ExchangeFetcherTest(unittest.TestCase):
         self.assertEqual(calls, [("2026-01-01", "2026-03-31"),
                                  ("2026-04-01", "2026-04-05")])
 
+    def test_sse_requires_declared_integer_total(self):
+        for page_help in ({}, {"total": "1"}, {"total": True}):
+            with self.subTest(page_help=page_help):
+                with self.assertRaisesRegex(RuntimeError, "total"):
+                    fetch_sse_announcements(
+                        dt.date(2026, 7, 1),
+                        dt.date(2026, 7, 1),
+                        requester=lambda *_: {"result": [], "pageHelp": page_help},
+                    )
+
+    def test_sse_business_error_cannot_masquerade_as_empty_result(self):
+        payload = {
+            "success": False,
+            "message": "business query failed",
+            "result": [],
+            "pageHelp": {"total": 0},
+        }
+        with self.assertRaisesRegex(RuntimeError, "business error"):
+            fetch_sse_announcements(
+                dt.date(2026, 7, 1),
+                dt.date(2026, 7, 1),
+                requester=lambda *_: payload,
+            )
+
+    def test_sse_total_change_and_duplicate_record_fail_closed(self):
+        row = {
+            "security_Code": "603733", "SECURITY_NAME": "issuer",
+            "title": "notice", "SSEDate": "2026-07-13",
+            "ORG_BULLETIN_ID": "one", "URL": "/disclosure/one.pdf",
+        }
+
+        def total_changes(_method, _url, data):
+            total = 2 if int(data["pageHelp.pageNo"]) == 1 else 3
+            return {"result": [row], "pageHelp": {"total": total}}
+
+        with patch("src.data.exchange_announcements.SSE_PAGE_SIZE", 1):
+            with self.assertRaisesRegex(RuntimeError, "total changed"):
+                fetch_sse_announcements(
+                    dt.date(2026, 7, 1), dt.date(2026, 7, 1),
+                    requester=total_changes,
+                )
+            with self.assertRaisesRegex(RuntimeError, "duplicate"):
+                fetch_sse_announcements(
+                    dt.date(2026, 7, 1), dt.date(2026, 7, 1),
+                    requester=lambda *_: {"result": [row], "pageHelp": {"total": 2}},
+                )
+
     def test_szse_filters_to_cb_issuers_paginates_and_deduplicates_keywords(self):
         universe = pd.DataFrame([
             {"bond_code": "123999", "stock_code": "300740"},
@@ -180,6 +227,105 @@ class ExchangeFetcherTest(unittest.TestCase):
         self.assertIn("中装转2现金清偿", frame.iloc[0]["公告标题"])
         self.assertNotIn("清偿", SZSE_SEARCH_TERMS)
 
+    def test_szse_keeps_distinct_attachments_for_same_announcement(self):
+        universe = pd.DataFrame([
+            {"bond_code": "123999", "stock_code": "300740"},
+        ])
+
+        def requester(_method, _url, data):
+            term = data["searchKey"][0]
+            attachments = {
+                "转债": ("/disc/notice.PDF", "水羊转债赎回公告"),
+                "可转换": ("/disc/appendix.PDF", "水羊转债赎回公告附件"),
+            }
+            if term not in attachments:
+                return {"announceCount": 0, "data": []}
+            attachment, title = attachments[term]
+            return {"announceCount": 1, "data": [{
+                "annId": 7,
+                "title": title,
+                "publishTime": "2026-07-13",
+                "attachPath": attachment,
+                "secCode": ["300740"],
+                "secName": ["水羊股份"],
+            }]}
+
+        frame = fetch_szse_announcements(
+            dt.date(2026, 7, 1),
+            dt.date(2026, 7, 13),
+            universe,
+            requester=requester,
+        )
+
+        self.assertEqual(len(frame), 2)
+        self.assertEqual(set(frame["source_announcement_id"]), {
+            "7:/disc/notice.PDF",
+            "7:/disc/appendix.PDF",
+        })
+
+    def test_szse_same_attachment_conflict_fails_closed(self):
+        universe = pd.DataFrame([
+            {"bond_code": "123999", "stock_code": "300740"},
+        ])
+
+        def requester(_method, _url, data):
+            term = data["searchKey"][0]
+            if term == "转债":
+                title = "水羊转债赎回公告"
+            elif term == "可转换":
+                title = "水羊转债赎回实施公告"
+            else:
+                return {"announceCount": 0, "data": []}
+            return {"announceCount": 1, "data": [{
+                "annId": 8,
+                "title": title,
+                "publishTime": "2026-07-13",
+                "attachPath": "/disc/notice.PDF",
+                "secCode": ["300740"],
+                "secName": ["水羊股份"],
+            }]}
+
+        with self.assertRaisesRegex(RuntimeError, "conflicting content"):
+            fetch_szse_announcements(
+                dt.date(2026, 7, 1),
+                dt.date(2026, 7, 13),
+                universe,
+                requester=requester,
+            )
+
+    def test_szse_pagination_keeps_distinct_attachments(self):
+        universe = pd.DataFrame([
+            {"bond_code": "123999", "stock_code": "300740"},
+        ])
+
+        def requester(_method, _url, data):
+            if data["searchKey"][0] != "转债":
+                return {"announceCount": 0, "data": []}
+            page = int(data["pageNum"])
+            attachment = "/disc/one.PDF" if page == 1 else "/disc/two.PDF"
+            return {"announceCount": 2, "data": [{
+                "annId": 9,
+                "title": "水羊转债赎回公告",
+                "publishTime": "2026-07-13",
+                "attachPath": attachment,
+                "secCode": ["300740"],
+                "secName": ["水羊股份"],
+            }]}
+
+        with patch("src.data.exchange_announcements.SZSE_PAGE_SIZE", 1):
+            frame = fetch_szse_announcements(
+                dt.date(2026, 7, 1),
+                dt.date(2026, 7, 13),
+                universe,
+                requester=requester,
+            )
+
+        self.assertEqual(len(frame), 2)
+        self.assertEqual(set(frame["source_announcement_id"]), {
+            "9:/disc/one.PDF",
+            "9:/disc/two.PDF",
+        })
+
     def test_repeated_szse_page_fails_closed(self):
         universe = pd.DataFrame([{"bond_code": "123999", "stock_code": "300740"}])
         duplicate = {
@@ -192,9 +338,63 @@ class ExchangeFetcherTest(unittest.TestCase):
             return {"announceCount": 2, "data": [duplicate]}
 
         with patch("src.data.exchange_announcements.SZSE_PAGE_SIZE", 1):
-            with self.assertRaisesRegex(RuntimeError, "分页重复"):
+            with self.assertRaisesRegex(RuntimeError, "duplicate"):
                 fetch_szse_announcements(
                     dt.date(2026, 7, 1), dt.date(2026, 7, 13), universe,
+                    requester=requester,
+                )
+
+    def test_szse_requires_declared_integer_announce_count(self):
+        universe = pd.DataFrame([{"bond_code": "123999", "stock_code": "300740"}])
+        for payload in ({"data": []}, {"announceCount": "0", "data": []},
+                        {"announceCount": False, "data": []}):
+            with self.subTest(payload=payload):
+                with self.assertRaisesRegex(RuntimeError, "announceCount"):
+                    fetch_szse_announcements(
+                        dt.date(2026, 7, 1), dt.date(2026, 7, 1), universe,
+                        requester=lambda *_: payload,
+                    )
+
+    def test_szse_business_error_cannot_masquerade_as_empty_result(self):
+        universe = pd.DataFrame([
+            {"bond_code": "123999", "stock_code": "300740"},
+        ])
+        for error_state in (
+            {"status": "error"},
+            {"status": False},
+            {"code": -1},
+        ):
+            with self.subTest(error_state=error_state):
+                payload = {
+                    **error_state,
+                    "message": "business query failed",
+                    "announceCount": 0,
+                    "data": [],
+                }
+                with self.assertRaisesRegex(RuntimeError, "business error"):
+                    fetch_szse_announcements(
+                        dt.date(2026, 7, 1),
+                        dt.date(2026, 7, 1),
+                        universe,
+                        requester=lambda *_: payload,
+                    )
+
+    def test_szse_total_change_fails_closed(self):
+        universe = pd.DataFrame([{"bond_code": "123999", "stock_code": "300740"}])
+        row = {
+            "annId": 1, "title": "notice", "publishTime": "2026-07-13",
+            "attachPath": "/disc/one.PDF", "secCode": ["300740"],
+            "secName": ["issuer"],
+        }
+
+        def requester(_method, _url, data):
+            total = 2 if int(data["pageNum"]) == 1 else 3
+            return {"announceCount": total, "data": [row]}
+
+        with patch("src.data.exchange_announcements.SZSE_PAGE_SIZE", 1):
+            with self.assertRaisesRegex(RuntimeError, "total changed"):
+                fetch_szse_announcements(
+                    dt.date(2026, 7, 1), dt.date(2026, 7, 1), universe,
                     requester=requester,
                 )
 

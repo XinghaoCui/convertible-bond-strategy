@@ -8,7 +8,9 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import os
 import re
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlparse
@@ -25,6 +27,7 @@ from src.data.fetch_corporate_action_history import (
 from src.data.fetch_redemption_announcements import announcement_id_from_url
 
 PDF_EXTRACT_PATH = DATA_DIR / "redemption" / "corporate_action_pdf_extracts.csv"
+PDF_CACHE_DIR = DATA_DIR / "redemption" / "official_pdf_sha256"
 PDF_EXTRACT_COLUMNS = [
     "event_id", "announcement_id", "bond_code", "announcement_date",
     "event_type", "event_stage", "announcement_title",
@@ -42,11 +45,15 @@ PARSED_FIELD_COLUMNS = [
 ]
 SUCCESS_STATUSES = frozenset({"PARSED_NEEDS_REVIEW"})
 PREFERRED_DOCUMENT_STAGES = frozenset({"IMPLEMENTATION", "RESULT"})
-PARSER_VERSION = "official_pdf_v5"
+PARSER_VERSION = "official_pdf_v9"
 SUPPORTED_PARSER_VERSIONS = frozenset({
     "official_pdf_v2",
     "official_pdf_v3",
     "official_pdf_v4",
+    "official_pdf_v5",
+    "official_pdf_v6",
+    "official_pdf_v7",
+    "official_pdf_v8",
     PARSER_VERSION,
 })
 
@@ -63,6 +70,7 @@ _DATE_PATTERN = (
     r"(?:\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日"
     r"|\d{4}[-/.]\d{1,2}[-/.]\d{1,2})"
 )
+_MONTH_DAY_PATTERN = r"(?:\d{1,2}\s*月\s*\d{1,2}\s*日)"
 
 
 def _text(value: object) -> str:
@@ -96,7 +104,7 @@ def pdf_url_from_announcement(url: object, announcement_date: object,
     return f"https://static.cninfo.com.cn/finalpage/{day:%Y-%m-%d}/{ann_id}.PDF"
 
 
-def _cn_date(value: str) -> str:
+def _cn_date(value: str, reference_date: object = None) -> str:
     value = value.strip()
     m = re.search(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日", value)
     if m:
@@ -104,24 +112,57 @@ def _cn_date(value: str) -> str:
     m = re.search(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", value)
     if m:
         return f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+    m = re.search(r"(\d{1,2})\s*月\s*(\d{1,2})\s*日", value)
+    reference = pd.to_datetime(reference_date, errors="coerce")
+    if m and pd.notna(reference):
+        month, day = int(m.group(1)), int(m.group(2))
+        candidates = []
+        for year in (
+            int(reference.year) - 1,
+            int(reference.year),
+            int(reference.year) + 1,
+        ):
+            try:
+                candidate = pd.Timestamp(year=year, month=month, day=day)
+            except ValueError:
+                continue
+            candidates.append(candidate)
+        if candidates:
+            nearest = min(
+                candidates,
+                key=lambda candidate: abs((candidate - reference).days),
+            )
+            return nearest.date().isoformat()
     return ""
 
 
-def _first_date_after(pattern: str, text: str) -> str:
-    m = re.search(pattern + rf"[^。；;\n]{{0,80}}?({_DATE_PATTERN})", text)
-    return _cn_date(m.group(1)) if m else ""
+def _first_date_after(
+    pattern: str,
+    text: str,
+    reference_date: object = None,
+) -> str:
+    date_pattern = rf"(?:{_DATE_PATTERN}|{_MONTH_DAY_PATTERN})"
+    m = re.search(pattern + rf"[^。；;\n]{{0,80}}?({date_pattern})", text)
+    return _cn_date(m.group(1), reference_date) if m else ""
 
 
-def _first_date_near(pattern: str, text: str) -> str:
-    direct = _first_date_after(pattern, text)
+def _first_date_near(
+    pattern: str,
+    text: str,
+    reference_date: object = None,
+) -> str:
+    direct = _first_date_after(pattern, text, reference_date)
     if direct:
         return direct
     for match in re.finditer(pattern, text):
         prefix = text[max(0, match.start() - 80):match.start()]
         prefix = re.split(r"[。；;\n]", prefix)[-1]
-        dates = list(re.finditer(_DATE_PATTERN, prefix))
+        dates = list(re.finditer(
+            rf"(?:{_DATE_PATTERN}|{_MONTH_DAY_PATTERN})",
+            prefix,
+        ))
         if dates:
-            return _cn_date(dates[-1].group(0))
+            return _cn_date(dates[-1].group(0), reference_date)
     return ""
 
 
@@ -130,19 +171,101 @@ def _first_amount_after(
     text: str,
     *,
     require_per_bond_unit: bool = False,
+    minimum: float | None = None,
+    maximum: float | None = None,
+    reject_anchor_prefix: str | None = None,
 ) -> str:
+    direct_unit = (
+        r"\s*\u5143(?:\uff08[^\uff09\n]{0,40}\uff09)?\s*/\s*\u5f20"
+    )
+    for anchor in re.finditer(pattern, text):
+        clause_prefix = re.split(
+            r"[。！？；;，,\n]",
+            text[max(0, anchor.start() - 80):anchor.start()],
+        )[-1]
+        if reject_anchor_prefix and re.search(
+            reject_anchor_prefix,
+            clause_prefix,
+        ):
+            continue
+        # Keep equations and totals separated by commas/semicolons, but never
+        # borrow an amount from a later sentence.
+        sentence_tail = re.split(
+            r"[。！？\n]",
+            text[anchor.end():],
+            maxsplit=1,
+        )[0]
+        window = sentence_tail[:180]
+        formula_candidates = list(re.finditer(
+            r"=\s*" + _AMOUNT_CAPTURE + direct_unit,
+            window,
+        ))
+        for formula in reversed(formula_candidates):
+            value = float(formula.group(1).replace(",", ""))
+            if (
+                (minimum is None or value >= minimum)
+                and (maximum is None or value <= maximum)
+            ):
+                return f"{value:.15g}"
+        explicit_total = re.search(
+            r"(?:\u5408\u8ba1|\u603b\u8ba1)"
+            r"[^\u3002\uff1b;\n]{0,30}?"
+            + _AMOUNT_CAPTURE
+            + direct_unit,
+            window,
+        )
+        if explicit_total:
+            value = float(explicit_total.group(1).replace(",", ""))
+            if (
+                (minimum is None or value >= minimum)
+                and (maximum is None or value <= maximum)
+            ):
+                return f"{value:.15g}"
+        candidates = list(re.finditer(_AMOUNT_CAPTURE + direct_unit, window))
+        if len(candidates) > 1 and re.search(
+            r"(?:\u52a0|\u52a0\u4e0a|\+)", window
+        ):
+            return ""
+        for candidate in candidates:
+            value = float(candidate.group(1).replace(",", ""))
+            if minimum is not None and value < minimum:
+                continue
+            if maximum is not None and value > maximum:
+                continue
+            return f"{value:.15g}"
     suffix = (
         r"\s*元(?:人民币)?(?:（[^）\n]{0,40}）)?\s*/\s*张"
         if require_per_bond_unit
         else r"\s*元(?:人民币)?(?:（[^）\n]{0,40}）)?(?:\s*/?\s*张)?"
     )
-    m = re.search(
-        pattern + r"[^。；;\n]{0,120}?" + _AMOUNT_CAPTURE + suffix,
-        text,
-    )
-    if not m:
-        return ""
-    return f"{float(m.group(1).replace(',', '')):.15g}"
+    for anchor in re.finditer(pattern, text):
+        clause_prefix = re.split(
+            r"[。！？；;，,\n]",
+            text[max(0, anchor.start() - 80):anchor.start()],
+        )[-1]
+        if reject_anchor_prefix and re.search(
+            reject_anchor_prefix,
+            clause_prefix,
+        ):
+            continue
+        sentence_tail = re.split(
+            r"[。！？\n]",
+            text[anchor.end():],
+            maxsplit=1,
+        )[0]
+        m = re.search(
+            r"[^；;\n]{0,120}?" + _AMOUNT_CAPTURE + suffix,
+            sentence_tail,
+        )
+        if not m:
+            continue
+        value = float(m.group(1).replace(',', ''))
+        if minimum is not None and value < minimum:
+            continue
+        if maximum is not None and value > maximum:
+            continue
+        return f"{value:.15g}"
+    return ""
 
 
 def _personal_net_per_bond(text: str) -> str:
@@ -162,13 +285,21 @@ def _personal_net_per_bond(text: str) -> str:
     return f"{per_thousand / 10:.15g}"
 
 
-def extract_fields_from_text(text: str) -> dict:
+def extract_fields_from_text(
+    text: str,
+    reference_date: object = None,
+) -> dict:
     """Parse common cash and terminal dates from an official PDF body."""
     compact = re.sub(r"\s+", "", text or "")
     gross = _first_amount_after(
         r"(?:赎回价格|到期赎回价格|兑付价格"
         r"|每张兑付金额|每张赎回金额|本息兑付价格)",
         compact,
+        minimum=80,
+        maximum=200,
+        reject_anchor_prefix=(
+            r"(?:税后|扣税后|扣除[^。！？；;，,]{0,20}税(?:款)?后)"
+        ),
     )
     if not gross:
         gross = _first_amount_after(
@@ -176,6 +307,8 @@ def extract_fields_from_text(text: str) -> dict:
             r"|到期兑付金额|到期合计兑付|到期赎回金额)",
             compact,
             require_per_bond_unit=True,
+            minimum=80,
+            maximum=200,
         )
     personal = _personal_net_per_bond(compact)
     personal_patterns = [
@@ -187,6 +320,16 @@ def extract_fields_from_text(text: str) -> dict:
             personal = _first_amount_after(pattern, compact)
             if personal:
                 break
+    if personal:
+        try:
+            personal_value = float(personal)
+        except ValueError:
+            personal = ""
+        else:
+            # Interest-only tax disclosures often quote a few fen per bond.
+            # They are not the holder's terminal net cash per bond.
+            if not 80 <= personal_value <= 200:
+                personal = ""
     put_price = _first_amount_after(
         r"(?:本次)?(?:回售价格|回售申报价格|回售款价格)",
         compact,
@@ -227,24 +370,32 @@ def extract_fields_from_text(text: str) -> dict:
     if m:
         no_redeem_start, no_redeem_end = _cn_date(m.group(1)), _cn_date(m.group(2))
     return {
-        "last_trade_date": _first_date_after(r"(?:最后交易日|最后一个交易日|停止交易日)", compact),
+        "last_trade_date": _first_date_after(
+            r"(?:最后交易日|最后一个交易日|停止交易日)",
+            compact,
+            reference_date,
+        ),
         "record_date": _first_date_after(
             r"(?:赎回登记日|回售登记日|债权登记日|权益登记日)",
             compact,
+            reference_date,
         ),
         "payment_date": _first_date_near(
             r"(?:赎回款发放日|投资者赎回资金到账日|投资者赎回款到账日"
+            r"|(?:可转债)?赎回(?:款|资金)到账日"
             r"|赎回(?:款|资金)到达[^。；;\n]{0,40}?持有人资金账户日"
             r"|回售款发放日|回售资金发放日"
             r"|回售款到账日|回售资金到账日|回售款划付日"
-            r"|兑付资金发放日|兑付兑息日|兑付日|付款日|支付日"
+            r"|兑付资金发放日|兑付兑息日|兑付日"
             r"|资金发放日"
             r"|清偿款支付日|受偿款发放日)",
             compact,
+            reference_date,
         ),
         "delist_date": _first_date_near(
             r"(?:摘牌日|摘牌日期|终止上市日|终止上市日期|退市日|退市日期)",
             compact,
+            reference_date,
         ),
         "cash_per_bond_gross": gross,
         "cash_per_bond_personal_net": personal,
@@ -358,13 +509,88 @@ def _download(url: str, timeout: int = 20) -> bytes:
     raise RuntimeError("official PDF download failed after retries") from last_error
 
 
-def parse_pdf_url(url: str) -> tuple[dict, str]:
+def pdf_cache_path(
+    pdf_sha256: str,
+    pdf_cache_dir: Path = PDF_CACHE_DIR,
+) -> Path:
+    """Return the immutable content-addressed path for one official PDF."""
+    digest = _text(pdf_sha256).lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("pdf_sha256 must be 64 lowercase hexadecimal characters")
+    return Path(pdf_cache_dir) / digest[:2] / f"{digest}.pdf"
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _cached_pdf_matches(pdf_sha256: str, pdf_cache_dir: Path) -> bool:
+    try:
+        path = pdf_cache_path(pdf_sha256, pdf_cache_dir)
+        return path.is_file() and _file_sha256(path) == pdf_sha256.lower()
+    except (OSError, ValueError):
+        return False
+
+
+def _store_pdf_in_cache(
+    data: bytes,
+    pdf_sha256: str,
+    pdf_cache_dir: Path,
+) -> Path:
+    """Atomically publish one immutable SHA256-addressed official PDF."""
+    if hashlib.sha256(data).hexdigest() != pdf_sha256:
+        raise ValueError("downloaded PDF hash changed before cache publication")
+    target = pdf_cache_path(pdf_sha256, pdf_cache_dir)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with exclusive_artifact_lock(target):
+        if target.exists():
+            if _file_sha256(target) != pdf_sha256:
+                raise RuntimeError(
+                    f"immutable official PDF cache is corrupt: {target}"
+                )
+            return target
+        temp_name = ""
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=target.parent,
+                prefix=f".{pdf_sha256}.",
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                temp_name = handle.name
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            temp_path = Path(temp_name)
+            if _file_sha256(temp_path) != pdf_sha256:
+                raise RuntimeError("temporary official PDF cache hash mismatch")
+            temp_path.replace(target)
+        finally:
+            if temp_name:
+                Path(temp_name).unlink(missing_ok=True)
+    return target
+
+
+def parse_pdf_url(
+    url: str,
+    *,
+    pdf_cache_dir: Path = PDF_CACHE_DIR,
+) -> tuple[dict, str]:
     data = _download(url)
     if b"%PDF-" not in data[:1024]:
         raise ValueError("official document response is not a PDF")
+    pdf_sha256 = hashlib.sha256(data).hexdigest()
+    _store_pdf_in_cache(data, pdf_sha256, Path(pdf_cache_dir))
     text = text_from_pdf_bytes(data)
-    fields = extract_fields_from_text(text)
-    fields["pdf_sha256"] = hashlib.sha256(data).hexdigest()
+    reference_match = re.search(r"/(\d{4}-\d{2}-\d{2})/", url)
+    reference_date = reference_match.group(1) if reference_match else None
+    fields = extract_fields_from_text(text, reference_date=reference_date)
+    fields["pdf_sha256"] = pdf_sha256
     return fields, "OK"
 
 
@@ -385,6 +611,32 @@ def _stable_event_id(event: pd.Series) -> str:
         _text(event.get("announcement_url", "")),
     ]).encode("utf-8")
     return f"pdf_sha1_{hashlib.sha1(payload).hexdigest()[:20]}"
+
+
+def _reject_conflicting_event_ids(
+    frame: pd.DataFrame,
+    identity_columns: tuple[str, ...],
+) -> None:
+    conflicts: list[str] = []
+    for event_id, group in frame.groupby("event_id", sort=False):
+        if not _text(event_id) or len(group) < 2:
+            continue
+        changed = []
+        for column in identity_columns:
+            values = {
+                _text(value).lower() if column in {"pdf_sha256", "pdf_url"}
+                else _text(value)
+                for value in group[column]
+                if _text(value)
+            }
+            if len(values) > 1:
+                changed.append(column)
+        if changed:
+            conflicts.append(f"{event_id}({','.join(changed)})")
+    if conflicts:
+        raise ValueError(
+            "conflicting duplicate event_id rows: " + "; ".join(conflicts)
+        )
 
 
 def _normalise_events(events: pd.DataFrame) -> pd.DataFrame:
@@ -420,6 +672,10 @@ def _normalise_events(events: pd.DataFrame) -> pd.DataFrame:
     frame["event_id"] = [
         _stable_event_id(event) for _, event in frame.iterrows()
     ]
+    _reject_conflicting_event_ids(
+        frame,
+        ("announcement_id", "bond_code", "event_type", "announcement_url"),
+    )
     frame["_known"] = pd.to_datetime(
         frame["known_at"].where(frame["known_at"].astype(str).ne(""),
                                 frame["announcement_date"]),
@@ -507,6 +763,14 @@ def _normalise_output(frame: pd.DataFrame) -> pd.DataFrame:
     out["event_id"] = [
         _stable_event_id(row) for _, row in out.iterrows()
     ]
+    _reject_conflicting_event_ids(
+        out,
+        (
+            "announcement_id",
+            "bond_code",
+            "event_type",
+        ),
+    )
     out["_success"] = (
         out["parse_status"].isin(SUCCESS_STATUSES)
         & out["parser_version"].eq(PARSER_VERSION)
@@ -582,20 +846,22 @@ def _backfill_metadata(row: pd.Series, metadata: dict[str, str]) -> dict:
 def _can_reuse_success(
     prior: pd.Series,
     metadata: dict[str, str],
+    pdf_cache_dir: Path,
 ) -> bool:
     if _text(prior.get("parse_status", "")) not in SUCCESS_STATUSES:
         return False
     if _text(prior.get("parser_version", "")) != PARSER_VERSION:
         return False
+    pdf_sha256 = _text(prior.get("pdf_sha256", "")).lower()
     if not re.fullmatch(
         r"[0-9a-f]{64}",
-        _text(prior.get("pdf_sha256", "")).lower(),
+        pdf_sha256,
     ):
         return False
     for column in ("announcement_id", "bond_code", "pdf_url"):
         if _text(prior.get(column, "")) != _text(metadata.get(column, "")):
             return False
-    return True
+    return _cached_pdf_matches(pdf_sha256, Path(pdf_cache_dir))
 
 
 def _extract_from_events_unlocked(
@@ -607,6 +873,7 @@ def _extract_from_events_unlocked(
     retry_success: bool = False,
     max_docs: int | None = None,
     checkpoint_every: int = 10,
+    pdf_cache_dir: Path = PDF_CACHE_DIR,
 ) -> pd.DataFrame:
     """Update a recoverable, review-only PDF extraction sidecar.
 
@@ -673,7 +940,7 @@ def _extract_from_events_unlocked(
         prior = existing_by_id.get(event_id)
         if (
             prior is not None
-            and _can_reuse_success(prior, metadata)
+            and _can_reuse_success(prior, metadata, Path(pdf_cache_dir))
             and not retry_success
         ):
             updates.append(_backfill_metadata(prior, metadata))
@@ -691,7 +958,10 @@ def _extract_from_events_unlocked(
             attempts += 1
             did_attempt = True
             try:
-                parsed, status = parse_pdf_url(metadata["pdf_url"])
+                parsed, status = parse_pdf_url(
+                    metadata["pdf_url"],
+                    pdf_cache_dir=Path(pdf_cache_dir),
+                )
                 for column in PARSED_FIELD_COLUMNS:
                     fields[column] = _text(parsed.get(column, ""))
                 fields["parse_status"] = "PARSED_NEEDS_REVIEW"
@@ -718,6 +988,7 @@ def extract_from_events(
     retry_success: bool = False,
     max_docs: int | None = None,
     checkpoint_every: int = 10,
+    pdf_cache_dir: Path = PDF_CACHE_DIR,
 ) -> pd.DataFrame:
     """Update one PDF sidecar under a single-writer artifact lock."""
     with exclusive_artifact_lock(Path(out_path)):
@@ -729,6 +1000,7 @@ def extract_from_events(
             retry_success=retry_success,
             max_docs=max_docs,
             checkpoint_every=checkpoint_every,
+            pdf_cache_dir=pdf_cache_dir,
         )
 
 
@@ -740,10 +1012,48 @@ def _held_codes() -> set[str]:
     return set(frame["bond_code"].astype(str).str.zfill(6)) if "bond_code" in frame else set()
 
 
+def _select_event_bond_codes(
+    events: pd.DataFrame,
+    bond_codes: list[str] | None,
+) -> pd.DataFrame:
+    if not bond_codes:
+        return events.copy()
+    if "bond_code" not in events.columns:
+        raise ValueError("event table has no bond_code column")
+    requested = {
+        match.group(1)
+        for value in bond_codes
+        if (match := re.search(r"(?<!\d)(\d{6})(?!\d)", _text(value)))
+    }
+    if len(requested) != len(bond_codes):
+        raise ValueError("bond_codes contain an invalid or duplicate code")
+    normalised = events.copy()
+    normalised["bond_code"] = normalised["bond_code"].map(
+        lambda value: (
+            match.group(1)
+            if (match := re.search(r"(?<!\d)(\d{6})(?!\d)", _text(value)))
+            else ""
+        )
+    )
+    available = set(normalised["bond_code"])
+    missing = sorted(requested - available)
+    if missing:
+        raise RuntimeError(f"requested event bonds are absent: {missing}")
+    return normalised[normalised["bond_code"].isin(requested)].copy()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="解析巨潮官方 PDF 正文字段到待审侧车表")
     parser.add_argument("--events", default=str(EVENT_HISTORY_PATH))
+    parser.add_argument("--output", type=Path, default=PDF_EXTRACT_PATH)
+    parser.add_argument(
+        "--pdf-cache-dir",
+        type=Path,
+        default=PDF_CACHE_DIR,
+        help="按内容SHA256保存官方PDF的不可变缓存目录",
+    )
     parser.add_argument("--held-only", action="store_true")
+    parser.add_argument("--bond-code", action="append", dest="bond_codes")
     parser.add_argument("--since", default=None, help="只解析不早于 YYYY-MM-DD 的公告")
     parser.add_argument(
         "--max-docs",
@@ -763,6 +1073,9 @@ def main() -> None:
     )
     args = parser.parse_args()
     events = pd.read_csv(args.events, dtype=str)
+    if args.held_only and args.bond_codes:
+        parser.error("--held-only and --bond-code cannot be combined")
+    events = _select_event_bond_codes(events, args.bond_codes)
     if args.since:
         known = pd.to_datetime(events.get("known_at"), errors="coerce")
         events = events[known >= pd.Timestamp(args.since)].copy()
@@ -770,11 +1083,13 @@ def main() -> None:
     out = extract_from_events(
         events,
         held_only=held,
+        out_path=args.output,
         preferred_only=not args.all_events,
         retry_success=args.retry_success,
         max_docs=args.max_docs,
+        pdf_cache_dir=args.pdf_cache_dir,
     )
-    print({"rows": len(out), "path": str(PDF_EXTRACT_PATH)})
+    print({"rows": len(out), "path": str(args.output)})
 
 
 if __name__ == "__main__":

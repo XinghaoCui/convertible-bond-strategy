@@ -35,7 +35,7 @@ MAX_ATTEMPTS = 2
 ACCOUNT_COLUMNS = ["strategy", "cash", "initial_capital", "updated_at", "source"]
 POSITION_COLUMNS = [
     "strategy", "bond_code", "bond_name", "shares", "last_price", "market_value",
-    "current_weight", "target_weight", "updated_at",
+    "current_weight", "target_weight", "updated_at", "valuation_at",
 ]
 PENDING_COLUMNS = [
     "order_id", "signal_date", "strategy", "bond_code", "bond_name", "action",
@@ -46,6 +46,7 @@ PENDING_COLUMNS = [
 FILL_COLUMNS = [
     "fill_id", "order_id", "signal_date", "execution_date", "strategy", "bond_code",
     "bond_name", "action", "price", "shares", "gross_amount", "fee", "price_source",
+    "evidence_class", "recorded_at", "quote_timestamp", "run_id",
     "status", "reason", "notes",
 ]
 NAV_COLUMNS = ["date", "strategy", "nav", "cash", "market_value", "source"]
@@ -54,6 +55,30 @@ ACTION_COLUMNS = [
     "status", "applied_date", "shares", "cash_amount", "notes", "applied_at",
 ]
 
+EVIDENCE_LIVE_PROXY = "LIVE_PUBLIC_QUOTE_PROXY"
+EVIDENCE_RECONSTRUCTION = "HISTORICAL_OPEN_RECONSTRUCTION"
+EVIDENCE_UNCLASSIFIED = "LEGACY_UNCLASSIFIED"
+EVIDENCE_CLASSES = frozenset({
+    EVIDENCE_LIVE_PROXY,
+    EVIDENCE_RECONSTRUCTION,
+    EVIDENCE_UNCLASSIFIED,
+})
+
+
+def classify_fill_evidence(evidence_class: object = "", *, notes: object = "",
+                           price_source: object = "") -> str:
+    """Return a conservative evidence class, including for legacy rows."""
+    explicit = "" if pd.isna(evidence_class) else str(evidence_class).strip().upper()
+    if explicit:
+        return explicit
+    note = "" if pd.isna(notes) else str(notes).strip().upper()
+    source = "" if pd.isna(price_source) else str(price_source).strip().lower()
+    if "REALISTIC_PAPER_OPEN" in note or source == "open":
+        return EVIDENCE_RECONSTRUCTION
+    if "REALISTIC_PAPER_SPOT" in note or source in {"ask", "bid"}:
+        return EVIDENCE_LIVE_PROXY
+    return EVIDENCE_UNCLASSIFIED
+
 
 def _read(path: Path, columns: list[str]) -> pd.DataFrame:
     if not path.exists():
@@ -61,14 +86,24 @@ def _read(path: Path, columns: list[str]) -> pd.DataFrame:
     text_names = {
         "strategy", "bond_code", "bond_name", "order_id", "fill_id", "event_id", "signal_date",
         "execution_date", "action", "last_attempt_date", "status", "last_reason", "order_kind",
-        "created_at", "updated_at", "applied_date", "applied_at",
-        "price_source", "reason", "notes",
+        "created_at", "updated_at", "valuation_at", "applied_date", "applied_at",
+        "price_source", "evidence_class", "recorded_at", "quote_timestamp", "run_id",
+        "reason", "notes",
         "source", "date", "event_type",
     }
     text_columns = [column for column in columns if column in text_names]
     frame = pd.read_csv(path, dtype={column: str for column in text_columns}).reindex(columns=columns)
     for column in text_columns:
         frame[column] = frame[column].fillna("")
+    if "evidence_class" in frame.columns:
+        frame["evidence_class"] = frame.apply(
+            lambda row: classify_fill_evidence(
+                row.get("evidence_class", ""),
+                notes=row.get("notes", ""),
+                price_source=row.get("price_source", ""),
+            ),
+            axis=1,
+        )
     return frame
 
 
@@ -77,6 +112,99 @@ def _write(path: Path, frame: pd.DataFrame, columns: list[str]) -> None:
     tmp = path.with_suffix(".tmp")
     frame.reindex(columns=columns).to_csv(tmp, index=False, encoding="utf-8-sig")
     tmp.replace(path)
+
+
+def migrate_ledger_evidence_schema(as_of: str | None = None) -> dict:
+    """Persist evidence and valuation columns without changing account values."""
+    def _raw(path: Path, columns: list[str]) -> pd.DataFrame:
+        if not path.exists():
+            return pd.DataFrame(columns=columns)
+        frame = pd.read_csv(path, dtype=str).fillna("")
+        for column in columns:
+            if column not in frame.columns:
+                frame[column] = ""
+        return frame.reindex(columns=columns)
+
+    # Read every existing cell as text so schema-only migration cannot alter
+    # floating-point spellings in the audit ledger.
+    fills = _raw(FILLS_PATH, FILL_COLUMNS)
+    fills["evidence_class"] = fills.apply(
+        lambda row: classify_fill_evidence(
+            row.get("evidence_class", ""),
+            notes=row.get("notes", ""),
+            price_source=row.get("price_source", ""),
+        ),
+        axis=1,
+    )
+    invalid = ~fills["evidence_class"].isin(EVIDENCE_CLASSES)
+    if invalid.any():
+        values = sorted(fills.loc[invalid, "evidence_class"].astype(str).unique())
+        raise ValueError(f"invalid fill evidence classes: {values}")
+
+    positions = _raw(POSITIONS_PATH, POSITION_COLUMNS)
+    panel_path = DATA_DIR / "daily" / "double_low_panel.csv"
+    unresolved: list[str] = []
+    if panel_path.exists() and not positions.empty:
+        panel = pd.read_csv(
+            panel_path, dtype={"bond_code": str}, parse_dates=["date"],
+        )
+        if as_of is not None:
+            panel = panel[panel["date"] <= pd.Timestamp(as_of)]
+        panel["bond_code"] = panel["bond_code"].astype(str).str.zfill(6)
+        panel["bond_price"] = pd.to_numeric(
+            panel.get("bond_price"), errors="coerce",
+        )
+        panel = panel.dropna(subset=["date", "bond_price"])
+        panel = panel[panel["bond_price"] > 0]
+        by_code = {
+            str(code): group.sort_values("date")
+            for code, group in panel.groupby("bond_code", sort=False)
+        }
+        for index, row in positions.iterrows():
+            if str(row.get("valuation_at", "")).strip():
+                continue
+            code = str(row["bond_code"]).zfill(6)
+            price = pd.to_numeric(row["last_price"], errors="coerce")
+            candidates = by_code.get(code)
+            if candidates is None or pd.isna(price) or price <= 0:
+                unresolved.append(f"{row['strategy']}:{code}")
+                continue
+            matched = candidates[np.isclose(
+                candidates["bond_price"].to_numpy(dtype=float),
+                float(price),
+                rtol=1e-9,
+                atol=1e-8,
+            )]
+            if matched.empty:
+                unresolved.append(f"{row['strategy']}:{code}")
+                continue
+            positions.loc[index, "valuation_at"] = (
+                pd.Timestamp(matched.iloc[-1]["date"]).date().isoformat()
+            )
+    elif not positions.empty:
+        unresolved = [
+            f"{row['strategy']}:{str(row['bond_code']).zfill(6)}"
+            for _, row in positions.iterrows()
+            if not str(row.get("valuation_at", "")).strip()
+        ]
+
+    _write(FILLS_PATH, fills, FILL_COLUMNS)
+    _write(POSITIONS_PATH, positions, POSITION_COLUMNS)
+    return {
+        "fills": int(len(fills)),
+        "live_proxy_fills": int(
+            fills["evidence_class"].eq(EVIDENCE_LIVE_PROXY).sum()
+        ),
+        "reconstruction_fills": int(
+            fills["evidence_class"].eq(EVIDENCE_RECONSTRUCTION).sum()
+        ),
+        "unclassified_fills": int(
+            fills["evidence_class"].eq(EVIDENCE_UNCLASSIFIED).sum()
+        ),
+        "positions": int(len(positions)),
+        "valuation_rows": int(positions["valuation_at"].astype(str).ne("").sum()),
+        "unresolved_valuation_rows": unresolved,
+    }
 
 
 def _floor_lot(value: float) -> int:
@@ -198,7 +326,7 @@ def migrate_from_legacy(capital: float = CAPITAL, overwrite: bool = False,
                 "shares": shares, "last_price": float(price),
                 "market_value": value, "current_weight": value / capital,
                 "target_weight": float(row.get("target_weight", weight)),
-                "updated_at": day,
+                "updated_at": day, "valuation_at": day,
             })
         cash = max(capital - spent, 0.0)
         accounts.append({
@@ -383,7 +511,12 @@ def execute_pending(quotes: dict[str, dict], mode: str, today: dt.date | None = 
                     persistent_exit_codes: set[str] | None = None,
                     allow_buys: bool = True) -> dict:
     """按卖出优先、现金约束、整手和容量限制执行待处理订单。"""
+    mode = str(mode).upper()
+    if mode not in {"SPOT", "OPEN"}:
+        raise ValueError("mode must be SPOT or OPEN")
     today = today or dt.date.today()
+    recorded_at = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+    execution_run_id = f"{mode.lower()}-{today.isoformat()}-{uuid.uuid4().hex[:12]}"
     persistent_exit_codes = {
         str(code).zfill(6) for code in (persistent_exit_codes or set())
     }
@@ -459,15 +592,17 @@ def execute_pending(quotes: dict[str, dict], mode: str, today: dt.date | None = 
                 if new_shares <= 0:
                     positions = positions.drop(index=ridx)
                 else:
-                    positions.loc[ridx, ["shares", "last_price", "updated_at"]] = [
-                        new_shares, price, today.isoformat(),
+                    positions.loc[ridx, [
+                        "shares", "last_price", "updated_at", "valuation_at",
+                    ]] = [
+                        new_shares, price, today.isoformat(), today.isoformat(),
                     ]
             elif action == "BUY":
                 positions = pd.concat([positions, pd.DataFrame([{
                     "strategy": strategy, "bond_code": code, "bond_name": order["bond_name"],
                     "shares": fill_shares, "last_price": price, "market_value": fill_shares * price,
                     "current_weight": 0.0, "target_weight": float(order["target_weight"]),
-                    "updated_at": today.isoformat(),
+                    "updated_at": today.isoformat(), "valuation_at": today.isoformat(),
                 }])], ignore_index=True)
             remaining = int(float(order["remaining_shares"])) - fill_shares
             fill_status = "FILLED" if remaining <= 0 else "PARTIAL"
@@ -490,6 +625,17 @@ def execute_pending(quotes: dict[str, dict], mode: str, today: dt.date | None = 
                 "strategy": strategy, "bond_code": code, "bond_name": order["bond_name"],
                 "action": action, "price": price, "shares": fill_shares,
                 "gross_amount": gross, "fee": fee, "price_source": source,
+                "evidence_class": (
+                    EVIDENCE_LIVE_PROXY if mode == "SPOT"
+                    else EVIDENCE_RECONSTRUCTION
+                ),
+                "recorded_at": recorded_at,
+                "quote_timestamp": (
+                    f"{today.isoformat()}T{str(quote.get('ticktime', '')).strip()}"
+                    if mode == "SPOT" and str(quote.get("ticktime", "")).strip()
+                    else f"{today.isoformat()}T09:30:00" if mode == "OPEN" else ""
+                ),
+                "run_id": execution_run_id,
                 "status": fill_status, "reason": reason,
                 "notes": f"REALISTIC_PAPER_{mode}({source}@{quote.get('ticktime', '')})",
             })
@@ -634,16 +780,24 @@ def snapshot_nav(date: str, quotes: dict[str, dict] | None = None,
         for ridx, row in group.iterrows():
             code = str(row["bond_code"]).zfill(6)
             quote = (quotes or {}).get(code, {})
-            price = quote.get("trade", row["last_price"])
+            quote_price = quote.get("trade")
+            price = quote_price if quote_price is not None else row["last_price"]
+            fresh_quote = quote_price is not None
             try:
                 price = float(price)
             except (TypeError, ValueError):
                 price = float(row["last_price"])
+                fresh_quote = False
             if not np.isfinite(price) or price <= 0:
                 price = float(row["last_price"])
+                fresh_quote = False
             value = float(row["shares"]) * price
             market += value
             positions.loc[ridx, ["last_price", "market_value"]] = [price, value]
+            if fresh_quote:
+                positions.loc[ridx, "valuation_at"] = str(
+                    quote.get("valuation_at") or date
+                )
         cash = float(account["cash"])
         nav = cash + market
         if nav > 0 and len(group):
@@ -773,7 +927,10 @@ def snapshot_from_panel(as_of: str | None = None) -> pd.DataFrame:
     for _, row in latest.iterrows():
         price = pd.to_numeric(row.get("bond_price"), errors="coerce")
         if pd.notna(price) and price > 0:
-            quotes[str(row["bond_code"]).zfill(6)] = {"trade": float(price)}
+            quotes[str(row["bond_code"]).zfill(6)] = {
+                "trade": float(price),
+                "valuation_at": pd.Timestamp(row["date"]).date().isoformat(),
+            }
     return snapshot_nav(mark_date, quotes=quotes, source="PANEL_CLOSE")
 
 

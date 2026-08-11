@@ -540,7 +540,9 @@ class TargetedExchangeQueryTest(unittest.TestCase):
         old.loc[0, "download_status"] = "PARSED"
         old.loc[0, "download_url"] = "https://mirror.example/a.pdf"
         old.loc[0, "pdf_sha256"] = "abc123"
-        old.loc[0, "text_chars"] = 4321
+        # Metadata is normalised to strings; keep the fixture compatible with
+        # pandas 3's strict StringDtype assignment rules.
+        old.loc[0, "text_chars"] = "4321"
         old.loc[0, "parsed_at"] = "2026-08-03T12:00:00+08:00"
         old.loc[0, "error"] = ""
         fresh = _normalise_records("SSE", "605368", "113000", [record])

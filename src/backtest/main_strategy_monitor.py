@@ -13,6 +13,12 @@ import numpy as np
 import pandas as pd
 
 from src.backtest.metrics import TRADING_DAYS
+from src.paper_trading.realistic_account import (
+    EVIDENCE_LIVE_PROXY,
+    EVIDENCE_RECONSTRUCTION,
+    EVIDENCE_UNCLASSIFIED,
+    classify_fill_evidence,
+)
 
 WINDOW_WEEKS = (13, 26, 52)
 ACTIVE_ORDER_STATUSES = frozenset({"PLANNED", "PARTIAL"})
@@ -465,6 +471,10 @@ def _paper_fill_metrics(
     strategy: str,
 ) -> dict:
     empty = {
+        "ledger_fill_records": 0,
+        "live_proxy_fill_records": 0,
+        "reconstruction_fill_records": 0,
+        "unclassified_fill_records": 0,
         "fill_records": 0,
         "filled_orders": 0,
         "filled_gross_amount": 0.0,
@@ -485,6 +495,31 @@ def _paper_fill_metrics(
     ].copy()
     if fills.empty:
         return empty
+    if "evidence_class" not in fills.columns:
+        fills["evidence_class"] = ""
+    fills["evidence_class"] = fills.apply(
+        lambda row: classify_fill_evidence(
+            row.get("evidence_class", ""),
+            notes=row.get("notes", ""),
+            price_source=row.get("price_source", ""),
+        ),
+        axis=1,
+    )
+    evidence_counts = {
+        "ledger_fill_records": int(len(fills)),
+        "live_proxy_fill_records": int(
+            fills["evidence_class"].eq(EVIDENCE_LIVE_PROXY).sum()
+        ),
+        "reconstruction_fill_records": int(
+            fills["evidence_class"].eq(EVIDENCE_RECONSTRUCTION).sum()
+        ),
+        "unclassified_fill_records": int(
+            fills["evidence_class"].eq(EVIDENCE_UNCLASSIFIED).sum()
+        ),
+    }
+    fills = fills[fills["evidence_class"].eq(EVIDENCE_LIVE_PROXY)].copy()
+    if fills.empty:
+        return {**empty, **evidence_counts}
     fills["price"] = pd.to_numeric(fills["price"], errors="coerce")
     fills["gross_amount"] = pd.to_numeric(fills["gross_amount"], errors="coerce")
     fills = fills.dropna(subset=["price", "gross_amount"])
@@ -533,6 +568,7 @@ def _paper_fill_metrics(
     calendar_lags = calendar_lags[calendar_lags >= 0]
 
     return {
+        **evidence_counts,
         "fill_records": int(len(fills)),
         "filled_orders": int(fills["order_id"].nunique()),
         "filled_gross_amount": round(float(fills["gross_amount"].sum()), 2),

@@ -985,7 +985,17 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, prev_close_ff, raw_close,
 
     traded_value = 0.0
     cost = 0.0
-    tw_sum = sum(target_weights.values()) if target_weights is not None else 0.0
+    # Suspended holdings already consume ``stuck_val``.  Only compare the
+    # weights of tradable targets with the remaining allocatable capital;
+    # including a suspended target here would deduct its value twice and
+    # mechanically sell down the other targets.
+    tradable_tw_sum = (
+        sum(
+            weight for code, weight in target_weights.items()
+            if str(code) in tradable_set
+        )
+        if target_weights is not None else 0.0
+    )
     union = set(map(str, target)) | {b for b in shares[shares != 0].index if b in tradable_set}
     if retry_only is not None:
         allowed = (
@@ -999,8 +1009,8 @@ def _rebalance(d, sd, shares, cash, open_px, close_ff, prev_close_ff, raw_close,
     def _desired_value(code: str, op: float) -> float:
         if target_weights is not None:
             scale = 1.0
-            if port_val > 0 and tw_sum > 0:
-                desired_total = port_val * tw_sum
+            if port_val > 0 and tradable_tw_sum > 0:
+                desired_total = port_val * tradable_tw_sum
                 if desired_total > alloc_base:
                     scale = alloc_base / desired_total if desired_total > 0 else 0.0
             value = port_val * float(target_weights.get(str(code), 0.0)) * scale

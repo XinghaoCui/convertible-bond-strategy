@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from src.backtest.formal_contract import load_formal_terminal_context
 from src.backtest.loader import aligned_wides
 from src.backtest.portfolio import topn_target_builder
 from src.backtest.recent_attribution import (
@@ -43,11 +44,6 @@ from src.backtest.run_factor_library_ic import (
 from src.backtest.run_factor_master_table import account_segments
 from src.backtest.runner import run_cb_backtest
 from src.config import REPORTS_DIR, ensure_dirs
-from src.data.corporate_actions import (
-    load_account_dependent_recovery,
-    load_history,
-    load_verified_last_trade_dates,
-)
 from src.strategy.filters import main_strategy_eligible
 from src.strategy.signals import make_score
 from src.strategy.stock_classic_factors import (
@@ -228,16 +224,15 @@ def _run_strict_accounts(
     eligible: pd.DataFrame,
     score: pd.DataFrame,
 ) -> dict:
-    """Run 10/20/50bp only after IC and statistical gates pass."""
+    """Run terminal-safe continuous-weight paths after all research gates."""
     panel_end = raw.dropna(how="all").index.max()
     try:
-        actions = load_history(
-            require_complete=True,
-            start=pd.Timestamp(raw.index.min()),
-            through=pd.Timestamp(panel_end),
+        context = load_formal_terminal_context(
+            pd.DatetimeIndex(raw.loc[:panel_end].index),
         )
-        recoveries = load_account_dependent_recovery()
-        last_trade_dates = load_verified_last_trade_dates()
+        actions = context["corporate_actions"]
+        recoveries = context["account_dependent_recovery"]
+        last_trade_dates = context["last_trade_date"]
     except Exception as exc:
         return {
             "status": "BLOCKED_TERMINAL_DATA",
@@ -285,7 +280,13 @@ def _run_strict_accounts(
             "errors": errors,
             "discarded_cost_results": len(costs),
         }
-    return {"status": "TESTED", "costs": costs, "errors": []}
+    return {
+        "status": "HISTORICAL_CONTINUOUS_WEIGHT_TESTED",
+        "account_model": "continuous_weight_research_path",
+        "executable_account": False,
+        "costs": costs,
+        "errors": [],
+    }
 
 
 def _json_safe(value):
@@ -562,6 +563,17 @@ def run(*, report_date: str = REPORT_DATE) -> dict:
                     "historical_holdout_2025_plus"
                 ],
             },
+            incremental={
+                "years_2023_2024": result["relationships"]["incremental_ic"][
+                    "historical_validation_2023_2024"
+                ],
+                "from_2023": result["relationships"]["incremental_ic"][
+                    "from_2023"
+                ],
+                "from_2025": result["relationships"]["incremental_ic"][
+                    "historical_holdout_2025_plus"
+                ],
+            },
         )
         result["statistical_veto"] = batch_statistical_veto(result)
         if account_research_allowed(result["gate"], result["statistical_veto"]):
@@ -576,8 +588,8 @@ def run(*, report_date: str = REPORT_DATE) -> dict:
             result["status"] = result["account"]["status"]
             result["conclusion"] = (
                 "通过IC与统计闸门；账户结果仅为历史研究候选，不自动接入策略。"
-                if result["status"] == "TESTED"
-                else "通过IC闸门，但严格终值或账户测试被阻断，不发布代理业绩。"
+                if result["status"] == "HISTORICAL_CONTINUOUS_WEIGHT_TESTED"
+                else "通过IC闸门，但严格终值或历史路径测试被阻断，不发布代理业绩。"
             )
         else:
             result["account"] = {

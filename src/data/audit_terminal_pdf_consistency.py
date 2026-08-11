@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import io
 import json
 import os
 import re
@@ -26,6 +27,13 @@ from src.data.build_terminal_review_queue import (
     candidate_fingerprint,
 )
 from src.data.extract_corporate_action_pdf import SUPPORTED_PARSER_VERSIONS
+from src.data.file_lock import exclusive_artifact_lock
+from src.data.terminal_cash_date_resolutions import (
+    RESOLUTION_COLUMNS,
+    RESOLUTION_MANIFEST_PATH,
+    RESOLUTION_PATH,
+    load_resolutions,
+)
 
 AUDIT_PATH = DATA_DIR / "redemption" / "terminal_pdf_consistency_audit.csv"
 AUDIT_JSON_PATH = (
@@ -44,11 +52,15 @@ AUDIT_COLUMNS = [
     "gross_amount_max",
     "gross_amount_spread",
     "payment_dates",
+    "payment_date_resolution_id",
+    "resolved_payment_date",
     "delist_dates",
     "personal_net_values",
+    "personal_net_consistent",
     "amount_consistent",
     "payment_date_consistent",
     "delist_date_consistent",
+    "cash_effective_date_policy",
     "event_type_consistent",
     "personal_net_plausible",
     "has_implementation",
@@ -66,7 +78,7 @@ _FORMAL_KINDS = frozenset({
     "IDENTITY_FORMAL_REDEMPTION",
 })
 _REVIEWABLE_STATUSES = frozenset({"PENDING", "VERIFIED"})
-_COMPLETE_STAGES = frozenset({"IMPLEMENTATION", "RESULT"})
+_COMPLETE_STAGES = frozenset({"IMPLEMENTATION", "REMINDER", "RESULT"})
 _AMOUNT_TOLERANCE = 0.005
 
 
@@ -134,7 +146,13 @@ def _stage_date_valid(row: pd.Series) -> bool:
         return False
     day_offsets = (effective_dates - announcement).dt.days
     if stage == "IMPLEMENTATION":
-        return bool(day_offsets.between(0, 366).all())
+        # Date-only metadata cannot establish that a same-day notice was
+        # available before cash settlement or account valuation.
+        return bool(day_offsets.between(1, 366).all())
+    if stage == "REMINDER":
+        # A reminder can carry the complete implementation terms, but with
+        # date-only metadata it must be published strictly before payment.
+        return bool(day_offsets.between(1, 366).all())
     # Result notices can precede the formal delisting by several days.
     return bool(day_offsets.between(-31, 31).all())
 
@@ -143,10 +161,9 @@ def _valid_complete_rows(rows: pd.DataFrame) -> pd.Series:
     amounts = pd.to_numeric(
         rows["formal_cash_per_bond_gross"], errors="coerce"
     )
-    has_date = (
-        pd.to_datetime(rows["payment_date"], errors="coerce").notna()
-        | pd.to_datetime(rows["delist_date"], errors="coerce").notna()
-    )
+    has_date = pd.to_datetime(
+        rows["payment_date"], errors="coerce"
+    ).notna()
     valid_hash = rows["pdf_sha256"].map(
         lambda value: bool(_SHA256_RE.fullmatch(_text(value).lower()))
     )
@@ -165,9 +182,82 @@ def _valid_complete_rows(rows: pd.DataFrame) -> pd.Series:
     )
 
 
-def audit_pdf_consistency(queue: pd.DataFrame) -> pd.DataFrame:
+def _payment_date_resolution(
+    group: pd.DataFrame,
+    resolutions: pd.DataFrame,
+) -> tuple[str, str, str, str]:
+    """Return (resolution id, resolved date, excluded event id, error)."""
+    if resolutions.empty:
+        return "", "", "", ""
+    bond_code = _bond_code(group.iloc[0].get("bond_code"))
+    matches = resolutions[resolutions["bond_code"].eq(bond_code)]
+    if matches.empty:
+        return "", "", "", ""
+    if len(matches) != 1:
+        return "", "", "", "DUPLICATE_PAYMENT_DATE_RESOLUTION"
+    resolution = matches.iloc[0]
+    accepted = group[group["event_id"].eq(resolution["accepted_event_id"])]
+    conflicting = group[
+        group["event_id"].eq(resolution["conflicting_event_id"])
+    ]
+    if len(accepted) != 1 or len(conflicting) != 1:
+        return "", "", "", "RESOLUTION_EVENT_ID_MISMATCH"
+    accepted_row = accepted.iloc[0]
+    conflicting_row = conflicting.iloc[0]
+    exact_checks = (
+        _text(accepted_row["pdf_url"]) == resolution["accepted_pdf_url"],
+        _text(accepted_row["pdf_sha256"]).lower()
+        == resolution["accepted_pdf_sha256"],
+        _text(accepted_row["payment_date"])
+        == resolution["accepted_observed_value"],
+        _text(conflicting_row["pdf_url"])
+        == resolution["conflicting_pdf_url"],
+        _text(conflicting_row["pdf_sha256"]).lower()
+        == resolution["conflicting_pdf_sha256"],
+        _text(conflicting_row["payment_date"])
+        == resolution["conflicting_observed_value"],
+        resolution["resolved_value"]
+        == resolution["accepted_observed_value"],
+    )
+    if not all(exact_checks):
+        return "", "", "", "RESOLUTION_SOURCE_MISMATCH"
+    observed = set(_dates(group["payment_date"]))
+    expected = {
+        resolution["accepted_observed_value"],
+        resolution["conflicting_observed_value"],
+    }
+    if observed != expected:
+        return "", "", "", "RESOLUTION_DATE_SET_MISMATCH"
+    accepted_announcement = pd.to_datetime(
+        accepted_row["announcement_date"], errors="coerce"
+    )
+    resolved = pd.to_datetime(resolution["resolved_value"], errors="coerce")
+    if (
+        _text(accepted_row["event_stage"]) not in {"IMPLEMENTATION", "REMINDER"}
+        or pd.isna(accepted_announcement)
+        or pd.isna(resolved)
+        or accepted_announcement >= resolved
+    ):
+        return "", "", "", "RESOLUTION_CAUSALITY_MISMATCH"
+    return (
+        resolution["resolution_id"],
+        resolution["resolved_value"],
+        resolution["conflicting_event_id"],
+        "",
+    )
+
+
+def audit_pdf_consistency(
+    queue: pd.DataFrame,
+    resolutions: pd.DataFrame | None = None,
+) -> pd.DataFrame:
     """Return one review-only consistency row per formal-exit bond."""
     _require_columns(queue)
+    resolution_rows = (
+        resolutions.reindex(columns=RESOLUTION_COLUMNS).fillna("").copy()
+        if isinstance(resolutions, pd.DataFrame)
+        else pd.DataFrame(columns=RESOLUTION_COLUMNS)
+    )
     rows = queue.copy().fillna("")
     rows["bond_code"] = rows["bond_code"].map(_bond_code)
     rows = rows[
@@ -196,8 +286,25 @@ def audit_pdf_consistency(queue: pd.DataFrame) -> pd.DataFrame:
             gross and spread <= _AMOUNT_TOLERANCE
         )
         payment_consistent = len(payment_dates) <= 1
+        resolution_id = ""
+        resolved_payment_date = ""
+        excluded_resolution_event_id = ""
+        resolution_error = ""
+        if not payment_consistent:
+            (
+                resolution_id,
+                resolved_payment_date,
+                excluded_resolution_event_id,
+                resolution_error,
+            ) = _payment_date_resolution(group, resolution_rows)
+            if resolution_id and not resolution_error:
+                payment_consistent = True
         delist_consistent = len(delist_dates) <= 1
         event_type_consistent = len(event_types) == 1
+        personal_net_consistent = bool(
+            not personal_net
+            or max(personal_net) - min(personal_net) <= _AMOUNT_TOLERANCE
+        )
         personal_net_plausible = True
         if personal_net and gross:
             reference_gross = float(np.median(gross))
@@ -207,6 +314,10 @@ def audit_pdf_consistency(queue: pd.DataFrame) -> pd.DataFrame:
             )
 
         complete = _valid_complete_rows(group)
+        if excluded_resolution_event_id:
+            # This document proves the frozen typo pattern, but its raw date
+            # cannot count as a complete cash-settlement record.
+            complete &= ~group["event_id"].eq(excluded_resolution_event_id)
         complete_count = int(complete.sum())
         complete_implementation_count = int(
             (complete & group["event_stage"].eq("IMPLEMENTATION")).sum()
@@ -276,8 +387,12 @@ def audit_pdf_consistency(queue: pd.DataFrame) -> pd.DataFrame:
             reasons.append("GROSS_AMOUNT_IMPLAUSIBLE")
         if not payment_consistent:
             reasons.append("PAYMENT_DATE_CONFLICT")
+        if resolution_error:
+            reasons.append(resolution_error)
         if not delist_consistent:
             reasons.append("DELIST_DATE_CONFLICT")
+        if not personal_net_consistent:
+            reasons.append("PERSONAL_NET_AMOUNT_CONFLICT")
         if not personal_net_plausible:
             reasons.append("PERSONAL_NET_PARSER_ANOMALY")
         if complete_count == 0:
@@ -309,11 +424,15 @@ def audit_pdf_consistency(queue: pd.DataFrame) -> pd.DataFrame:
             "gross_amount_max": gross_max,
             "gross_amount_spread": spread,
             "payment_dates": "|".join(payment_dates),
+            "payment_date_resolution_id": resolution_id,
+            "resolved_payment_date": resolved_payment_date,
             "delist_dates": "|".join(delist_dates),
             "personal_net_values": _format_numbers(personal_net),
+            "personal_net_consistent": personal_net_consistent,
             "amount_consistent": amount_consistent,
             "payment_date_consistent": payment_consistent,
             "delist_date_consistent": delist_consistent,
+            "cash_effective_date_policy": "PAYMENT_DATE_REQUIRED",
             "event_type_consistent": event_type_consistent,
             "personal_net_plausible": personal_net_plausible,
             "has_implementation": has_implementation,
@@ -336,7 +455,7 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _atomic_csv(frame: pd.DataFrame, path: Path) -> None:
+def _write_csv_temporary(frame: pd.DataFrame, path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
         mode="w",
@@ -348,10 +467,13 @@ def _atomic_csv(frame: pd.DataFrame, path: Path) -> None:
     ) as handle:
         temp_path = Path(handle.name)
         frame.to_csv(handle, index=False)
-    os.replace(temp_path, path)
+    return temp_path
 
 
-def _atomic_json(payload: dict[str, object], path: Path) -> None:
+def _write_json_temporary(
+    payload: dict[str, object],
+    path: Path,
+) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
         mode="w",
@@ -362,7 +484,38 @@ def _atomic_json(payload: dict[str, object], path: Path) -> None:
     ) as handle:
         temp_path = Path(handle.name)
         json.dump(payload, handle, ensure_ascii=False, indent=2)
-    os.replace(temp_path, path)
+    return temp_path
+
+
+def _semantic_sha256(frame: pd.DataFrame) -> str:
+    records = frame.fillna("").to_dict(orient="records")
+    encoded = json.dumps(
+        records,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _snapshot_id(
+    *,
+    queue_sha256: str,
+    resolution_semantic_sha256: str,
+    audit_csv_sha256: str,
+    audit_semantic_sha256: str,
+) -> str:
+    encoded = json.dumps(
+        {
+            "audit_csv_sha256": audit_csv_sha256,
+            "audit_semantic_sha256": audit_semantic_sha256,
+            "queue_sha256": queue_sha256,
+            "resolution_semantic_sha256": resolution_semantic_sha256,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("ascii")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def run(
@@ -370,34 +523,109 @@ def run(
     queue_path: Path = REVIEW_QUEUE_PATH,
     output_path: Path = AUDIT_PATH,
     json_path: Path = AUDIT_JSON_PATH,
+    resolution_path: Path = RESOLUTION_PATH,
+    resolution_manifest_path: Path = RESOLUTION_MANIFEST_PATH,
 ) -> dict[str, object]:
-    queue = pd.read_csv(queue_path, dtype=str, keep_default_na=False)
-    audit = audit_pdf_consistency(queue)
-    _atomic_csv(audit, output_path)
+    queue_path = Path(queue_path)
+    output_path = Path(output_path)
+    json_path = Path(json_path)
+    if output_path.resolve() == json_path.resolve():
+        raise ValueError("audit CSV and JSON outputs must be different files")
+    if queue_path.resolve() in {output_path.resolve(), json_path.resolve()}:
+        raise ValueError("review queue must be distinct from audit outputs")
 
-    counts = {
-        str(key): int(value)
-        for key, value in audit["audit_status"].value_counts().items()
-    }
-    blocked = audit[audit["audit_status"].str.startswith("BLOCKED")]
-    payload: dict[str, object] = {
-        "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
-        "queue_path": str(queue_path.resolve()),
-        "queue_sha256": _sha256(queue_path),
-        "bond_count": int(len(audit)),
-        "status_counts": counts,
-        "blocked_bond_count": int(len(blocked)),
-        "blocked_bonds": blocked[
-            ["bond_code", "audit_reasons"]
-        ].to_dict(orient="records"),
-        "boundary": (
-            "READY means parser outputs agree enough for human review only. "
-            "It never promotes cash or creates an executable terminal value."
-        ),
-        "audit_csv": str(output_path.resolve()),
-    }
-    _atomic_json(payload, json_path)
-    return payload
+    csv_tmp: Path | None = None
+    json_tmp: Path | None = None
+    with exclusive_artifact_lock(output_path):
+        with exclusive_artifact_lock(queue_path):
+            queue_bytes = queue_path.read_bytes()
+            queue_sha256 = hashlib.sha256(queue_bytes).hexdigest()
+            queue = pd.read_csv(
+                io.BytesIO(queue_bytes),
+                dtype=str,
+                keep_default_na=False,
+            )
+            resolutions = load_resolutions(
+                resolution_path,
+                resolution_manifest_path,
+                required=False,
+            )
+            audit = audit_pdf_consistency(queue, resolutions)
+
+            counts = {
+                str(key): int(value)
+                for key, value in audit[
+                    "audit_status"
+                ].value_counts().items()
+            }
+            blocked = audit[
+                audit["audit_status"].str.startswith("BLOCKED")
+            ]
+            resolution_sha256 = (
+                _sha256(Path(resolution_path))
+                if not resolutions.empty
+                else ""
+            )
+            resolution_semantic_sha256 = (
+                _semantic_sha256(
+                    resolutions.reindex(columns=RESOLUTION_COLUMNS)
+                )
+                if not resolutions.empty
+                else ""
+            )
+            try:
+                csv_tmp = _write_csv_temporary(audit, output_path)
+                audit_csv_sha256 = _sha256(csv_tmp)
+                audit_semantic_sha256 = _semantic_sha256(audit)
+                payload: dict[str, object] = {
+                    "generated_at": dt.datetime.now().isoformat(
+                        timespec="seconds"
+                    ),
+                    "queue_path": str(queue_path.resolve()),
+                    "queue_sha256": queue_sha256,
+                    "bond_count": int(len(audit)),
+                    "status_counts": counts,
+                    "blocked_bond_count": int(len(blocked)),
+                    "blocked_bonds": blocked[
+                        ["bond_code", "audit_reasons"]
+                    ].to_dict(orient="records"),
+                    "boundary": (
+                        "READY means parser outputs agree enough for human "
+                        "review only. It never promotes cash or creates an "
+                        "executable terminal value."
+                    ),
+                    "audit_csv": str(output_path.resolve()),
+                    "audit_csv_sha256": audit_csv_sha256,
+                    "audit_semantic_sha256": audit_semantic_sha256,
+                    "terminal_date_resolution_path": (
+                        str(Path(resolution_path).resolve())
+                        if not resolutions.empty
+                        else ""
+                    ),
+                    "terminal_date_resolution_sha256": resolution_sha256,
+                    "terminal_date_resolution_semantic_sha256": (
+                        resolution_semantic_sha256
+                    ),
+                }
+                payload["snapshot_id"] = _snapshot_id(
+                    queue_sha256=queue_sha256,
+                    resolution_semantic_sha256=(
+                        resolution_semantic_sha256
+                    ),
+                    audit_csv_sha256=audit_csv_sha256,
+                    audit_semantic_sha256=audit_semantic_sha256,
+                )
+                json_tmp = _write_json_temporary(payload, json_path)
+                os.replace(csv_tmp, output_path)
+                csv_tmp = None
+                os.replace(json_tmp, json_path)
+                json_tmp = None
+                return payload
+            finally:
+                if csv_tmp is not None:
+                    csv_tmp.unlink(missing_ok=True)
+                if json_tmp is not None:
+                    json_tmp.unlink(missing_ok=True)
 
 
 def main() -> None:
@@ -405,11 +633,19 @@ def main() -> None:
     parser.add_argument("--queue", type=Path, default=REVIEW_QUEUE_PATH)
     parser.add_argument("--output", type=Path, default=AUDIT_PATH)
     parser.add_argument("--json", type=Path, default=AUDIT_JSON_PATH)
+    parser.add_argument("--resolutions", type=Path, default=RESOLUTION_PATH)
+    parser.add_argument(
+        "--resolution-manifest",
+        type=Path,
+        default=RESOLUTION_MANIFEST_PATH,
+    )
     args = parser.parse_args()
     payload = run(
         queue_path=args.queue,
         output_path=args.output,
         json_path=args.json,
+        resolution_path=args.resolutions,
+        resolution_manifest_path=args.resolution_manifest,
     )
     print(json.dumps(payload, ensure_ascii=False, indent=2))
 

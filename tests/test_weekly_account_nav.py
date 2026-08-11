@@ -44,7 +44,8 @@ def _fills(rows: list[dict] | None = None) -> pd.DataFrame:
     columns = [
         "fill_id", "order_id", "signal_date", "execution_date", "strategy",
         "bond_code", "bond_name", "action", "price", "shares",
-        "gross_amount", "fee", "price_source", "status", "reason", "notes",
+        "gross_amount", "fee", "price_source", "evidence_class", "status",
+        "reason", "notes",
     ]
     return pd.DataFrame(rows or [], columns=columns)
 
@@ -133,7 +134,7 @@ class WeeklyAccountNavTest(unittest.TestCase):
                 "action": "SELL", "price": 110.0, "shares": 100,
                 "gross_amount": sell_gross, "fee": sell_fee,
                 "price_source": "ask", "status": "FILLED", "reason": "filled",
-                "notes": "",
+                "evidence_class": weekly.EVIDENCE_LIVE_PROXY, "notes": "",
             },
             {
                 "fill_id": "buy-1", "order_id": "o-buy",
@@ -142,6 +143,7 @@ class WeeklyAccountNavTest(unittest.TestCase):
                 "action": "BUY", "price": 120.0, "shares": 50,
                 "gross_amount": buy_gross, "fee": buy_fee,
                 "price_source": "bid", "status": "PARTIAL",
+                "evidence_class": weekly.EVIDENCE_RECONSTRUCTION,
                 "reason": "capacity_or_cash_partial", "notes": "",
             },
         ])
@@ -193,10 +195,93 @@ class WeeklyAccountNavTest(unittest.TestCase):
         )
         self.assertAlmostEqual(interval["other_cash_flow"], 0.0, places=8)
         self.assertEqual(interval["cash_reconciliation"], "MATCHED_FILLS")
+        self.assertEqual(interval["fill_count"], 2)
+        self.assertEqual(interval["live_proxy_fill_count"], 1)
+        self.assertEqual(interval["reconstruction_fill_count"], 1)
+        self.assertEqual(interval["unclassified_fill_count"], 0)
         self.assertEqual(interval["partial_fill_count"], 1)
         self.assertEqual(int(result.current_positions.iloc[0]["shares"]), 50)
         self.assertEqual(result.pending_summary["active_remaining_shares"], 10_100)
         self.assertEqual(result.pending_summary["partial_order_count"], 1)
+
+    def test_legacy_fills_are_classified_without_new_column(self):
+        nav = _nav([
+            _nav_row(
+                "2026-07-09", 100_000.0, 100_000.0,
+                weekly.MIGRATION_SOURCE,
+            ),
+            _nav_row("2026-07-17", 99_997.40, 89_997.40, "PANEL_CLOSE"),
+        ])
+        legacy = _fills([{
+            "fill_id": "legacy-open", "order_id": "o",
+            "signal_date": "2026-07-09", "execution_date": "2026-07-10",
+            "strategy": "s", "bond_code": "110001", "bond_name": "A",
+            "action": "BUY", "price": 100.0, "shares": 100,
+            "gross_amount": 10_000.0, "fee": 2.6, "price_source": "open",
+            "status": "FILLED", "reason": "filled",
+            "notes": "REALISTIC_PAPER_OPEN(open@)",
+        }]).drop(columns="evidence_class")
+
+        result = weekly.build_weekly_account_nav(
+            "s",
+            accounts=_accounts(89_997.40),
+            positions=_positions([{
+                "strategy": "s", "bond_code": "110001", "bond_name": "A",
+                "shares": 100, "last_price": 100.0,
+                "market_value": 10_000.0, "current_weight": 0.1,
+                "target_weight": 0.1, "updated_at": "2026-07-10",
+            }]),
+            pending=_pending(), fills=legacy, nav=nav,
+        )
+
+        interval = result.intervals.iloc[-1]
+        self.assertEqual(interval["fill_count"], 1)
+        self.assertEqual(interval["live_proxy_fill_count"], 0)
+        self.assertEqual(interval["reconstruction_fill_count"], 1)
+        self.assertEqual(interval["cash_reconciliation"], "MATCHED_FILLS")
+
+    def test_empty_legacy_fill_frame_without_evidence_column_is_compatible(self):
+        nav = _nav([
+            _nav_row(
+                "2026-07-09", 100_000.0, 100_000.0,
+                weekly.MIGRATION_SOURCE,
+            ),
+            _nav_row("2026-07-17", 100_000.0, 100_000.0, "PANEL_CLOSE"),
+        ])
+        legacy_empty = _fills().drop(columns="evidence_class")
+
+        result = weekly.build_weekly_account_nav(
+            "s", accounts=_accounts(100_000.0), positions=_positions(),
+            pending=_pending(), fills=legacy_empty, nav=nav,
+        )
+
+        interval = result.intervals.iloc[-1]
+        self.assertEqual(interval["fill_count"], 0)
+        self.assertEqual(interval["live_proxy_fill_count"], 0)
+        self.assertEqual(interval["reconstruction_fill_count"], 0)
+
+    def test_unknown_explicit_evidence_class_fails_closed(self):
+        fills = _fills([{
+            "fill_id": "bad", "order_id": "o",
+            "signal_date": "2026-07-09", "execution_date": "2026-07-10",
+            "strategy": "s", "bond_code": "110001", "bond_name": "A",
+            "action": "BUY", "price": 100.0, "shares": 100,
+            "gross_amount": 10_000.0, "fee": 2.6, "price_source": "open",
+            "evidence_class": "UNREVIEWED", "status": "FILLED",
+            "reason": "filled", "notes": "",
+        }])
+
+        with self.assertRaisesRegex(
+            weekly.AccountLedgerError, "invalid evidence classes",
+        ):
+            weekly.build_weekly_account_nav(
+                "s", accounts=_accounts(89_997.40), positions=_positions(),
+                pending=_pending(), fills=fills,
+                nav=_nav([_nav_row(
+                    "2026-07-09", 100_000.0, 100_000.0,
+                    weekly.MIGRATION_SOURCE,
+                )]),
+            )
 
     def test_cash_idle_is_not_scaled_to_full_investment(self):
         nav = _nav([

@@ -243,6 +243,22 @@ def _normalise_existing(existing: pd.DataFrame | None) -> pd.DataFrame:
     if invalid:
         raise ValueError(f"review queue has invalid review_status: {invalid}")
     out["review_status"] = statuses.where(statuses.ne(""), "PENDING")
+    valid_identity = out["event_id"].ne("") & out["pdf_sha256"].map(
+        lambda value: bool(_SHA256_RE.fullmatch(value))
+    )
+    duplicate_identity = out.loc[valid_identity].duplicated(
+        ["event_id", "pdf_sha256"],
+        keep=False,
+    )
+    if duplicate_identity.any():
+        duplicate_keys = sorted({
+            (row["event_id"], row["pdf_sha256"])
+            for _, row in out.loc[valid_identity].loc[duplicate_identity].iterrows()
+        })
+        raise ValueError(
+            "existing review queue has duplicate (event_id, pdf_sha256) "
+            f"identities: {duplicate_keys}"
+        )
     return out
 
 
@@ -584,6 +600,32 @@ def _deduplicate_pdf_sources(frame: pd.DataFrame) -> pd.DataFrame:
         if len(group) == 1:
             selected.append(group.iloc[0])
             continue
+        current = group[
+            group["parser_version"].eq(PARSER_VERSION)
+            & group["parse_status"].eq("PARSED_NEEDS_REVIEW")
+            & group["pdf_sha256"].str.lower().str.fullmatch(r"[0-9a-f]{64}")
+        ]
+        if len(current) == 1:
+            canonical = current.iloc[0]
+            source_columns = (
+                "announcement_id",
+                "bond_code",
+                "event_type",
+                "pdf_url",
+                "pdf_sha256",
+            )
+            source_compatible = all(
+                not _text(value)
+                or _text(value).lower() == _text(canonical[column]).lower()
+                for column in source_columns
+                for value in group[column]
+            )
+            if source_compatible:
+                # A reviewed parser upgrade may deliberately correct fields
+                # extracted from the exact same PDF bytes. The new row is the
+                # only authority; the review fingerprint will still reset.
+                selected.append(canonical)
+                continue
         conflict = any(
             not _equivalent_pdf_value(column, left, right)
             for column in _DUPLICATE_CONSISTENCY_COLUMNS
