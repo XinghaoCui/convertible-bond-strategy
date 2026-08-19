@@ -14,8 +14,8 @@
 > 已推进至2026-08-04，官方公告也刷新至2026-08-04。最新页面为
 > `reports/dashboard_2026-08-05.html`。历史研究段实际展示双低主策略和双低深度价值的严格终值曲线；
 > 固定逆波动率组合`RP_three`因34只历史持仓券缺可靠终值而`BLOCKED`，不是三条曲线整体回退。
-> `CB_AutoFills`与`CB_EveningLoop`两个Windows计划任务已重新注册并处于待执行状态，但尚待下一次
-> 计划触发成功后才能写成“恢复运行”。08-03的54笔OPEN记录是错过实时窗口后按官方开盘价完成的
+> 2026-08-20已按用户要求删除`CB_AutoFills`与`CB_EveningLoop`两个Windows计划任务、注册脚本和
+> 批处理启动器。底层模块只允许手工运行。08-03的54笔OPEN记录是错过实时窗口后按官方开盘价完成的
 > 一次性历史重建，只维持账本连续性，不是真实成交、实时纸面成交或滑点校准证据。
 
 以下为2026-08-02当日历史快照：周日没有新增交易日，本轮没有写入纸面账本、没有补造周末净值，
@@ -541,21 +541,14 @@ actual_amount  真实成交金额，更新持仓权重的成交比例要用这�
 
 另外把 status 改成 FILLED（全部成交）、PARTIAL（部分成交）或 SKIPPED（没买到）；未成交时在 reason 里写原因。slippage_bp 留空即可，复盘脚本会用计划价和实际价按上面成交日志一节的公式自己算。
 
-### 自动闭环（2026-08-05已重新注册，待首轮成功验证）：两个Windows计划任务
+### 自动闭环已删除（2026-08-20）
 
-代码已具备完整自动闭环能力。**2026-08-05按用户指示已重新注册两个任务**（CB_EveningLoop
-每交易日20:00、CB_AutoFills每交易日09:35，均带电池启动/错过补跑/睡眠唤醒）。注册成功不等于
-运行成功；必须等两个任务各自完成一次计划触发，并核对退出码和新日志后再更新状态。以后如需再次
-注册或注销，命令如下（卸载命令见脚本头部注释）：
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File platforms\windows\register_auto_fills.ps1
-```
-
-它注册两个任务：
+`CB_EveningLoop`和`CB_AutoFills`已经从Windows计划任务中注销，注册脚本及两个批处理启动器也已删除。
+电脑不再于09:35自动抓盘口，也不再于20:00自动更新数据。底层Python模块保留用于历史复现和显式
+手工运行，不会自行启动：
 
 ```text
-CB_EveningLoop  每天 20:00  晚间闭环 src.paper_trading.evening_loop：
+手工晚间闭环  py -3.14 -B -m src.paper_trading.evening_loop：
   先跑 fetch_cb_list -> fetch_redemption_announcements 刷新强赎证据；后者内部独立查询
   CNInfo、SSE、SZSE，任一家失败都不会推进共同覆盖状态；交易日再继续
   fetch_daily -> build_panel ->
@@ -567,14 +560,10 @@ CB_EveningLoop  每天 20:00  晚间闭环 src.paper_trading.evening_loop：
   带上只是多读盘不重抓）。任何一步失败立即停链，坏数据不往下传，修复后重跑同一条
   命令即可。另有一道守门：同一 (信号日, 策略) 的订单只生成一次（数据源没出新交易日
   时重复跑不会重出订单，防订单号与已记账成交撞车），--regenerate 可强制重出。
-  日志 data/paper/evening_loop.log。
-CB_AutoFills    每天 09:35  自动记录真实成交价 src.paper_trading.auto_fills（见下）。
-  日志 data/paper/auto_fills.log。
+手工盘口记录    py -3.14 -B -m src.paper_trading.auto_fills
 ```
 
-两个脚本都读取交易日历（日历本地缓存 30 天）。`CB_AutoFills` 在非交易日退出；`CB_EveningLoop`
-在非交易日仍先刷新强赎证据，再跳过行情、面板和信号步骤。机器要求到点处于开机或睡眠状态
-（睡眠会被唤醒；彻底关机后错过 09:35 实时窗口，不再自动用今开价补造历史成交）。
+手工命令仍读取交易日历并遵守实时窗口、数据闸门和强赎守门；错过窗口不会用今开价补造历史成交。
 
 频率守门：交易日历用于判断每个 `W-FRI` 周期的最后一个真实交易日，正常周通常是周五，节前缩短周可能是周四或更早。若日历不可用，系统保守只认周五，宁可少调一次，也不会退化成每天调仓。`generate_signals` 的手工单策略入口仍可用于每日研究快照；自动 `run_daily` 才强制 `weekly_only=True`。
 
@@ -799,7 +788,8 @@ py -3.14 -B -m src.paper_trading.realistic_account --repair-duplicate-pending-id
     净值连续性，必须从真实成交率、滑点分布和容量参数校准样本中排除。
 ```
 
-2026-08-05两个计划任务已重新注册并等待首轮成功验证。07-31名单已按用户指示生成08-03开盘的
+历史记录：2026-08-05曾注册两个计划任务并等待首轮验证；这两个任务及启动器已于2026-08-20删除。
+07-31名单曾按用户指示生成08-03开盘的
 54笔历史重建记录（OPEN模式、官方开盘价加减12bp，仅此次事后补跑），计划中的CB_AutoFills
 每交易日09:35按实时SPOT口径成交、
 错过窗口仍保留未成交不事后补价。继续积累 `fills_realistic.csv` 和失败原因，用可验证的实时成交
