@@ -1,0 +1,52 @@
+{
+  "calendar": {
+    "start": "2007-07-12",
+    "end": "2026-08-12",
+    "n_trading_days": 4638
+  },
+  "cb": {
+    "n_codes": 1030,
+    "n_rows": 775942,
+    "history_len": {
+      "min": 1,
+      "median": 731,
+      "max": 1932
+    },
+    "updated_to_latest": 305,
+    "latest_date": "2026-08-12",
+    "n_with_suspension_gaps": 192,
+    "suspension_examples": {
+      "125572": 822,
+      "125528": 806,
+      "126006": 309,
+      "113008": 260,
+      "126010": 238,
+      "115003": 226,
+      "126009": 212,
+      "126013": 173
+    }
+  },
+  "stock": {
+    "n_codes": 884,
+    "n_rows": 1629384,
+    "history_len": {
+      "min": 404,
+      "median": 2057,
+      "max": 2089
+    },
+    "updated_to_latest": 320,
+    "latest_date": "2026-08-12",
+    "n_with_suspension_gaps": 265,
+    "suspension_examples": {
+      "600745": 170,
+      "300197": 157,
+      "002408": 109,
+      "300740": 100,
+      "300586": 92,
+      "603690": 91,
+      "300491": 89,
+      "603501": 86
+    }
+  },
+  "alignable_note": "转债与正股均有日线的标的，可重算历史转股溢价率（后续步骤）"
+}

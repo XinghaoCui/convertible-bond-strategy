@@ -1,0 +1,269 @@
+{
+  "report_name": "主策略13/26/52周固定监控",
+  "strategy": "baseline_buffer",
+  "requested_as_of": "2026-08-04",
+  "common_as_of": "2026-08-04",
+  "generated_at": "2026-08-05T15:11:57+08:00",
+  "strategy_version": "baseline_buffer_v2026-07-05",
+  "config_hash": "65e2ddfcad01",
+  "git": {
+    "commit": "e93ee1c",
+    "dirty": true
+  },
+  "parameters": {
+    "n_hold": 20,
+    "frequency": "weekly",
+    "buffer_mult": 2.0,
+    "cost_bps_one_way": 10.0,
+    "eligibility": "距到期不少于1年，正股价格不低于2元",
+    "execution": "信号日收盘冻结，下一交易日开盘成交",
+    "terminal_evidence": "strict",
+    "terminal_account_capital_cny": 100000,
+    "account_recovery_policy": "small_cash_tier_only_fail_excess_v1"
+  },
+  "freshness": {
+    "panel_end": "2026-08-04",
+    "benchmark_end": "2026-08-04",
+    "paper_end": "2026-08-04",
+    "signal_end": "2026-07-31",
+    "historical_aligned": true,
+    "paper_aligned": true,
+    "status": "ALIGNED"
+  },
+  "state": {
+    "state": "YELLOW",
+    "label": "黄色",
+    "reason": "至少一个窗口绝对亏损且跑输基准，但中长期尚未同时确认；保持规则冻结并继续归因观察。"
+  },
+  "monitor_status": {
+    "status": "WATCH",
+    "label": "观察",
+    "reason": "至少一个窗口绝对亏损且跑输基准，但中长期尚未同时确认；保持规则冻结并继续归因观察。"
+  },
+  "windows": {
+    "13": {
+      "available": true,
+      "weeks": 13,
+      "target_start": "2026-05-05",
+      "start": "2026-04-30",
+      "end": "2026-08-04",
+      "calendar_days": 96,
+      "strategy_observations": 65,
+      "common_observations": 65,
+      "active_return_observations": 64,
+      "strategy_return_decimal": -0.017634048124383295,
+      "strategy_return_pct": -1.76,
+      "annualized_return_pct": -6.55,
+      "benchmark_return_pct": -2.68,
+      "geometric_excess_decimal": 0.009396369298706464,
+      "geometric_excess_pct": 0.94,
+      "max_drawdown_pct": -7.06,
+      "annualized_vol_pct": 9.48,
+      "sharpe": -0.67,
+      "calmar": -0.93,
+      "weekly_win_rate_pct": 42.86,
+      "best_week_pct": 4.56,
+      "worst_week_pct": -1.73,
+      "tracking_error_pct": 11.14,
+      "information_ratio": 0.29,
+      "turnover_pct": 341.41,
+      "rebalance_count": 26
+    },
+    "26": {
+      "available": true,
+      "weeks": 26,
+      "target_start": "2026-02-03",
+      "start": "2026-02-03",
+      "end": "2026-08-04",
+      "calendar_days": 182,
+      "strategy_observations": 120,
+      "common_observations": 120,
+      "active_return_observations": 119,
+      "strategy_return_decimal": -0.01688012152774987,
+      "strategy_return_pct": -1.69,
+      "annualized_return_pct": -3.36,
+      "benchmark_return_pct": -3.68,
+      "geometric_excess_decimal": 0.020701811468441855,
+      "geometric_excess_pct": 2.07,
+      "max_drawdown_pct": -8.45,
+      "annualized_vol_pct": 9.4,
+      "sharpe": -0.32,
+      "calmar": -0.4,
+      "weekly_win_rate_pct": 40.0,
+      "best_week_pct": 4.56,
+      "worst_week_pct": -1.73,
+      "tracking_error_pct": 11.08,
+      "information_ratio": 0.34,
+      "turnover_pct": 574.79,
+      "rebalance_count": 48
+    },
+    "52": {
+      "available": true,
+      "weeks": 52,
+      "target_start": "2025-08-05",
+      "start": "2025-08-05",
+      "end": "2026-08-04",
+      "calendar_days": 364,
+      "strategy_observations": 242,
+      "common_observations": 242,
+      "active_return_observations": 241,
+      "strategy_return_decimal": -0.01798228791903478,
+      "strategy_return_pct": -1.8,
+      "annualized_return_pct": -1.8,
+      "benchmark_return_pct": 7.99,
+      "geometric_excess_decimal": -0.09059833902142611,
+      "geometric_excess_pct": -9.06,
+      "max_drawdown_pct": -8.45,
+      "annualized_vol_pct": 8.38,
+      "sharpe": -0.18,
+      "calmar": -0.21,
+      "weekly_win_rate_pct": 45.1,
+      "best_week_pct": 4.56,
+      "worst_week_pct": -2.4,
+      "tracking_error_pct": 9.59,
+      "information_ratio": -1.05,
+      "turnover_pct": 981.85,
+      "rebalance_count": 89
+    }
+  },
+  "full_history": {
+    "start": "2018-09-04",
+    "end": "2026-08-04",
+    "years": 7.92,
+    "total_return_pct": 258.03,
+    "cagr_pct": 17.48,
+    "vol_pct": 12.28,
+    "sharpe": 1.38,
+    "max_drawdown_pct": -16.64,
+    "calmar": 1.05,
+    "by_year_pct": {
+      "2018": -0.58,
+      "2019": 43.79,
+      "2020": 36.16,
+      "2021": 36.0,
+      "2022": -1.96,
+      "2023": 0.6,
+      "2024": 25.59,
+      "2025": 10.73,
+      "2026": -1.4
+    },
+    "monthly_win_rate_pct": 61.05,
+    "avg_turnover_pct": 12.46,
+    "annual_turnover_pct": 768.41,
+    "excess": {
+      "benchmark_cagr_pct": 7.48,
+      "excess_cagr_pct": 10.0,
+      "benchmark_total_pct": 77.0,
+      "beta": 0.934,
+      "alpha_ann_pct": 9.73
+    }
+  },
+  "terminal_account_recovery": {
+    "policy": "small_cash_tier_only_fail_excess_v1",
+    "account_capital_cny": 100000,
+    "settled_events": [
+      {
+        "date": "2024-01-26",
+        "bond": "113578",
+        "event": "account_dependent_cash_tier_settled",
+        "event_id": "account_recovery_113578_1218958366_42d758aa706f",
+        "account_capital_cny": 100000.0,
+        "actual_bonds": 120.74228672916195,
+        "claim_per_bond_cny": 100.85068493,
+        "total_claim_cny": 12176.942316650431,
+        "cash_threshold_cny": 50500.0,
+        "cash_received_cny": 12176.942316650431,
+        "aggregation_scope": "PER_CREDITOR_ACROSS_SECURITIES_ACCOUNTS"
+      },
+      {
+        "date": "2024-02-01",
+        "bond": "128114",
+        "event": "account_dependent_cash_tier_settled",
+        "event_id": "account_recovery_128114_1219044123_a225ce2248bb",
+        "account_capital_cny": 100000.0,
+        "actual_bonds": 162.38139352067262,
+        "claim_per_bond_cny": 100.14,
+        "total_claim_cny": 16260.872747160156,
+        "cash_threshold_cny": 100000.0,
+        "cash_received_cny": 16260.872747160156,
+        "aggregation_scope": "PER_CREDITOR"
+      },
+      {
+        "date": "2026-02-12",
+        "bond": "127033",
+        "event": "account_dependent_cash_tier_settled",
+        "event_id": "account_recovery_127033_1224975372_2c75f0d9790c",
+        "account_capital_cny": 100000.0,
+        "actual_bonds": 212.50530763380075,
+        "claim_per_bond_cny": 100.63,
+        "total_claim_cny": 21384.409107189367,
+        "cash_threshold_cny": 50315.0,
+        "cash_received_cny": 21384.409107189367,
+        "aggregation_scope": "PER_CREDITOR"
+      }
+    ],
+    "failures": {}
+  },
+  "paper_account": {
+    "available": true,
+    "strategy": "baseline_buffer",
+    "start": "2026-07-09",
+    "end": "2026-08-04",
+    "observations": 10,
+    "covered_days": 26,
+    "nav": 101044.37,
+    "return_since_start_pct": 1.04,
+    "cash": 13594.27,
+    "cash_weight_pct": 13.45,
+    "active_orders": 0,
+    "active_remaining_shares": 0,
+    "failed_orders": 0,
+    "historical_failed_orders": 0,
+    "order_status_counts": {
+      "CANCELLED": 43,
+      "FILLED": 26
+    },
+    "ledger_fill_records": 26,
+    "live_proxy_fill_records": 11,
+    "reconstruction_fill_records": 15,
+    "unclassified_fill_records": 0,
+    "fill_records": 11,
+    "filled_orders": 11,
+    "filled_gross_amount": 37722.27,
+    "weighted_implementation_shortfall_bp": 230.03,
+    "latest_execution_date": "2026-07-15",
+    "median_calendar_lag_days": 5.0,
+    "max_calendar_lag_days": 5,
+    "fixed_windows": {
+      "13": {
+        "available": false,
+        "weeks": 13,
+        "reason": "现实账本历史不足"
+      },
+      "26": {
+        "available": false,
+        "weeks": 26,
+        "reason": "现实账本历史不足"
+      },
+      "52": {
+        "available": false,
+        "weeks": 52,
+        "reason": "现实账本历史不足"
+      }
+    },
+    "fixed_windows_available": false,
+    "fixed_windows_note": "现实账本覆盖不足全部固定窗口；缺失窗口不计算或外推纸面收益。"
+  },
+  "decision_rule": {
+    "green": "没有窗口同时绝对亏损且跑输基准，继续冻结规则跟踪",
+    "yellow": "至少一个窗口同时绝对亏损且跑输基准，但26周和52周未同时确认",
+    "red": "26周和52周同时绝对亏损且跑输基准，先归因后启动预注册优化"
+  },
+  "honest_boundaries": [
+    "历史研究曲线不是10万元整手现实账户，后者单独列示且当前覆盖不足13周。",
+    "窗口统一截至策略和基准的最后共同交易日，不对过期基准做跨日向前填充。",
+    "状态灯是研究触发器，不是自动交易指令，也不允许据此立即改参数。",
+    "账户分档重整券只在10万元独立模拟债权人的完整债权落入官方现金档时结算；超额即阻断。",
+    "历史研究曲线仍允许分数张，仅账户终值按10万元规模换算，不能冒充整手现实账户。"
+  ]
+}

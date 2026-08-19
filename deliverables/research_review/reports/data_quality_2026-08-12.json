@@ -1,0 +1,142 @@
+{
+  "snapshot_date": "2026-08-12",
+  "n_rows": 1047,
+  "n_active": 324,
+  "n_historical": 723,
+  "duplicate_bond_code": 0,
+  "missing_pct": {
+    "bond_code": 0.0,
+    "bond_price": 0.0,
+    "conv_premium_rate": 68.96,
+    "double_low_score": 68.96,
+    "rating": 0.19
+  },
+  "missing_pct_active": {
+    "bond_code": 0.0,
+    "bond_price": 0.0,
+    "conv_premium_rate": 0.31,
+    "double_low_score": 0.31,
+    "rating": 0.31
+  },
+  "coverage": {
+    "listed": 1039,
+    "in_redeem_universe": 317,
+    "in_spot_universe": 308
+  },
+  "price_anomalies": {
+    "below_min": 1,
+    "above_max": 10,
+    "non_positive": 0,
+    "samples": [
+      {
+        "bond_code": "118064",
+        "bond_name": "联瑞转债",
+        "bond_price": 409.662
+      },
+      {
+        "bond_code": "118058",
+        "bond_name": "微导转债",
+        "bond_price": 441.804
+      },
+      {
+        "bond_code": "123255",
+        "bond_name": "鼎龙转债",
+        "bond_price": 442.6
+      },
+      {
+        "bond_code": "123176",
+        "bond_name": "精测转2",
+        "bond_price": 470.0
+      },
+      {
+        "bond_code": "118030",
+        "bond_name": "睿创转债",
+        "bond_price": 547.38
+      },
+      {
+        "bond_code": "127037",
+        "bond_name": "银轮转债",
+        "bond_price": 559.0
+      },
+      {
+        "bond_code": "127096",
+        "bond_name": "泰坦转债",
+        "bond_price": 582.472
+      },
+      {
+        "bond_code": "113615",
+        "bond_name": "金诚转债",
+        "bond_price": 756.763
+      },
+      {
+        "bond_code": "123241",
+        "bond_name": "欧通转债",
+        "bond_price": 886.0
+      },
+      {
+        "bond_code": "123118",
+        "bond_name": "惠城转债",
+        "bond_price": 1000.005
+      },
+      {
+        "bond_code": "110072",
+        "bond_name": "广汇转债",
+        "bond_price": 44.267
+      }
+    ]
+  },
+  "double_low_computable_pct": 31.04,
+  "double_low_computable_pct_active": 99.69,
+  "rating_distribution": {
+    "AA": 283,
+    "AA-": 271,
+    "A+": 162,
+    "AA+": 110,
+    "AAA": 104,
+    "A": 45,
+    "A-": 15,
+    "AA+sti": 10,
+    "CC": 7,
+    "BBB+": 7,
+    "C": 4,
+    "B-": 4,
+    "AA-sti": 4,
+    "BBB": 4,
+    "AAsti": 4,
+    "A+sti": 3,
+    "NaN": 2,
+    "CCC": 2,
+    "BBB+sti": 1,
+    "A-sti": 1
+  },
+  "field_reliability": {
+    "bond_code": "高",
+    "bond_name": "高",
+    "stock_code": "高",
+    "stock_name": "高",
+    "bond_price": "高",
+    "stock_price": "高",
+    "conv_price": "高",
+    "conv_value": "高",
+    "conv_premium_rate": "高",
+    "double_low_score": "高",
+    "rating": "高",
+    "issue_size": "高",
+    "outstanding_size": "高",
+    "maturity_date": "高",
+    "conv_start_date": "高",
+    "last_trade_date": "低",
+    "redeem_trigger_price": "高",
+    "redeem_status": "高",
+    "redeem_count_days": "低",
+    "volume": "中",
+    "amount": "中",
+    "list_date": "高",
+    "is_listed": "高",
+    "in_redeem_universe": "高",
+    "in_spot_universe": "高",
+    "outstanding_size_source": "高",
+    "outstanding_size_is_fallback": "高",
+    "snapshot_date": "高"
+  }
+}

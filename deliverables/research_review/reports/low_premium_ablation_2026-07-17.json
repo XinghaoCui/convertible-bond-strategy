@@ -1,0 +1,1314 @@
+{
+  "run_date": "2026-07-17",
+  "data_start": "2018-09-04",
+  "data_end": "2026-07-16",
+  "status": "REGIME_ONLY_KEEP_EXISTING_ATTACK_LEG_NOT_MAIN_REPLACEMENT",
+  "method": {
+    "n_hold": 20,
+    "freq": "W",
+    "buffer_mult": 2.0,
+    "costs_bps_one_side": [
+      0.0,
+      10.0,
+      20.0,
+      50.0,
+      100.0
+    ],
+    "eligibility": "same main-strategy maturity and underlying-price mask",
+    "execution": "signal close, next trading day open"
+  },
+  "runs": {
+    "double_low": {
+      "cost_0bp": {
+        "full": {
+          "start": "2018-09-04",
+          "end": "2026-07-16",
+          "total_return_pct": 300.26,
+          "cagr_pct": 19.29,
+          "vol_pct": 12.57,
+          "max_drawdown_pct": -16.37,
+          "sharpe": 1.48,
+          "calmar": 1.18,
+          "annual_turnover_pct": 854.48
+        },
+        "through_2022": {
+          "start": "2018-09-04",
+          "end": "2022-12-30",
+          "total_return_pct": 167.46,
+          "cagr_pct": 25.57,
+          "vol_pct": 13.02,
+          "max_drawdown_pct": -16.37,
+          "sharpe": 1.82,
+          "calmar": 1.56,
+          "annual_turnover_pct": 876.44
+        },
+        "years_2023_2024": {
+          "start": "2022-12-30",
+          "end": "2024-12-31",
+          "total_return_pct": 34.56,
+          "cagr_pct": 15.96,
+          "vol_pct": 12.99,
+          "max_drawdown_pct": -9.36,
+          "sharpe": 1.22,
+          "calmar": 1.7,
+          "annual_turnover_pct": 679.03
+        },
+        "from_2023": {
+          "start": "2022-12-30",
+          "end": "2026-07-16",
+          "total_return_pct": 49.66,
+          "cagr_pct": 12.05,
+          "vol_pct": 11.97,
+          "max_drawdown_pct": -9.67,
+          "sharpe": 1.02,
+          "calmar": 1.25,
+          "annual_turnover_pct": 827.69
+        },
+        "from_2025": {
+          "start": "2024-12-31",
+          "end": "2026-07-16",
+          "total_return_pct": 11.22,
+          "cagr_pct": 7.16,
+          "vol_pct": 10.51,
+          "max_drawdown_pct": -8.69,
+          "sharpe": 0.72,
+          "calmar": 0.82,
+          "annual_turnover_pct": 1021.32
+        },
+        "year_2023": {
+          "start": "2022-12-30",
+          "end": "2023-12-29",
+          "total_return_pct": 0.88,
+          "cagr_pct": 0.88,
+          "vol_pct": 6.72,
+          "max_drawdown_pct": -6.64,
+          "sharpe": 0.17,
+          "calmar": 0.13,
+          "annual_turnover_pct": 473.0
+        },
+        "year_2024": {
+          "start": "2023-12-29",
+          "end": "2024-12-31",
+          "total_return_pct": 33.38,
+          "cagr_pct": 33.09,
+          "vol_pct": 17.06,
+          "max_drawdown_pct": -7.25,
+          "sharpe": 1.79,
+          "calmar": 4.56,
+          "annual_turnover_pct": 882.83
+        },
+        "year_2025": {
+          "start": "2024-12-31",
+          "end": "2025-12-31",
+          "total_return_pct": 12.95,
+          "cagr_pct": 12.96,
+          "vol_pct": 9.59,
+          "max_drawdown_pct": -6.44,
+          "sharpe": 1.32,
+          "calmar": 2.01,
+          "annual_turnover_pct": 937.37
+        },
+        "year_2026": {
+          "start": "2025-12-31",
+          "end": "2026-07-16",
+          "total_return_pct": -1.53,
+          "cagr_pct": -2.81,
+          "vol_pct": 12.09,
+          "max_drawdown_pct": -8.69,
+          "sharpe": -0.18,
+          "calmar": -0.32,
+          "annual_turnover_pct": 1176.86
+        }
+      },
+      "cost_10bp": {
+        "full": {
+          "start": "2018-09-04",
+          "end": "2026-07-16",
+          "total_return_pct": 274.35,
+          "cagr_pct": 18.28,
+          "vol_pct": 12.57,
+          "max_drawdown_pct": -16.61,
+          "sharpe": 1.41,
+          "calmar": 1.1,
+          "annual_turnover_pct": 854.52
+        },
+        "through_2022": {
+          "start": "2018-09-04",
+          "end": "2022-12-30",
+          "total_return_pct": 157.55,
+          "cagr_pct": 24.48,
+          "vol_pct": 13.03,
+          "max_drawdown_pct": -16.61,
+          "sharpe": 1.76,
+          "calmar": 1.47,
+          "annual_turnover_pct": 876.49
+        },
+        "years_2023_2024": {
+          "start": "2022-12-30",
+          "end": "2024-12-31",
+          "total_return_pct": 32.75,
+          "cagr_pct": 15.18,
+          "vol_pct": 12.98,
+          "max_drawdown_pct": -9.9,
+          "sharpe": 1.16,
+          "calmar": 1.53,
+          "annual_turnover_pct": 679.06
+        },
+        "from_2023": {
+          "start": "2022-12-30",
+          "end": "2026-07-16",
+          "total_return_pct": 45.35,
+          "cagr_pct": 11.13,
+          "vol_pct": 11.97,
+          "max_drawdown_pct": -9.9,
+          "sharpe": 0.95,
+          "calmar": 1.12,
+          "annual_turnover_pct": 827.73
+        },
+        "from_2025": {
+          "start": "2024-12-31",
+          "end": "2026-07-16",
+          "total_return_pct": 9.49,
+          "cagr_pct": 6.07,
+          "vol_pct": 10.52,
+          "max_drawdown_pct": -9.09,
+          "sharpe": 0.62,
+          "calmar": 0.67,
+          "annual_turnover_pct": 1021.38
+        },
+        "year_2023": {
+          "start": "2022-12-30",
+          "end": "2023-12-29",
+          "total_return_pct": 0.41,
+          "cagr_pct": 0.41,
+          "vol_pct": 6.72,
+          "max_drawdown_pct": -6.98,
+          "sharpe": 0.09,
+          "calmar": 0.06,
+          "annual_turnover_pct": 473.06
+        },
+        "year_2024": {
+          "start": "2023-12-29",
+          "end": "2024-12-31",
+          "total_return_pct": 32.21,
+          "cagr_pct": 31.94,
+          "vol_pct": 17.05,
+          "max_drawdown_pct": -7.33,
+          "sharpe": 1.74,
+          "calmar": 4.36,
+          "annual_turnover_pct": 882.82
+        },
+        "year_2025": {
+          "start": "2024-12-31",
+          "end": "2025-12-31",
+          "total_return_pct": 11.89,
+          "cagr_pct": 11.9,
+          "vol_pct": 9.6,
+          "max_drawdown_pct": -6.51,
+          "sharpe": 1.22,
+          "calmar": 1.83,
+          "annual_turnover_pct": 937.46
+        },
+        "year_2026": {
+          "start": "2025-12-31",
+          "end": "2026-07-16",
+          "total_return_pct": -2.15,
+          "cagr_pct": -3.95,
+          "vol_pct": 12.08,
+          "max_drawdown_pct": -9.09,
+          "sharpe": -0.28,
+          "calmar": -0.43,
+          "annual_turnover_pct": 1176.88
+        }
+      },
+      "cost_20bp": {
+        "full": {
+          "start": "2018-09-04",
+          "end": "2026-07-16",
+          "total_return_pct": 250.1,
+          "cagr_pct": 17.28,
+          "vol_pct": 12.57,
+          "max_drawdown_pct": -16.85,
+          "sharpe": 1.34,
+          "calmar": 1.03,
+          "annual_turnover_pct": 854.58
+        },
+        "through_2022": {
+          "start": "2018-09-04",
+          "end": "2022-12-30",
+          "total_return_pct": 148.01,
+          "cagr_pct": 23.4,
+          "vol_pct": 13.03,
+          "max_drawdown_pct": -16.85,
+          "sharpe": 1.69,
+          "calmar": 1.39,
+          "annual_turnover_pct": 876.55
+        },
+        "years_2023_2024": {
+          "start": "2022-12-30",
+          "end": "2024-12-31",
+          "total_return_pct": 30.97,
+          "cagr_pct": 14.41,
+          "vol_pct": 12.97,
+          "max_drawdown_pct": -10.44,
+          "sharpe": 1.11,
+          "calmar": 1.38,
+          "annual_turnover_pct": 679.08
+        },
+        "from_2023": {
+          "start": "2022-12-30",
+          "end": "2026-07-16",
+          "total_return_pct": 41.16,
+          "cagr_pct": 10.22,
+          "vol_pct": 11.97,
+          "max_drawdown_pct": -10.44,
+          "sharpe": 0.88,
+          "calmar": 0.98,
+          "annual_turnover_pct": 827.77
+        },
+        "from_2025": {
+          "start": "2024-12-31",
+          "end": "2026-07-16",
+          "total_return_pct": 7.78,
+          "cagr_pct": 4.99,
+          "vol_pct": 10.52,
+          "max_drawdown_pct": -9.5,
+          "sharpe": 0.52,
+          "calmar": 0.53,
+          "annual_turnover_pct": 1021.44
+        },
+        "year_2023": {
+          "start": "2022-12-30",
+          "end": "2023-12-29",
+          "total_return_pct": -0.07,
+          "cagr_pct": -0.07,
+          "vol_pct": 6.72,
+          "max_drawdown_pct": -7.32,
+          "sharpe": 0.02,
+          "calmar": -0.01,
+          "annual_turnover_pct": 473.13
+        },
+        "year_2024": {
+          "start": "2023-12-29",
+          "end": "2024-12-31",
+          "total_return_pct": 31.05,
+          "cagr_pct": 30.79,
+          "vol_pct": 17.04,
+          "max_drawdown_pct": -7.4,
+          "sharpe": 1.68,
+          "calmar": 4.16,
+          "annual_turnover_pct": 882.8
+        },
+        "year_2025": {
+          "start": "2024-12-31",
+          "end": "2025-12-31",
+          "total_return_pct": 10.85,
+          "cagr_pct": 10.86,
+          "vol_pct": 9.61,
+          "max_drawdown_pct": -6.59,
+          "sharpe": 1.12,
+          "calmar": 1.65,
+          "annual_turnover_pct": 937.54
+        },
+        "year_2026": {
+          "start": "2025-12-31",
+          "end": "2026-07-16",
+          "total_return_pct": -2.76,
+          "cagr_pct": -5.07,
+          "vol_pct": 12.08,
+          "max_drawdown_pct": -9.5,
+          "sharpe": -0.38,
+          "calmar": -0.53,
+          "annual_turnover_pct": 1176.89
+        }
+      },
+      "cost_50bp": {
+        "full": {
+          "start": "2018-09-04",
+          "end": "2026-07-16",
+          "total_return_pct": 186.33,
+          "cagr_pct": 14.32,
+          "vol_pct": 12.58,
+          "max_drawdown_pct": -17.55,
+          "sharpe": 1.13,
+          "calmar": 0.82,
+          "annual_turnover_pct": 854.76
+        },
+        "through_2022": {
+          "start": "2018-09-04",
+          "end": "2022-12-30",
+          "total_return_pct": 121.44,
+          "cagr_pct": 20.2,
+          "vol_pct": 13.05,
+          "max_drawdown_pct": -17.55,
+          "sharpe": 1.48,
+          "calmar": 1.15,
+          "annual_turnover_pct": 876.79
+        },
+        "years_2023_2024": {
+          "start": "2022-12-30",
+          "end": "2024-12-31",
+          "total_return_pct": 25.76,
+          "cagr_pct": 12.12,
+          "vol_pct": 12.96,
+          "max_drawdown_pct": -12.03,
+          "sharpe": 0.96,
+          "calmar": 1.01,
+          "annual_turnover_pct": 679.18
+        },
+        "from_2023": {
+          "start": "2022-12-30",
+          "end": "2026-07-16",
+          "total_return_pct": 29.31,
+          "cagr_pct": 7.52,
+          "vol_pct": 11.98,
+          "max_drawdown_pct": -12.03,
+          "sharpe": 0.67,
+          "calmar": 0.63,
+          "annual_turnover_pct": 827.91
+        },
+        "from_2025": {
+          "start": "2024-12-31",
+          "end": "2026-07-16",
+          "total_return_pct": 2.82,
+          "cagr_pct": 1.82,
+          "vol_pct": 10.56,
+          "max_drawdown_pct": -10.87,
+          "sharpe": 0.23,
+          "calmar": 0.17,
+          "annual_turnover_pct": 1021.63
+        },
+        "year_2023": {
+          "start": "2022-12-30",
+          "end": "2023-12-29",
+          "total_return_pct": -1.47,
+          "cagr_pct": -1.48,
+          "vol_pct": 6.73,
+          "max_drawdown_pct": -8.32,
+          "sharpe": -0.19,
+          "calmar": -0.18,
+          "annual_turnover_pct": 473.34
+        },
+        "year_2024": {
+          "start": "2023-12-29",
+          "end": "2024-12-31",
+          "total_return_pct": 27.64,
+          "cagr_pct": 27.4,
+          "vol_pct": 17.03,
+          "max_drawdown_pct": -7.61,
+          "sharpe": 1.53,
+          "calmar": 3.6,
+          "annual_turnover_pct": 882.79
+        },
+        "year_2025": {
+          "start": "2024-12-31",
+          "end": "2025-12-31",
+          "total_return_pct": 7.77,
+          "cagr_pct": 7.78,
+          "vol_pct": 9.66,
+          "max_drawdown_pct": -6.8,
+          "sharpe": 0.83,
+          "calmar": 1.14,
+          "annual_turnover_pct": 937.8
+        },
+        "year_2026": {
+          "start": "2025-12-31",
+          "end": "2026-07-16",
+          "total_return_pct": -4.59,
+          "cagr_pct": -8.35,
+          "vol_pct": 12.1,
+          "max_drawdown_pct": -10.87,
+          "sharpe": -0.68,
+          "calmar": -0.77,
+          "annual_turnover_pct": 1176.94
+        }
+      },
+      "cost_100bp": {
+        "full": {
+          "start": "2018-09-04",
+          "end": "2026-07-16",
+          "total_return_pct": 104.67,
+          "cagr_pct": 9.54,
+          "vol_pct": 12.64,
+          "max_drawdown_pct": -21.26,
+          "sharpe": 0.79,
+          "calmar": 0.45,
+          "annual_turnover_pct": 855.2
+        },
+        "through_2022": {
+          "start": "2018-09-04",
+          "end": "2022-12-30",
+          "total_return_pct": 83.24,
+          "cagr_pct": 15.05,
+          "vol_pct": 13.13,
+          "max_drawdown_pct": -18.73,
+          "sharpe": 1.14,
+          "calmar": 0.8,
+          "annual_turnover_pct": 877.35
+        },
+        "years_2023_2024": {
+          "start": "2022-12-30",
+          "end": "2024-12-31",
+          "total_return_pct": 17.52,
+          "cagr_pct": 8.39,
+          "vol_pct": 12.96,
+          "max_drawdown_pct": -14.69,
+          "sharpe": 0.69,
+          "calmar": 0.57,
+          "annual_turnover_pct": 679.41
+        },
+        "from_2023": {
+          "start": "2022-12-30",
+          "end": "2026-07-16",
+          "total_return_pct": 11.69,
+          "cagr_pct": 3.17,
+          "vol_pct": 12.02,
+          "max_drawdown_pct": -14.69,
+          "sharpe": 0.32,
+          "calmar": 0.22,
+          "annual_turnover_pct": 828.19
+        },
+        "from_2025": {
+          "start": "2024-12-31",
+          "end": "2026-07-16",
+          "total_return_pct": -4.96,
+          "cagr_pct": -3.25,
+          "vol_pct": 10.66,
+          "max_drawdown_pct": -13.13,
+          "sharpe": -0.26,
+          "calmar": -0.25,
+          "annual_turnover_pct": 1021.98
+        },
+        "year_2023": {
+          "start": "2022-12-30",
+          "end": "2023-12-29",
+          "total_return_pct": -3.77,
+          "cagr_pct": -3.79,
+          "vol_pct": 6.76,
+          "max_drawdown_pct": -10.2,
+          "sharpe": -0.54,
+          "calmar": -0.37,
+          "annual_turnover_pct": 473.72
+        },
+        "year_2024": {
+          "start": "2023-12-29",
+          "end": "2024-12-31",
+          "total_return_pct": 22.13,
+          "cagr_pct": 21.95,
+          "vol_pct": 17.03,
+          "max_drawdown_pct": -7.97,
+          "sharpe": 1.27,
+          "calmar": 2.75,
+          "annual_turnover_pct": 882.87
+        },
+        "year_2025": {
+          "start": "2024-12-31",
+          "end": "2025-12-31",
+          "total_return_pct": 2.82,
+          "cagr_pct": 2.83,
+          "vol_pct": 9.78,
+          "max_drawdown_pct": -7.45,
+          "sharpe": 0.33,
+          "calmar": 0.38,
+          "annual_turnover_pct": 938.3
+        },
+        "year_2026": {
+          "start": "2025-12-31",
+          "end": "2026-07-16",
+          "total_return_pct": -7.57,
+          "cagr_pct": -13.58,
+          "vol_pct": 12.17,
+          "max_drawdown_pct": -13.13,
+          "sharpe": -1.17,
+          "calmar": -1.03,
+          "annual_turnover_pct": 1177.03
+        }
+      }
+    },
+    "low_premium": {
+      "cost_0bp": {
+        "full": {
+          "start": "2018-09-04",
+          "end": "2026-07-16",
+          "total_return_pct": 627.84,
+          "cagr_pct": 28.72,
+          "vol_pct": 22.74,
+          "max_drawdown_pct": -28.22,
+          "sharpe": 1.23,
+          "calmar": 1.02,
+          "annual_turnover_pct": 1244.31
+        },
+        "through_2022": {
+          "start": "2018-09-04",
+          "end": "2022-12-30",
+          "total_return_pct": 283.85,
+          "cagr_pct": 36.52,
+          "vol_pct": 25.27,
+          "max_drawdown_pct": -26.46,
+          "sharpe": 1.37,
+          "calmar": 1.38,
+          "annual_turnover_pct": 1208.19
+        },
+        "years_2023_2024": {
+          "start": "2022-12-30",
+          "end": "2024-12-31",
+          "total_return_pct": 36.03,
+          "cagr_pct": 16.59,
+          "vol_pct": 18.06,
+          "max_drawdown_pct": -23.66,
+          "sharpe": 0.95,
+          "calmar": 0.7,
+          "annual_turnover_pct": 1143.44
+        },
+        "from_2023": {
+          "start": "2022-12-30",
+          "end": "2026-07-16",
+          "total_return_pct": 89.62,
+          "cagr_pct": 19.79,
+          "vol_pct": 19.21,
+          "max_drawdown_pct": -23.66,
+          "sharpe": 1.05,
+          "calmar": 0.84,
+          "annual_turnover_pct": 1288.36
+        },
+        "from_2025": {
+          "start": "2024-12-31",
+          "end": "2026-07-16",
+          "total_return_pct": 39.4,
+          "cagr_pct": 24.09,
+          "vol_pct": 20.63,
+          "max_drawdown_pct": -16.4,
+          "sharpe": 1.16,
+          "calmar": 1.47,
+          "annual_turnover_pct": 1477.12
+        },
+        "year_2023": {
+          "start": "2022-12-30",
+          "end": "2023-12-29",
+          "total_return_pct": -0.47,
+          "cagr_pct": -0.47,
+          "vol_pct": 11.67,
+          "max_drawdown_pct": -15.86,
+          "sharpe": 0.02,
+          "calmar": -0.03,
+          "annual_turnover_pct": 849.03
+        },
+        "year_2024": {
+          "start": "2023-12-29",
+          "end": "2024-12-31",
+          "total_return_pct": 36.67,
+          "cagr_pct": 36.35,
+          "vol_pct": 22.69,
+          "max_drawdown_pct": -16.82,
+          "sharpe": 1.5,
+          "calmar": 2.16,
+          "annual_turnover_pct": 1434.65
+        },
+        "year_2025": {
+          "start": "2024-12-31",
+          "end": "2025-12-31",
+          "total_return_pct": 23.88,
+          "cagr_pct": 23.9,
+          "vol_pct": 20.79,
+          "max_drawdown_pct": -16.4,
+          "sharpe": 1.14,
+          "calmar": 1.46,
+          "annual_turnover_pct": 1511.92
+        },
+        "year_2026": {
+          "start": "2025-12-31",
+          "end": "2026-07-16",
+          "total_return_pct": 12.53,
+          "cagr_pct": 24.46,
+          "vol_pct": 20.41,
+          "max_drawdown_pct": -10.17,
+          "sharpe": 1.2,
+          "calmar": 2.41,
+          "annual_turnover_pct": 1412.64
+        }
+      },
+      "cost_10bp": {
+        "full": {
+          "start": "2018-09-04",
+          "end": "2026-07-16",
+          "total_return_pct": 560.3,
+          "cagr_pct": 27.13,
+          "vol_pct": 22.73,
+          "max_drawdown_pct": -29.16,
+          "sharpe": 1.18,
+          "calmar": 0.93,
+          "annual_turnover_pct": 1244.48
+        },
+        "through_2022": {
+          "start": "2018-09-04",
+          "end": "2022-12-30",
+          "total_return_pct": 264.42,
+          "cagr_pct": 34.89,
+          "vol_pct": 25.25,
+          "max_drawdown_pct": -26.84,
+          "sharpe": 1.32,
+          "calmar": 1.3,
+          "annual_turnover_pct": 1208.37
+        },
+        "years_2023_2024": {
+          "start": "2022-12-30",
+          "end": "2024-12-31",
+          "total_return_pct": 32.96,
+          "cagr_pct": 15.27,
+          "vol_pct": 18.04,
+          "max_drawdown_pct": -24.3,
+          "sharpe": 0.89,
+          "calmar": 0.63,
+          "annual_turnover_pct": 1143.59
+        },
+        "from_2023": {
+          "start": "2022-12-30",
+          "end": "2026-07-16",
+          "total_return_pct": 81.19,
+          "cagr_pct": 18.27,
+          "vol_pct": 19.19,
+          "max_drawdown_pct": -24.3,
+          "sharpe": 0.98,
+          "calmar": 0.75,
+          "annual_turnover_pct": 1288.52
+        },
+        "from_2025": {
+          "start": "2024-12-31",
+          "end": "2026-07-16",
+          "total_return_pct": 36.28,
+          "cagr_pct": 22.28,
+          "vol_pct": 20.63,
+          "max_drawdown_pct": -16.48,
+          "sharpe": 1.09,
+          "calmar": 1.35,
+          "annual_turnover_pct": 1477.29
+        },
+        "year_2023": {
+          "start": "2022-12-30",
+          "end": "2023-12-29",
+          "total_return_pct": -1.31,
+          "cagr_pct": -1.31,
+          "vol_pct": 11.67,
+          "max_drawdown_pct": -16.33,
+          "sharpe": -0.06,
+          "calmar": -0.08,
+          "annual_turnover_pct": 849.11
+        },
+        "year_2024": {
+          "start": "2023-12-29",
+          "end": "2024-12-31",
+          "total_return_pct": 34.73,
+          "cagr_pct": 34.43,
+          "vol_pct": 22.66,
+          "max_drawdown_pct": -17.05,
+          "sharpe": 1.44,
+          "calmar": 2.02,
+          "annual_turnover_pct": 1434.86
+        },
+        "year_2025": {
+          "start": "2024-12-31",
+          "end": "2025-12-31",
+          "total_return_pct": 22.03,
+          "cagr_pct": 22.04,
+          "vol_pct": 20.78,
+          "max_drawdown_pct": -16.48,
+          "sharpe": 1.07,
+          "calmar": 1.34,
+          "annual_turnover_pct": 1512.13
+        },
+        "year_2026": {
+          "start": "2025-12-31",
+          "end": "2026-07-16",
+          "total_return_pct": 11.68,
+          "cagr_pct": 22.72,
+          "vol_pct": 20.4,
+          "max_drawdown_pct": -10.24,
+          "sharpe": 1.13,
+          "calmar": 2.22,
+          "annual_turnover_pct": 1412.72
+        }
+      },
+      "cost_20bp": {
+        "full": {
+          "start": "2018-09-04",
+          "end": "2026-07-16",
+          "total_return_pct": 498.98,
+          "cagr_pct": 25.57,
+          "vol_pct": 22.71,
+          "max_drawdown_pct": -30.08,
+          "sharpe": 1.12,
+          "calmar": 0.85,
+          "annual_turnover_pct": 1244.66
+        },
+        "through_2022": {
+          "start": "2018-09-04",
+          "end": "2022-12-30",
+          "total_return_pct": 245.96,
+          "cagr_pct": 33.28,
+          "vol_pct": 25.23,
+          "max_drawdown_pct": -27.23,
+          "sharpe": 1.27,
+          "calmar": 1.22,
+          "annual_turnover_pct": 1208.56
+        },
+        "years_2023_2024": {
+          "start": "2022-12-30",
+          "end": "2024-12-31",
+          "total_return_pct": 29.96,
+          "cagr_pct": 13.97,
+          "vol_pct": 18.02,
+          "max_drawdown_pct": -24.93,
+          "sharpe": 0.82,
+          "calmar": 0.56,
+          "annual_turnover_pct": 1143.74
+        },
+        "from_2023": {
+          "start": "2022-12-30",
+          "end": "2026-07-16",
+          "total_return_pct": 73.14,
+          "cagr_pct": 16.76,
+          "vol_pct": 19.18,
+          "max_drawdown_pct": -24.93,
+          "sharpe": 0.91,
+          "calmar": 0.67,
+          "annual_turnover_pct": 1288.68
+        },
+        "from_2025": {
+          "start": "2024-12-31",
+          "end": "2026-07-16",
+          "total_return_pct": 33.22,
+          "cagr_pct": 20.49,
+          "vol_pct": 20.62,
+          "max_drawdown_pct": -16.56,
+          "sharpe": 1.02,
+          "calmar": 1.24,
+          "annual_turnover_pct": 1477.45
+        },
+        "year_2023": {
+          "start": "2022-12-30",
+          "end": "2023-12-29",
+          "total_return_pct": -2.14,
+          "cagr_pct": -2.15,
+          "vol_pct": 11.66,
+          "max_drawdown_pct": -16.8,
+          "sharpe": -0.13,
+          "calmar": -0.13,
+          "annual_turnover_pct": 849.2
+        },
+        "year_2024": {
+          "start": "2023-12-29",
+          "end": "2024-12-31",
+          "total_return_pct": 32.8,
+          "cagr_pct": 32.52,
+          "vol_pct": 22.64,
+          "max_drawdown_pct": -17.29,
+          "sharpe": 1.38,
+          "calmar": 1.88,
+          "annual_turnover_pct": 1435.08
+        },
+        "year_2025": {
+          "start": "2024-12-31",
+          "end": "2025-12-31",
+          "total_return_pct": 20.2,
+          "cagr_pct": 20.22,
+          "vol_pct": 20.78,
+          "max_drawdown_pct": -16.56,
+          "sharpe": 0.99,
+          "calmar": 1.22,
+          "annual_turnover_pct": 1512.34
+        },
+        "year_2026": {
+          "start": "2025-12-31",
+          "end": "2026-07-16",
+          "total_return_pct": 10.83,
+          "cagr_pct": 21.01,
+          "vol_pct": 20.39,
+          "max_drawdown_pct": -10.32,
+          "sharpe": 1.06,
+          "calmar": 2.04,
+          "annual_turnover_pct": 1412.81
+        }
+      },
+      "cost_50bp": {
+        "full": {
+          "start": "2018-09-04",
+          "end": "2026-07-16",
+          "total_return_pct": 346.97,
+          "cagr_pct": 20.98,
+          "vol_pct": 22.67,
+          "max_drawdown_pct": -32.8,
+          "sharpe": 0.96,
+          "calmar": 0.64,
+          "annual_turnover_pct": 1245.21
+        },
+        "through_2022": {
+          "start": "2018-09-04",
+          "end": "2022-12-30",
+          "total_return_pct": 195.95,
+          "cagr_pct": 28.55,
+          "vol_pct": 25.18,
+          "max_drawdown_pct": -28.37,
+          "sharpe": 1.13,
+          "calmar": 1.01,
+          "annual_turnover_pct": 1209.15
+        },
+        "years_2023_2024": {
+          "start": "2022-12-30",
+          "end": "2024-12-31",
+          "total_return_pct": 21.35,
+          "cagr_pct": 10.14,
+          "vol_pct": 17.98,
+          "max_drawdown_pct": -26.8,
+          "sharpe": 0.63,
+          "calmar": 0.38,
+          "annual_turnover_pct": 1144.22
+        },
+        "from_2023": {
+          "start": "2022-12-30",
+          "end": "2026-07-16",
+          "total_return_pct": 51.03,
+          "cagr_pct": 12.34,
+          "vol_pct": 19.15,
+          "max_drawdown_pct": -26.8,
+          "sharpe": 0.71,
+          "calmar": 0.46,
+          "annual_turnover_pct": 1289.17
+        },
+        "from_2025": {
+          "start": "2024-12-31",
+          "end": "2026-07-16",
+          "total_return_pct": 24.46,
+          "cagr_pct": 15.28,
+          "vol_pct": 20.61,
+          "max_drawdown_pct": -16.79,
+          "sharpe": 0.8,
+          "calmar": 0.91,
+          "annual_turnover_pct": 1477.97
+        },
+        "year_2023": {
+          "start": "2022-12-30",
+          "end": "2023-12-29",
+          "total_return_pct": -4.59,
+          "cagr_pct": -4.61,
+          "vol_pct": 11.66,
+          "max_drawdown_pct": -18.46,
+          "sharpe": -0.35,
+          "calmar": -0.25,
+          "annual_turnover_pct": 849.46
+        },
+        "year_2024": {
+          "start": "2023-12-29",
+          "end": "2024-12-31",
+          "total_return_pct": 27.19,
+          "cagr_pct": 26.97,
+          "vol_pct": 22.58,
+          "max_drawdown_pct": -18.0,
+          "sharpe": 1.19,
+          "calmar": 1.5,
+          "annual_turnover_pct": 1435.77
+        },
+        "year_2025": {
+          "start": "2024-12-31",
+          "end": "2025-12-31",
+          "total_return_pct": 14.88,
+          "cagr_pct": 14.89,
+          "vol_pct": 20.77,
+          "max_drawdown_pct": -16.79,
+          "sharpe": 0.77,
+          "calmar": 0.89,
+          "annual_turnover_pct": 1512.98
+        },
+        "year_2026": {
+          "start": "2025-12-31",
+          "end": "2026-07-16",
+          "total_return_pct": 8.34,
+          "cagr_pct": 16.01,
+          "vol_pct": 20.38,
+          "max_drawdown_pct": -10.55,
+          "sharpe": 0.85,
+          "calmar": 1.52,
+          "annual_turnover_pct": 1413.12
+        }
+      },
+      "cost_100bp": {
+        "full": {
+          "start": "2018-09-04",
+          "end": "2026-07-16",
+          "total_return_pct": 174.03,
+          "cagr_pct": 13.68,
+          "vol_pct": 22.64,
+          "max_drawdown_pct": -38.34,
+          "sharpe": 0.68,
+          "calmar": 0.36,
+          "annual_turnover_pct": 1246.2
+        },
+        "through_2022": {
+          "start": "2018-09-04",
+          "end": "2022-12-30",
+          "total_return_pct": 127.97,
+          "cagr_pct": 21.01,
+          "vol_pct": 25.12,
+          "max_drawdown_pct": -30.24,
+          "sharpe": 0.89,
+          "calmar": 0.69,
+          "annual_turnover_pct": 1210.22
+        },
+        "years_2023_2024": {
+          "start": "2022-12-30",
+          "end": "2024-12-31",
+          "total_return_pct": 8.22,
+          "cagr_pct": 4.02,
+          "vol_pct": 17.96,
+          "max_drawdown_pct": -29.82,
+          "sharpe": 0.31,
+          "calmar": 0.13,
+          "annual_turnover_pct": 1145.08
+        },
+        "from_2023": {
+          "start": "2022-12-30",
+          "end": "2026-07-16",
+          "total_return_pct": 20.2,
+          "cagr_pct": 5.33,
+          "vol_pct": 19.16,
+          "max_drawdown_pct": -29.82,
+          "sharpe": 0.37,
+          "calmar": 0.18,
+          "annual_turnover_pct": 1290.07
+        },
+        "from_2025": {
+          "start": "2024-12-31",
+          "end": "2026-07-16",
+          "total_return_pct": 11.08,
+          "cagr_pct": 7.07,
+          "vol_pct": 20.64,
+          "max_drawdown_pct": -17.17,
+          "sharpe": 0.44,
+          "calmar": 0.41,
+          "annual_turnover_pct": 1478.93
+        },
+        "year_2023": {
+          "start": "2022-12-30",
+          "end": "2023-12-29",
+          "total_return_pct": -8.55,
+          "cagr_pct": -8.58,
+          "vol_pct": 11.69,
+          "max_drawdown_pct": -21.33,
+          "sharpe": -0.71,
+          "calmar": -0.4,
+          "annual_turnover_pct": 849.95
+        },
+        "year_2024": {
+          "start": "2023-12-29",
+          "end": "2024-12-31",
+          "total_return_pct": 18.34,
+          "cagr_pct": 18.19,
+          "vol_pct": 22.55,
+          "max_drawdown_pct": -19.17,
+          "sharpe": 0.87,
+          "calmar": 0.95,
+          "annual_turnover_pct": 1437.0
+        },
+        "year_2025": {
+          "start": "2024-12-31",
+          "end": "2025-12-31",
+          "total_return_pct": 6.5,
+          "cagr_pct": 6.5,
+          "vol_pct": 20.81,
+          "max_drawdown_pct": -17.17,
+          "sharpe": 0.41,
+          "calmar": 0.38,
+          "annual_turnover_pct": 1514.12
+        },
+        "year_2026": {
+          "start": "2025-12-31",
+          "end": "2026-07-16",
+          "total_return_pct": 4.3,
+          "cagr_pct": 8.12,
+          "vol_pct": 20.39,
+          "max_drawdown_pct": -10.94,
+          "sharpe": 0.49,
+          "calmar": 0.74,
+          "annual_turnover_pct": 1413.73
+        }
+      }
+    }
+  },
+  "drawdowns": {
+    "double_low": {
+      "peak": "2020-12-02",
+      "trough": "2021-02-08",
+      "recovery": "2021-05-06",
+      "drawdown_pct": -16.61
+    },
+    "low_premium": {
+      "peak": "2022-08-18",
+      "trough": "2024-02-05",
+      "recovery": "2024-10-21",
+      "drawdown_pct": -29.16
+    }
+  },
+  "holdings": {
+    "double_low": {
+      "full": {
+        "mean": 20.0,
+        "min": 20,
+        "last": 20
+      },
+      "from_2025": {
+        "mean": 20.0,
+        "min": 20,
+        "last": 20
+      }
+    },
+    "low_premium": {
+      "full": {
+        "mean": 20.0,
+        "min": 20,
+        "last": 20
+      },
+      "from_2025": {
+        "mean": 20.0,
+        "min": 20,
+        "last": 20
+      }
+    }
+  },
+  "data_quality": {
+    "rows": 704745,
+    "bonds": 943,
+    "duplicate_date_bond_rows": 0,
+    "premium_pct_non_null": 704656,
+    "premium_pct_coverage_pct": 99.9874,
+    "fallback_rows": 7
+  },
+  "price_cap_stress": {
+    "cap_150": {
+      "years_2023_2024": {
+        "start": "2022-12-30",
+        "end": "2024-12-31",
+        "total_return_pct": 18.21,
+        "cagr_pct": 8.71,
+        "vol_pct": 15.8,
+        "max_drawdown_pct": -21.66,
+        "sharpe": 0.61,
+        "calmar": 0.4,
+        "annual_turnover_pct": 1310.48
+      },
+      "from_2025": {
+        "start": "2024-12-31",
+        "end": "2026-07-16",
+        "total_return_pct": -0.38,
+        "cagr_pct": -0.24,
+        "vol_pct": 13.68,
+        "max_drawdown_pct": -13.08,
+        "sharpe": 0.05,
+        "calmar": -0.02,
+        "annual_turnover_pct": 1570.29
+      }
+    },
+    "cap_200": {
+      "years_2023_2024": {
+        "start": "2022-12-30",
+        "end": "2024-12-31",
+        "total_return_pct": 26.44,
+        "cagr_pct": 12.42,
+        "vol_pct": 17.0,
+        "max_drawdown_pct": -19.11,
+        "sharpe": 0.78,
+        "calmar": 0.65,
+        "annual_turnover_pct": 1311.98
+      },
+      "from_2025": {
+        "start": "2024-12-31",
+        "end": "2026-07-16",
+        "total_return_pct": 30.66,
+        "cagr_pct": 18.98,
+        "vol_pct": 17.72,
+        "max_drawdown_pct": -12.58,
+        "sharpe": 1.08,
+        "calmar": 1.51,
+        "annual_turnover_pct": 1558.03
+      }
+    }
+  },
+  "event_preview": {
+    "available": true,
+    "cutoff": "2026-07-13",
+    "coverage": {
+      "coverage_start": "2018-09-04",
+      "covered_through": "2026-07-13",
+      "complete": true,
+      "query_version": "cninfo_event_history_v1",
+      "keywords": [
+        "赎回",
+        "到期",
+        "兑付",
+        "回售",
+        "违约",
+        "清偿"
+      ],
+      "event_rows": 10049,
+      "formal_exit_bonds": 575,
+      "review_rows": 307
+    },
+    "runs": {
+      "double_low": {
+        "plain": {
+          "full": {
+            "start": "2018-09-04",
+            "end": "2026-07-13",
+            "total_return_pct": 275.45,
+            "cagr_pct": 18.34,
+            "vol_pct": 12.57,
+            "max_drawdown_pct": -16.61,
+            "sharpe": 1.41,
+            "calmar": 1.1,
+            "annual_turnover_pct": 855.42
+          },
+          "from_2023": {
+            "start": "2022-12-30",
+            "end": "2026-07-13",
+            "total_return_pct": 45.77,
+            "cagr_pct": 11.25,
+            "vol_pct": 11.98,
+            "max_drawdown_pct": -9.9,
+            "sharpe": 0.96,
+            "calmar": 1.14,
+            "annual_turnover_pct": 829.66
+          },
+          "from_2025": {
+            "start": "2024-12-31",
+            "end": "2026-07-13",
+            "total_return_pct": 9.81,
+            "cagr_pct": 6.31,
+            "vol_pct": 10.54,
+            "max_drawdown_pct": -9.09,
+            "sharpe": 0.64,
+            "calmar": 0.69,
+            "annual_turnover_pct": 1026.86
+          }
+        },
+        "event_aware": {
+          "full": {
+            "start": "2018-09-04",
+            "end": "2026-07-13",
+            "total_return_pct": 206.77,
+            "cagr_pct": 15.34,
+            "vol_pct": 10.48,
+            "max_drawdown_pct": -14.75,
+            "sharpe": 1.43,
+            "calmar": 1.04,
+            "annual_turnover_pct": 666.95
+          },
+          "from_2023": {
+            "start": "2022-12-30",
+            "end": "2026-07-13",
+            "total_return_pct": 20.1,
+            "cagr_pct": 5.32,
+            "vol_pct": 7.86,
+            "max_drawdown_pct": -9.2,
+            "sharpe": 0.71,
+            "calmar": 0.58,
+            "annual_turnover_pct": 526.45
+          },
+          "from_2025": {
+            "start": "2024-12-31",
+            "end": "2026-07-13",
+            "total_return_pct": 3.7,
+            "cagr_pct": 2.4,
+            "vol_pct": 7.64,
+            "max_drawdown_pct": -9.2,
+            "sharpe": 0.35,
+            "calmar": 0.26,
+            "annual_turnover_pct": 693.04
+          }
+        },
+        "event_risk_log_rows": 2681,
+        "event_holdings_from_2025": {
+          "mean": 29.21,
+          "min": 20,
+          "last": 20
+        }
+      },
+      "low_premium": {
+        "plain": {
+          "full": {
+            "start": "2018-09-04",
+            "end": "2026-07-13",
+            "total_return_pct": 579.39,
+            "cagr_pct": 27.63,
+            "vol_pct": 22.73,
+            "max_drawdown_pct": -29.16,
+            "sharpe": 1.2,
+            "calmar": 0.95,
+            "annual_turnover_pct": 1245.78
+          },
+          "from_2023": {
+            "start": "2022-12-30",
+            "end": "2026-07-13",
+            "total_return_pct": 86.43,
+            "cagr_pct": 19.27,
+            "vol_pct": 19.18,
+            "max_drawdown_pct": -24.3,
+            "sharpe": 1.03,
+            "calmar": 0.79,
+            "annual_turnover_pct": 1291.51
+          },
+          "from_2025": {
+            "start": "2024-12-31",
+            "end": "2026-07-13",
+            "total_return_pct": 40.22,
+            "cagr_pct": 24.71,
+            "vol_pct": 20.61,
+            "max_drawdown_pct": -16.48,
+            "sharpe": 1.19,
+            "calmar": 1.5,
+            "annual_turnover_pct": 1485.21
+          }
+        },
+        "event_aware": {
+          "full": {
+            "start": "2018-09-04",
+            "end": "2026-07-13",
+            "total_return_pct": 192.77,
+            "cagr_pct": 14.65,
+            "vol_pct": 13.32,
+            "max_drawdown_pct": -15.55,
+            "sharpe": 1.1,
+            "calmar": 0.94,
+            "annual_turnover_pct": 488.5
+          },
+          "from_2023": {
+            "start": "2022-12-30",
+            "end": "2026-07-13",
+            "total_return_pct": 7.0,
+            "cagr_pct": 1.93,
+            "vol_pct": 2.45,
+            "max_drawdown_pct": -3.2,
+            "sharpe": 0.8,
+            "calmar": 0.6,
+            "annual_turnover_pct": 183.77
+          },
+          "from_2025": {
+            "start": "2024-12-31",
+            "end": "2026-07-13",
+            "total_return_pct": 5.04,
+            "cagr_pct": 3.26,
+            "vol_pct": 3.19,
+            "max_drawdown_pct": -2.99,
+            "sharpe": 1.04,
+            "calmar": 1.09,
+            "annual_turnover_pct": 275.34
+          }
+        },
+        "event_risk_log_rows": 13552,
+        "event_holdings_from_2025": {
+          "mean": 63.01,
+          "min": 20,
+          "last": 20
+        }
+      }
+    },
+    "note": "标题级正式赎回/到期公告从公开日后永久禁买并退出；未猜兑付金额，属于审计预览，不替换正式研究曲线。"
+  }
+}

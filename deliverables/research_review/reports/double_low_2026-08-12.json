@@ -1,0 +1,32 @@
+{
+  "n_rows": 710854,
+  "n_bonds": 953,
+  "date_range": [
+    "2018-09-04",
+    "2026-08-12"
+  ],
+  "n_revised_bonds": 333,
+  "n_missing": 15,
+  "primary_premium_coverage_pct": 99.99,
+  "bond_floor_coverage_pct": 99.99,
+  "double_low_coverage_pct": 99.99,
+  "cross_validation": {
+    "n_obs": 235999,
+    "median_abs_err_pct": 2.283,
+    "p90_abs_err_pct": 26.553,
+    "p99_abs_err_pct": 91.524,
+    "within_1pct_share": 36.14,
+    "median_err_by_year": {
+      "2018": 0.72,
+      "2019": 60.32,
+      "2020": 24.21,
+      "2021": 8.66,
+      "2022": 5.95,
+      "2023": 4.0,
+      "2024": 3.31,
+      "2025": 1.5,
+      "2026": 0.25
+    },
+    "within_1pct_share_since_2023": 39.83
+  }
+}
