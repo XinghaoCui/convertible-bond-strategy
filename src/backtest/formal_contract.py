@@ -87,6 +87,18 @@ def load_terminal_gate(
     ):
         raise RuntimeError("terminal evidence gate CSV/JSON contract is invalid")
 
+    from src.data.audit_terminal_evidence import (
+        TERMINAL_MANIFEST_SEMANTIC_HASH_VERSION,
+        terminal_manifest_semantic_sha256,
+    )
+
+    if (
+        payload.get("manifest_semantic_hash_version")
+        != TERMINAL_MANIFEST_SEMANTIC_HASH_VERSION
+        or terminal_manifest_semantic_sha256(csv_path) != semantic_hash
+    ):
+        raise RuntimeError("terminal evidence gate semantic fingerprint mismatch")
+
     cutoff = pd.to_datetime(payload.get("market_cutoff"), errors="coerce")
     if pd.isna(cutoff):
         raise RuntimeError("terminal evidence gate cutoff is invalid")
@@ -100,7 +112,67 @@ def load_terminal_gate(
         raise RuntimeError("terminal evidence gate row contract changed")
     if len(frame) and not frame["research_status"].eq("READY").all():
         raise RuntimeError("terminal evidence gate contains unresolved terminal rows")
+    _validate_verified_cash_sidecar(
+        requested,
+        data_dir=Path(data_dir),
+    )
     return payload
+
+
+def _validate_verified_cash_sidecar(
+    index: pd.DatetimeIndex,
+    *,
+    data_dir: Path,
+) -> None:
+    """Run the same fingerprint-bound cash loader used by the event engine."""
+
+    from src.data.corporate_actions import (
+        VERIFIED_CASH_EVENT_PREFIX,
+        load_history,
+    )
+
+    redemption_dir = Path(data_dir) / "redemption"
+    history_path = redemption_dir / "corporate_action_history.csv"
+    coverage_path = redemption_dir / "corporate_action_history_coverage.json"
+    raw_path = redemption_dir / "corporate_action_history_raw.csv"
+    event_path = redemption_dir / "terminal_verified_cash_events.csv"
+    manifest_path = redemption_dir / "terminal_verified_cash_events.json"
+    if not event_path.is_file() or not manifest_path.is_file():
+        raise RuntimeError(
+            "verified terminal cash sidecar is missing; all-market gate cannot be READY"
+        )
+    try:
+        cash_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, TypeError, ValueError) as exc:
+        raise RuntimeError("verified terminal cash manifest is invalid") from exc
+    if not isinstance(cash_manifest, dict):
+        raise RuntimeError("verified terminal cash manifest is invalid")
+    recorded_output = str(cash_manifest.get("output_path", "")).strip()
+    if not recorded_output or Path(recorded_output).resolve() != event_path.resolve():
+        raise RuntimeError("verified terminal cash manifest points to another CSV")
+
+    requested = pd.DatetimeIndex(index).dropna()
+    start = pd.Timestamp(requested.min()) if len(requested) else None
+    through = pd.Timestamp(requested.max()) if len(requested) else None
+    events = load_history(
+        path=history_path,
+        require_complete=True,
+        start=start,
+        through=through,
+        coverage_path=coverage_path,
+        raw_path=raw_path,
+        include_verified_cash=True,
+        verified_cash_path=event_path,
+        verified_cash_manifest_path=manifest_path,
+    )
+    expected = int(cash_manifest.get("event_count", -1))
+    actual = int(
+        events["event_id"].astype(str).str.startswith(
+            VERIFIED_CASH_EVENT_PREFIX
+        ).sum()
+    )
+    if expected < 0 or actual != expected:
+        raise RuntimeError("verified terminal cash event count changed")
 
 
 def formal_backtest_kwargs(

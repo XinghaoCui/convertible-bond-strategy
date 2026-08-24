@@ -122,11 +122,20 @@ class FactorLibraryICTest(unittest.TestCase):
         self.assertEqual(result["coverage_pct"], 100.0)
 
     def test_new_factor_gate_is_conjunctive(self):
+        label_audit = {
+            "audit_ready": True,
+            "total_coverage_pct": 99.0,
+            "weekly_min_coverage_pct": 99.0,
+            "quintile_min_coverage_pct": 99.0,
+            "best_quintile_coverage_pct": 99.0,
+            "top20_coverage_pct": 99.0,
+        }
         good = {
             "rank_ic_mean": 0.03,
             "q1_minus_q5_weekly_pct": 0.1,
             "coverage_pct": 90.0,
             "label_coverage_pct": 99.0,
+            "label_coverage_audit": label_audit,
         }
         diagnostics = {
             "years_2023_2024": good.copy(),
@@ -154,11 +163,20 @@ class FactorLibraryICTest(unittest.TestCase):
         )
 
     def test_second_batch_gate_enforces_segment_ic_floor(self):
+        label_audit = {
+            "audit_ready": True,
+            "total_coverage_pct": 99.0,
+            "weekly_min_coverage_pct": 99.0,
+            "quintile_min_coverage_pct": 99.0,
+            "best_quintile_coverage_pct": 99.0,
+            "top20_coverage_pct": 99.0,
+        }
         good = {
             "rank_ic_mean": 0.03,
             "q1_minus_q5_weekly_pct": 0.1,
             "coverage_pct": 90.0,
             "label_coverage_pct": 99.0,
+            "label_coverage_audit": label_audit,
         }
         diagnostics = {
             "years_2023_2024": good.copy(),
@@ -208,11 +226,20 @@ class FactorLibraryICTest(unittest.TestCase):
         self.assertEqual(q["a"], 0.20)
 
     def test_gate_rejects_missing_labels_and_no_incremental_information(self):
+        label_audit = {
+            "audit_ready": True,
+            "total_coverage_pct": 99.0,
+            "weekly_min_coverage_pct": 99.0,
+            "quintile_min_coverage_pct": 99.0,
+            "best_quintile_coverage_pct": 99.0,
+            "top20_coverage_pct": 99.0,
+        }
         good = {
             "rank_ic_mean": 0.03,
             "q1_minus_q5_weekly_pct": 0.1,
             "coverage_pct": 90.0,
             "label_coverage_pct": 99.0,
+            "label_coverage_audit": label_audit,
         }
         diagnostics = {
             "years_2023_2024": good.copy(),
@@ -227,13 +254,16 @@ class FactorLibraryICTest(unittest.TestCase):
             key: {"rank_ic_mean": 0.02}
             for key in ("years_2023_2024", "from_2023", "from_2025")
         }
-        diagnostics["from_2025"]["label_coverage_pct"] = 94.99
+        diagnostics["from_2025"]["label_coverage_audit"] = {
+            **label_audit,
+            "top20_coverage_pct": 94.99,
+        }
         self.assertFalse(
             new_factor_gate(
                 diagnostics, open_only, incremental=incremental,
             )["passed"],
         )
-        diagnostics["from_2025"]["label_coverage_pct"] = 99.0
+        diagnostics["from_2025"]["label_coverage_audit"] = label_audit
         incremental["from_2023"]["rank_ic_mean"] = None
         self.assertFalse(
             new_factor_gate(

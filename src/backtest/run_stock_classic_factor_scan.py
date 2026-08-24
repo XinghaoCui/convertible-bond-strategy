@@ -217,6 +217,17 @@ def account_research_allowed(gate: dict, veto: dict) -> bool:
     return bool(gate.get("passed")) and bool(veto.get("passed"))
 
 
+def _strict_account_input_dates(*frames: pd.DataFrame) -> pd.DatetimeIndex:
+    """Return every date that can affect a strict account path or its targets."""
+    dates = pd.DatetimeIndex([])
+    for frame in frames:
+        dates = dates.union(pd.DatetimeIndex(frame.index).dropna().normalize())
+    dates = dates.sort_values()
+    if not len(dates):
+        raise ValueError("严格账户回测没有可验证的输入日期")
+    return dates
+
+
 def _run_strict_accounts(
     raw: pd.DataFrame,
     open_wide: pd.DataFrame,
@@ -225,10 +236,17 @@ def _run_strict_accounts(
     score: pd.DataFrame,
 ) -> dict:
     """Run terminal-safe continuous-weight paths after all research gates."""
-    panel_end = raw.dropna(how="all").index.max()
+    account_dates = _strict_account_input_dates(
+        raw,
+        open_wide,
+        close_wide,
+        eligible,
+        score,
+    )
+    account_cutoff = pd.Timestamp(account_dates.max()).normalize()
     try:
         context = load_formal_terminal_context(
-            pd.DatetimeIndex(raw.loc[:panel_end].index),
+            account_dates,
         )
         actions = context["corporate_actions"]
         recoveries = context["account_dependent_recovery"]
@@ -267,6 +285,12 @@ def _run_strict_accounts(
                 last_trade_date=last_trade_dates,
                 terminal_evidence_mode="strict",
             )
+            nav_dates = pd.DatetimeIndex(result.nav.index).dropna().normalize()
+            if len(nav_dates) and nav_dates.max() > account_cutoff:
+                raise RuntimeError(
+                    "严格账户净值超过终值闸门已验证截止："
+                    f"{nav_dates.max().date()} > {account_cutoff.date()}"
+                )
             costs[f"{cost}bp"] = account_segments(
                 result.nav,
                 result.turnover,

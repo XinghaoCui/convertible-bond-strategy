@@ -186,6 +186,119 @@ def file_manifest(paths: list[Path], *, root: Path = REPO_ROOT) -> dict:
     }
 
 
+def _paired_existing_paths(paths: tuple[Path, ...], *, label: str) -> list[Path]:
+    """Return a complete optional artifact family or reject a partial family."""
+    present = [Path(path).is_file() for path in paths]
+    if any(present) and not all(present):
+        missing = [str(path) for path, exists in zip(paths, present) if not exists]
+        raise RuntimeError(f"{label} artifact family is incomplete: {missing}")
+    return list(paths) if all(present) else []
+
+
+def _terminal_source_path(source: object, *, label: str) -> Path:
+    """Read one explicit path/hash descriptor from a terminal-data manifest."""
+    if not isinstance(source, dict):
+        raise RuntimeError(f"terminal cash manifest has no {label} descriptor")
+    path_text = str(source.get("path", "")).strip()
+    expected_hash = str(source.get("sha256", "")).strip().lower()
+    if (
+        not path_text
+        or len(expected_hash) != 64
+        or any(character not in "0123456789abcdef" for character in expected_hash)
+    ):
+        raise RuntimeError(f"terminal cash manifest has invalid {label} descriptor")
+    path = Path(path_text)
+    if not path.is_file():
+        raise RuntimeError(f"terminal cash manifest {label} file is missing: {path}")
+    actual_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+    if actual_hash != expected_hash:
+        raise RuntimeError(f"terminal cash manifest {label} hash mismatch")
+    return path
+
+
+def terminal_research_input_paths(*, data_dir: Path = DATA_DIR) -> list[Path]:
+    """Resolve the exact terminal files indirectly read by microstructure factors.
+
+    Content-addressed PDFs come only from the verified-cash manifest.  The cache
+    directory is deliberately not scanned because it also contains unrelated and
+    temporary files.
+    """
+    redemption = Path(data_dir) / "redemption"
+    history = redemption / "corporate_action_history.csv"
+    history_meta = redemption / "corporate_action_history_coverage.json"
+    paths = _paired_existing_paths(
+        (history, history_meta),
+        label="corporate-action history/meta",
+    )
+    event_path = redemption / "terminal_verified_cash_events.csv"
+    manifest_path = redemption / "terminal_verified_cash_events.json"
+    sidecar_paths = _paired_existing_paths(
+        (event_path, manifest_path),
+        label="verified terminal cash CSV/JSON",
+    )
+    if not sidecar_paths:
+        return paths
+
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, TypeError, ValueError) as exc:
+        raise RuntimeError("verified terminal cash manifest is invalid") from exc
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("inputs"), dict):
+        raise RuntimeError("verified terminal cash manifest has no inputs")
+    inputs = manifest["inputs"]
+    paths.extend(sidecar_paths)
+
+    required_sources = (
+        ("corporate_action_history", "corporate-action history"),
+        ("corporate_action_coverage", "corporate-action history meta"),
+        ("raw_corporate_action_history", "raw corporate-action history"),
+        ("review_queue", "terminal review queue"),
+        ("terminal_manifest", "terminal evidence audit CSV"),
+        ("terminal_manifest_json", "terminal evidence audit JSON"),
+    )
+    for key, label in required_sources:
+        paths.append(_terminal_source_path(inputs.get(key), label=label))
+
+    identity = inputs.get("official_listing_identity")
+    identity_path = _terminal_source_path(identity, label="official identity CSV")
+    if not isinstance(identity, dict):
+        raise RuntimeError("terminal cash manifest has no official identity")
+    identity_manifest = {
+        "path": identity.get("manifest_path"),
+        "sha256": identity.get("manifest_sha256"),
+    }
+    paths.extend([
+        identity_path,
+        _terminal_source_path(identity_manifest, label="official identity JSON"),
+    ])
+
+    for key, label in (
+        ("pdf_extract_files", "terminal PDF extract files"),
+        ("official_pdf_files", "verified official PDF files"),
+    ):
+        sources = inputs.get(key)
+        if not isinstance(sources, list) or not sources:
+            raise RuntimeError(f"terminal cash manifest has no {label}")
+        for index, source in enumerate(sources, start=1):
+            paths.append(
+                _terminal_source_path(source, label=f"{label} {index}")
+            )
+
+    resolution = inputs.get("terminal_cash_date_resolutions")
+    resolution_manifest = inputs.get("terminal_cash_date_resolution_manifest")
+    if bool(resolution) != bool(resolution_manifest):
+        raise RuntimeError("terminal cash date-resolution pair is incomplete")
+    if resolution and resolution_manifest:
+        paths.extend([
+            _terminal_source_path(resolution, label="terminal cash resolutions CSV"),
+            _terminal_source_path(
+                resolution_manifest,
+                label="terminal cash resolutions JSON",
+            ),
+        ])
+    return paths
+
+
 def research_input_manifest() -> dict:
     """Manifest every local data file read by the unified factor ledger."""
     paths = [
@@ -194,11 +307,8 @@ def research_input_manifest() -> dict:
         DATA_DIR / "cgb_10y_yield.csv",
         DATA_DIR / "benchmark_cbond_index.csv",
     ]
-    for path in (
-        DATA_DIR / "redemption" / "corporate_action_history.csv",
-        DATA_DIR / "redemption" / "corporate_action_history_coverage.json",
-        DATA_DIR / "redemption" / "redemption_guard_latest.csv",
-    ):
+    paths.extend(terminal_research_input_paths())
+    for path in (DATA_DIR / "redemption" / "redemption_guard_latest.csv",):
         if path.exists():
             paths.append(path)
     for relative in ("daily/cb", "daily/stock", "adj_logs"):
@@ -669,12 +779,13 @@ def incremental_rank_ic_series(
     *,
     min_cross_section: int = MIN_CROSS_SECTION,
 ) -> pd.Series:
-    """IC of a factor's rank residual after removing double-low rank exposure.
+    """Two-sided partial rank IC controlling for weekly double-low rank.
 
     ``build_opportunity_rows`` keeps the baseline double-low score in ``score``.
-    This diagnostic asks whether a candidate adds ordering information rather
-    than merely restating the current signal.  It is post-result diagnosis and
-    is not retroactively added to the frozen new-factor gate.
+    Both the factor rank and forward-return rank are regressed on an intercept
+    and double-low rank.  Their residual correlation is the standard partial
+    rank correlation.  Weeks with insufficient support or degenerate ranks are
+    omitted and therefore fail closed in downstream gates.
     """
     complete = _finite_numeric_frame(
         rows,
@@ -696,28 +807,45 @@ def incremental_rank_ic_series(
             - complete.groupby("signal_date")[column].transform("mean")
         )
     complete["xb"] = complete["x_centered"] * complete["baseline_centered"]
+    complete["yb"] = complete["y_centered"] * complete["baseline_centered"]
     complete["b2"] = complete["baseline_centered"] ** 2
-    beta_parts = complete.groupby("signal_date", sort=True)[["xb", "b2"]].transform("sum")
-    beta = (beta_parts["xb"] / beta_parts["b2"]).where(beta_parts["b2"] > 0)
-    complete["residual"] = complete["x_centered"] - beta * complete["baseline_centered"]
-    complete["ry"] = complete["residual"] * complete["y_centered"]
-    complete["r2"] = complete["residual"] ** 2
-    complete["y2"] = complete["y_centered"] ** 2
+    beta_parts = complete.groupby("signal_date", sort=True)[
+        ["xb", "yb", "b2"]
+    ].transform("sum")
+    beta_x = (beta_parts["xb"] / beta_parts["b2"]).where(
+        beta_parts["b2"] > 0
+    )
+    beta_y = (beta_parts["yb"] / beta_parts["b2"]).where(
+        beta_parts["b2"] > 0
+    )
+    complete["x_residual"] = (
+        complete["x_centered"] - beta_x * complete["baseline_centered"]
+    )
+    complete["y_residual"] = (
+        complete["y_centered"] - beta_y * complete["baseline_centered"]
+    )
+    complete["xy_residual"] = complete["x_residual"] * complete["y_residual"]
+    complete["x_residual2"] = complete["x_residual"] ** 2
+    complete["y_residual2"] = complete["y_residual"] ** 2
     aggregate = complete.groupby("signal_date", sort=True).agg(
         n=("factor", "size"),
         factor_unique=("factor", "nunique"),
         baseline_unique=("score", "nunique"),
-        residual_unique=("residual", "nunique"),
-        ry=("ry", "sum"),
-        r2=("r2", "sum"),
-        y2=("y2", "sum"),
+        return_unique=("forward_return", "nunique"),
+        x_residual_unique=("x_residual", "nunique"),
+        y_residual_unique=("y_residual", "nunique"),
+        xy=("xy_residual", "sum"),
+        x2=("x_residual2", "sum"),
+        y2=("y_residual2", "sum"),
     )
-    denominator = np.sqrt(aggregate["r2"] * aggregate["y2"])
-    values = (aggregate["ry"] / denominator).where(
+    denominator = np.sqrt(aggregate["x2"] * aggregate["y2"])
+    values = (aggregate["xy"] / denominator).where(
         aggregate["n"].ge(min_cross_section)
         & aggregate["factor_unique"].ge(2)
         & aggregate["baseline_unique"].ge(2)
-        & aggregate["residual_unique"].ge(2)
+        & aggregate["return_unique"].ge(2)
+        & aggregate["x_residual_unique"].ge(2)
+        & aggregate["y_residual_unique"].ge(2)
         & denominator.gt(0),
     )
     values.index = pd.DatetimeIndex(values.index)
@@ -838,6 +966,126 @@ def ic_only_diagnostic(values: pd.Series) -> dict:
     }
 
 
+def label_coverage_audit(
+    rows: pd.DataFrame,
+    *,
+    min_cross_section: int = MIN_CROSS_SECTION,
+    n_hold: int = N_HOLD,
+) -> dict:
+    """Audit forward-label availability only where the factor is finite.
+
+    Missing factor rows are outside the denominator.  Every finite-factor week
+    must support the preregistered cross-section, all five quintiles, and Top20;
+    otherwise the unavailable metrics remain missing so the formal gate rejects
+    the factor instead of silently aggregating around the gap.
+    """
+    frame = _finite_numeric_frame(
+        rows,
+        ["signal_date", "factor", "forward_return"],
+    )
+    finite = frame[frame["factor"].notna()].copy()
+    empty_result = {
+        "finite_factor_rows": int(len(finite)),
+        "finite_factor_weeks": int(finite["signal_date"].nunique()),
+        "minimum_cross_section": int(min_cross_section),
+        "top_n": int(n_hold),
+        "audit_ready": False,
+        "total_coverage_pct": None,
+        "weekly_min_coverage_pct": None,
+        "quintile_coverage_pct": {},
+        "quintile_min_coverage_pct": None,
+        "best_quintile_coverage_pct": None,
+        "top20_coverage_pct": None,
+        "missing_indicator_factor_rank_correlation_weeks": 0,
+        "missing_indicator_factor_rank_correlation_mean": None,
+    }
+    if finite.empty:
+        return empty_result
+
+    finite["label_present"] = finite["forward_return"].notna()
+    grouped = finite.groupby("signal_date", sort=True)
+    group_sizes = grouped["factor"].size()
+    weekly_coverage = grouped["label_present"].mean() * 100.0
+    empty_result["total_coverage_pct"] = round(
+        float(finite["label_present"].mean()) * 100.0,
+        4,
+    )
+    empty_result["weekly_min_coverage_pct"] = round(
+        float(weekly_coverage.min()),
+        4,
+    )
+
+    finite["factor_rank"] = grouped["factor"].rank(
+        method="average",
+        ascending=True,
+    )
+    missing_correlations: list[float] = []
+    for _, week in finite.groupby("signal_date", sort=True):
+        missing = (~week["label_present"]).astype(float)
+        if (
+            len(week) < min_cross_section
+            or week["factor_rank"].nunique() < 2
+            or missing.nunique() < 2
+        ):
+            continue
+        correlation = week["factor_rank"].corr(missing)
+        if correlation is not None and np.isfinite(float(correlation)):
+            missing_correlations.append(float(correlation))
+    empty_result["missing_indicator_factor_rank_correlation_weeks"] = int(
+        len(missing_correlations)
+    )
+    if missing_correlations:
+        empty_result["missing_indicator_factor_rank_correlation_mean"] = round(
+            float(np.mean(missing_correlations)),
+            6,
+        )
+
+    enough_rows = bool(group_sizes.ge(max(min_cross_section, n_hold)).all())
+    enough_factor_ranks = bool(grouped["factor"].nunique().ge(5).all())
+    if not enough_rows or not enough_factor_ranks:
+        return empty_result
+
+    finite["rank_pct"] = grouped["factor"].rank(
+        method="average",
+        pct=True,
+        ascending=True,
+    )
+    finite["quintile"] = np.ceil(finite["rank_pct"] * 5.0).clip(1, 5).astype(int)
+    quintiles_per_week = finite.groupby("signal_date")["quintile"].nunique()
+    if not quintiles_per_week.eq(5).all():
+        return empty_result
+
+    quintile_coverage = finite.groupby("quintile")["label_present"].mean() * 100.0
+    if set(quintile_coverage.index) != {1, 2, 3, 4, 5}:
+        return empty_result
+    top_rank = grouped["factor"].rank(method="first", ascending=True)
+    top20 = finite[top_rank.le(n_hold)]
+    expected_top_rows = int(len(group_sizes) * n_hold)
+    if len(top20) != expected_top_rows:
+        return empty_result
+
+    empty_result.update({
+        "audit_ready": True,
+        "quintile_coverage_pct": {
+            str(int(key)): round(float(value), 4)
+            for key, value in quintile_coverage.items()
+        },
+        "quintile_min_coverage_pct": round(
+            float(quintile_coverage.min()),
+            4,
+        ),
+        "best_quintile_coverage_pct": round(
+            float(quintile_coverage.loc[1]),
+            4,
+        ),
+        "top20_coverage_pct": round(
+            float(top20["label_present"].mean()) * 100.0,
+            4,
+        ),
+    })
+    return empty_result
+
+
 def factor_diagnostic(
     rows: pd.DataFrame,
     start: pd.Timestamp | None = None,
@@ -871,10 +1119,8 @@ def factor_diagnostic(
     factor_values = pd.to_numeric(
         sample["factor"], errors="coerce",
     ).replace([np.inf, -np.inf], np.nan)
-    return_values = pd.to_numeric(
-        sample["forward_return"], errors="coerce",
-    ).replace([np.inf, -np.inf], np.nan)
     complete_factor = factor_values.notna()
+    coverage_audit = label_coverage_audit(sample)
     test = hac_mean_test(ic)
     spread_test = hac_mean_test(q_spread)
     return {
@@ -892,9 +1138,9 @@ def factor_diagnostic(
             if len(sample) else None
         ),
         "label_coverage_pct": (
-            round(float(return_values.notna().mean()) * 100.0, 4)
-            if len(sample) else None
+            coverage_audit["total_coverage_pct"]
         ),
+        "label_coverage_audit": coverage_audit,
         "rank_ic_n": int(len(ic)),
         "rank_ic_mean": round(float(ic.mean()), 6) if len(ic) else None,
         "rank_ic_median": round(float(ic.median()), 6) if len(ic) else None,
@@ -1042,12 +1288,6 @@ def new_factor_gate(
             d_full["coverage_pct"] is not None
             and float(d_full["coverage_pct"]) >= 70.0
         ),
-        "label_coverage_2023_2024": at_least(
-            d_early.get("label_coverage_pct"), label_coverage_min,
-        ),
-        "label_coverage_2025_plus": at_least(
-            d_recent.get("label_coverage_pct"), label_coverage_min,
-        ),
         "incremental_ic_2023_2024_positive": positive(
             i_early.get("rank_ic_mean"),
         ),
@@ -1058,6 +1298,31 @@ def new_factor_gate(
             i_full.get("rank_ic_mean"), incremental_ic_min,
         ),
     }
+    coverage_fields = (
+        "total_coverage_pct",
+        "weekly_min_coverage_pct",
+        "quintile_min_coverage_pct",
+        "best_quintile_coverage_pct",
+        "top20_coverage_pct",
+    )
+    for segment, block in (
+        ("2023_2024", d_early),
+        ("2025_plus", d_recent),
+    ):
+        audit = block.get("label_coverage_audit")
+        if isinstance(audit, dict):
+            checks[f"label_coverage_{segment}_audit_ready"] = bool(
+                audit.get("audit_ready")
+            )
+            for field in coverage_fields:
+                checks[f"label_coverage_{segment}_{field}"] = at_least(
+                    audit.get(field),
+                    label_coverage_min,
+                )
+        else:
+            checks[f"label_coverage_{segment}_audit_ready"] = False
+            for field in coverage_fields:
+                checks[f"label_coverage_{segment}_{field}"] = False
     return {
         "checks": checks,
         "segment_ic_min": segment_ic_min,
@@ -1270,7 +1535,11 @@ def run() -> dict:
             "minimum_cross_section": MIN_CROSS_SECTION,
             "candidate_pool": "main_strategy_eligible and raw double-low present",
             "missing_exit_policy": "missing; no prior-close return proxy",
-            "incremental_ic": "factor rank residual after weekly double-low rank regression",
+            "incremental_ic": (
+                "two-sided partial rank IC: correlation of factor-rank and "
+                "return-rank residuals after weekly intercept + double-low-rank "
+                "regressions"
+            ),
             "multiple_testing": (
                 "Newey-West lag-4 normal p-value plus BH FDR across "
                 f"{len(FACTOR_META)} factors"
@@ -1400,7 +1669,8 @@ def _write_outputs(payload: dict) -> None:
         "",
         "IC 为每周横截面 `Spearman(-score, 下一周收益)`；正值方向有利。",
         "",
-        "| 因子 | 家族 | 2023-2024 IC | 2025+ IC | 2023+ IC | 增量IC vs双低 | 与双低相关 | FDR q | 覆盖 | Q1-Q5 |",
+        "| 因子 | 家族 | 2023-2024 IC | 2025+ IC | 2023+ IC | "
+        "双侧partial rank IC（控制双低） | 与双低相关 | FDR q | 覆盖 | Q1-Q5 |",
         "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for _, factor in ordered:

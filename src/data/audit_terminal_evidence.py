@@ -138,6 +138,16 @@ def _canonical_sha256(value: object) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+TERMINAL_MANIFEST_SEMANTIC_HASH_VERSION = "csv_string_records_v1"
+
+
+def terminal_manifest_semantic_sha256(path: Path) -> str:
+    """Hash the persisted CSV semantics, not the pre-serialization dtypes."""
+
+    rows = pd.read_csv(Path(path), dtype=str, keep_default_na=False)
+    return _canonical_sha256(rows.to_dict(orient="records"))
+
+
 def _validate_official_identity_frame(frame: pd.DataFrame) -> pd.DataFrame:
     missing = _OFFICIAL_IDENTITY_REQUIRED_COLUMNS - set(frame.columns)
     if missing:
@@ -1607,8 +1617,11 @@ def _publish_terminal_outputs(
             payload = copy.deepcopy(summary)
             payload["manifest_csv"] = str(output_csv)
             payload["manifest_csv_sha256"] = _file_sha256(csv_tmp)
-            payload["manifest_semantic_sha256"] = _canonical_sha256(
-                manifest.fillna("").to_dict(orient="records")
+            payload["manifest_semantic_hash_version"] = (
+                TERMINAL_MANIFEST_SEMANTIC_HASH_VERSION
+            )
+            payload["manifest_semantic_sha256"] = (
+                terminal_manifest_semantic_sha256(csv_tmp)
             )
             json_tmp = _write_json_temporary(payload, output_json)
             csv_tmp.replace(output_csv)

@@ -34,6 +34,7 @@
 | 一级发行供给压力数据审计 2026-08-10 | 未来5个交易日已知新券发行额 / 当日存续券初始发行额 | `BLOCKED_DATA_GATE / RETURN_NOT_READ / IC_NOT_RUN / ACCOUNT_NOT_RUN`；官方身份979只，正式初始发行额证据0/979，且缺逐时点存续生命周期 | `docs/primary_issuance_supply_factor_prereg.md` |
 | 因子研究治理加固 2026-08-11 | 市场级终值总闸门、固定FDR家族分母、95%标签覆盖、控制双低后的增量IC、账户模型命名 | 回测入口失败关闭；`open_only`不再作为重复的独立闸门；连续权重历史路径明确为非可执行账户。没有因此产生新因子收益或账户曲线 | `docs/research_handoff_2026-08-10.md` |
 | 下一批正交机制候选 2026-08-11 | 强赎指数剔除、融券压力、实际下修价值释放、上市年龄、业绩预告新鲜度 | 强赎指数剔除`WAIT_INDEX_HOLDINGS_DATA`；上市年龄三段资格行覆盖100%但为`DATA_READY_PENDING_DEDUP`；业绩预告新鲜度`BLOCKED_EVENT_HISTORY`；均`RETURN_NOT_READ / IC_NOT_RUN / ACCOUNT_NOT_RUN`，不称为Alpha | `docs/factor_library/13_下一批正交机制候选_2026-08-11.md` |
+| 实现凸性与平衡点 2026-08-24 | 60日实现凸性不对称、平价—债底绝对平衡距离 | 纯数据审计完成；前者开发期覆盖89.42%且缺逐时点正股复权链，状态`WAIT_STOCK_ADJUSTMENT_DATA`；后者因`127033`有7个有效交易日估值尾部缺失而`BLOCKED_DATA_GATE`。固定12个邻居均成功构造且未触发重复线，但这不等于因子有效；两者均`RETURN_NOT_READ / IC_NOT_RUN / ACCOUNT_NOT_RUN` | `docs/factor_library/15_凸性与平衡距离数据审计_2026-08-24.md` |
 
 ## 已阅读、暂未运行
 

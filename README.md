@@ -10,6 +10,19 @@
 [`deliverables/research_review/`](deliverables/research_review/README.md)。原始行情、公告PDF、缓存、
 私人学习和账户明细不进入公开成果目录。
 
+## 自主Alpha研究状态（2026-08-24）
+
+本轮新增60日实现凸性不对称和平价—债底平衡距离两个预注册候选，但只完成数据审计。实现凸性因
+开发期资格覆盖89.4181%、至少可排序20只的周数占94.5701%，且缺逐时点正股复权链，状态为
+`WAIT_STOCK_ADJUSTMENT_DATA`。平衡距离总体覆盖接近100%，但`127033`在有效资格期有7个交易日
+估值字段尾部缺失，超过冻结的5日容忍度，因此为`BLOCKED_DATA_GATE`。两项均
+`RETURN_NOT_READ / IC_NOT_RUN / ACCOUNT_NOT_RUN / 尚未验证`，没有接入主策略、纸面账户或仪表盘。
+
+同时建立了独立私有A股研究仓库`XinghaoCui/a-share-alpha-research`。首批历史成分合同和行业中性
+5日反转纯信号已实现，但历史行业分类的公开可得时点链尚不完整，仍为`WAIT_DATA`，没有生成回测曲线。
+可转债本轮治理和接力细节见[`docs/research_handoff_2026-08-24.md`](docs/research_handoff_2026-08-24.md)。
+本轮针对性测试`88/88`、全套`996/996`通过，均为0失败、0错误、0跳过。
+
 ## 最新终值研究状态（2026-08-11）
 
 终值现金管道已按parser v9和新证据契约重新验收。旧149只结果没有绑定可复验原PDF，且部分记录
